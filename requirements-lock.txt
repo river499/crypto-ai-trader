@@ -27,7 +27,7 @@ cryptography==50.0.0
 cuda-pathfinder==1.6.0
 cuda-toolkit==12.9.2.0
 cupy-cuda12x==14.1.1
-fastapi==0.141.1
+fastapi==0.142.2
 frozenlist==1.8.0
 greenlet==3.5.4
 h11==0.16.0

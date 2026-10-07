@@ -27,7 +27,7 @@ click==8.4.2
 coincurve==21.0.0
 colorama==0.4.6
 cryptography==50.0.0
-fastapi==0.141.1
+fastapi==0.142.2
 frozenlist==1.8.0
 greenlet==3.5.4
 h11==0.16.0

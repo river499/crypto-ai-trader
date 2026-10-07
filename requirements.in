@@ -8,7 +8,7 @@ socksio>=1.0.0           # 网络加速：httpx 走 socks5/socks5h 必需
 aiohttp-socks>=0.10.0    # 网络加速：ccxt 异步走 socksProxy 必需
 orjson>=3.9.0            # run16 E1：模型 zoo 权重 JSON 快速解析
 # Web
-fastapi>=0.110.0
+fastapi>=0.142.2
 uvicorn[standard]>=0.29.0
 # 配置
 pydantic>=2.6.0
