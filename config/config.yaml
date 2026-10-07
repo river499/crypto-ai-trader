@@ -25,9 +25,6 @@ evolve_factor_miner_cost_per_turn: 0.002
 evolve_factor_miner_net_fitness_scale: 500.0
 evolve_strategy_drl_episodes: 128
 evolve_strategy_drl_reward_mode: excess
-# 2026-10 周期战略：死磕 5m~15m。对比实验（exp_period_compare，同百天跨度/
-# 同 40min 决策节奏/3-seed）15m OOS 略优且 1/3 过硬门（5m 全拦）→ 切 15m 挂机验证。
-# 5m 等价：k8/30000根/3000窗；15m 等效：k3/10000根/1000窗（决策 ~45min、跨度 ~104 天）。
 evolve_strategy_drl_decision_interval: 3
 evolve_strategy_drl_risk_coef: 0.5
 evolve_strategy_drl_history_bars: 10000
@@ -49,9 +46,6 @@ evolve_strategy_drl_walkforward_obs: true
 evolve_strategy_drl_walkforward_folds: 2
 evolve_strategy_drl_walkforward_bars: 6000
 evolve_walkforward_min_trades: 8
-# 2026-10 续训衰减优化：连拒阈值 5→3——更早 from-scratch 甩掉劣质起点。
-# 注：exp_15m_continue（seed 42/43/44）显示续训 decay 更高，但 exp_seed_mains
-# 12 组新 seed 诊断表明真实过门率仅 ~8%，该类小样本结论只作方向参考。
 evolve_strategy_drl_reset_after_rejects: 3
 evolve_gap01_obs: true
 evolve_gap01_folds: 4
@@ -75,8 +69,6 @@ evolve_strategy_drl_replay_capacity: 128
 evolve_strategy_drl_replay_mix_ratio: 0.3
 evolve_rollback_threshold: 0.95
 evolve_max_versions: 10
-# 2026-10 周期战略：死磕 5m~15m（5 标池 BTC/ETH/SOL/DOGE/XRP——多标挖因子与
-# 策略多标混合训练均依赖此池；曾多次被运行 app 覆盖回单标 ETH，须随配置一起提交）
 evolve_symbols:
 - BTC/USDT
 - ETH/USDT

@@ -1650,7 +1650,11 @@ class EvolveEngine(EvolveObservationsMixin):
         import shutil
         from backtest.data_loader import _BINANCE_TF  # 合法周期白名单（唯一权威来源）
         applied: dict = {}
+        # confirm_shrink 是降池保护的操作确认位（非配置项）：先剥掉再校验白名单，
+        # 否则"确认收缩"这个动作本身会被未知键拦截（收缩保护永远无法放行）。
+        _confirm_shrink = bool(changes.pop("confirm_shrink", False))
         allowed = set(self.config_keys)
+        allowed.add("confirm_shrink")
         unknown = sorted(set(changes) - allowed)
         if unknown:
             return {"ok": False, "error": f"未知配置项: {', '.join(unknown)}",
@@ -1677,6 +1681,16 @@ class EvolveEngine(EvolveObservationsMixin):
                     return {"ok": False, "error": f"非法交易对: {raw_symbol!r}",
                             "applied": applied}
                 syms.append(symbol)
+            # 2026-10 降池保护：多标池被意外收缩为单标会静默拆掉多标挖因子/
+            # 级联注入/多标混合训练整条链路（生产实录 3 次：面板把单标回写，
+            # evolve_symbols 被覆盖为 ['ETH/USDT']，多标矩阵退化为 1 标全链失效）。
+            # 收缩需显式 confirm_shrink=true（面板真要单标时带上即可），否则拒绝。
+            _cur = list(getattr(self, "_symbols", []) or [])
+            if len(_cur) >= 2 and len(syms) < len(_cur) and not _confirm_shrink:
+                return {"ok": False,
+                        "error": (f"标的池收缩被拒绝（{len(_cur)} 标 → {len(syms)} 标）："
+                                  "收缩会拆掉多标挖因子/级联注入链路；确认收缩请带 confirm_shrink=true"),
+                        "applied": applied}
             pending.append(("evolve_symbols", syms, "_symbols"))
         # 训练时间周期：independent of default_timeframe（P2-12 用户主诉求落地）。
         # P4-E1：timeframe 为 null/空串 = 前端「跟随默认」——清除独立周期、回落

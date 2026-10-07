@@ -65,6 +65,30 @@ def test_apply_config_rejects_string_symbols_at_engine_boundary(tmp_path):
     assert "列表" in result["error"]
 
 
+def test_apply_config_shrink_guard_rejects_silent_shrink(tmp_path):
+    """降池保护：多标池（≥2）被静默收缩必须拒绝——生产实录 3 次面板回写单标
+    导致多标挖因子/级联注入链路整体失效。显式 confirm_shrink=true 才放行。"""
+    from drl.evolve_engine import EvolveEngine
+    from tests.test_drl_optimizations import _MetaDB
+    from core.bus import EventBus
+
+    eng = EvolveEngine(_MetaDB(), EventBus(), tmp_path / "models")
+    eng._symbols = ["BTC/USDT", "ETH/USDT", "SOL/USDT"]
+    # 无确认收缩 → 拒绝
+    r1 = asyncio.run(eng.apply_config({"symbols": ["ETH/USDT"]}))
+    assert r1["ok"] is False and "收缩" in r1["error"]
+    assert eng._symbols == ["BTC/USDT", "ETH/USDT", "SOL/USDT"], "内存池不得被改动"
+    # 带显式确认 → 放行
+    r2 = asyncio.run(eng.apply_config({"symbols": ["ETH/USDT"], "confirm_shrink": True}))
+    assert r2["ok"] is True
+    assert eng._symbols == ["ETH/USDT"]
+    # 扩池/等池不受限
+    eng2 = EvolveEngine(_MetaDB(), EventBus(), tmp_path / "models2")
+    eng2._symbols = ["BTC/USDT"]
+    r3 = asyncio.run(eng2.apply_config({"symbols": ["BTC/USDT", "ETH/USDT"]}))
+    assert r3["ok"] is True
+
+
 def test_apply_config_rejects_string_false_for_bool(tmp_path):
     from drl.evolve_engine import EvolveEngine
     from tests.test_drl_optimizations import _MetaDB
