@@ -27,7 +27,11 @@ evolve_strategy_drl_episodes: 128
 evolve_strategy_drl_reward_mode: excess
 evolve_strategy_drl_decision_interval: 3
 evolve_strategy_drl_risk_coef: 0.5
-evolve_strategy_drl_history_bars: 10000
+# 2026-10 regime 覆盖：history 10000→20000（104→208 天）——exp_hist_regime
+# 12 组配对实证：decay=1.0（训练分布外 regime 灾难）8/12→3/12、OOS>0 2/12→4/12；
+# 段4 解剖证明失效源于"训练窗只见低波震荡、遇顺畅上涨集体亏"→ 更长训练窗=
+# 更大 regime 覆盖。episode_window 保持 1000（单 episode 语义不变）。
+evolve_strategy_drl_history_bars: 20000
 evolve_strategy_drl_episode_window: 1000
 evolve_strategy_drl_deploy_requires_benchmark: true
 evolve_strategy_drl_deploy_min_oos_turnover: 0.5
