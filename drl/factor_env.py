@@ -83,7 +83,13 @@ class FactorMiningEnv:
         # ---- 无前视的因子表现特征（预计算） ----
         # 支持传入预计算的 IC/ICIR（避免并行收集时 8 路重复计算 _rolling_ic）
         if precomputed_ics is not None:
-            self._ics = precomputed_ics.iloc[:n]
+            # 2026-10 未来函数审计修复②：预计算路径必须与自建路径同式——
+            # _rolling_ic 在窗口 [i-w, i] 上对 factor vs fwd=shift(-h) 求 IC，
+            # i 时刻的 ic_row 内嵌 (i, i+h] 的未来收益；shift(h) 后 t 时刻只
+            # 能看到 t-h 的 ic（其内嵌收益 (t-h, t] 已完全实现，无前视）。
+            # 此前仅自建路径有 shift、预计算路径（factor_miner 主训练路径）
+            # 遗漏 → 状态特征 ic/|ic|/icir 与组合权重携带 1 根未来收益信息。
+            self._ics = precomputed_ics.iloc[:n].shift(self.h).ffill()
             if precomputed_icir is not None:
                 self._icir = precomputed_icir.iloc[:n]
             else:

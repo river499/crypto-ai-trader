@@ -377,13 +377,16 @@ class TradingEnv:
         # 调仓死区：与目标仓位差异过小则不交易，减少摩擦损耗
         if abs(diff) > self.min_trade_zone and equity > 0:
             qty_delta = (diff * equity) / price_now
-            # P2-12：成交量参与率约束——调仓数量不得超过决策期内累计成交量×参与率
+            # P2-12：成交量参与率约束——调仓数量不得超过成交量×参与率
             # （流动性限制，与回测 P0-2 participation_rate 同口径；0=不限，向后兼容）。
             # 2026-10 审计修复（LOW）：k>1 时一次调仓覆盖 k 根，按**单根**成交量算
             # 上限会被系统性低估 k 倍（成交本可分摊到决策期各根）——用决策期累计。
+            # 2026-10 未来函数审计修复①：决策时点 t 看不到 (t, t+k] 的未来成交量，
+            # 参与率分母改用**过去 k 根** [_t-k, _t) 的累计量（历史流动性近似，
+            # 语义从"本决策期可成交"变为"按近期流动性约束"——严格无前视）。
             if self.participation_rate > 0:
-                _k_end = min(self._t + self.decision_interval, self.n)
-                vol_cap = float(np.sum(self._volumes[self._t:_k_end])) * self.participation_rate
+                _k_start = max(0, self._t - self.decision_interval)
+                vol_cap = float(np.sum(self._volumes[_k_start:self._t])) * self.participation_rate
                 if vol_cap > 0:
                     max_delta = (abs(diff) * equity) / price_now
                     if qty_delta > 0:
