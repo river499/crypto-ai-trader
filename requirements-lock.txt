@@ -20,7 +20,7 @@ ccxt==4.5.71
 certifi==2026.6.17
 cffi==2.0.0
 charset-normalizer==3.4.7
-click==8.4.2
+click==8.5.0
 coincurve==21.0.0
 colorama==0.4.6
 cryptography==50.0.0
