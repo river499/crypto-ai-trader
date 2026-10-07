@@ -13,7 +13,7 @@ uvicorn[standard]>=0.29.0
 # 配置
 pydantic>=2.6.0
 pydantic-settings>=2.2.0
-python-dotenv>=1.0.0
+python-dotenv>=1.2.4
 PyYAML>=6.0
 # 数据库
 SQLAlchemy>=2.0.25
