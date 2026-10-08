@@ -49,7 +49,29 @@ class FactorMiningEnv:
                  use_action_mask: bool = False,
                  fitness_mode: str = "ic",
                  cost_per_turn: float = 0.0,
-                 net_fitness_scale: float = 500.0) -> None:
+                 net_fitness_scale: float = 500.0,
+                 symbol: str = "") -> None:
+        # 2026-10 架构决策（限本标挖掘）：symbol 非空时动作空间只保留
+        # {symbol}/ 前缀列（剥前缀取裸因子名）——配方 100% 可单标部署。
+        # 曾全列可选 → 配方混入他标列（实测 BTC 配方 66% 权重是他标）→
+        # 单标部署剥前缀丢弃 → 组合因子只剩 1/3 权重 → combo 大亏（-34%）。
+        # 多标矩阵仍用于训练（跨标正则化/rel 列），但选择空间限本标。
+        # 2026-10 未来函数审计修复②同批：预计算 IC/ICIR/z 随 mat 同步过滤，
+        # 否则列索引错位。
+        if symbol:
+            sym = str(symbol).strip().upper()
+            pref = f"{sym}/"
+            keep = [c for c in mat.columns if str(c).startswith(pref)]
+            if keep:
+                rename = {c: str(c).split(pref, 1)[1] for c in keep}
+                mat = mat[keep].rename(columns=rename)
+                if precomputed_ics is not None:
+                    precomputed_ics = precomputed_ics[keep].rename(columns=rename)
+                if precomputed_icir is not None:
+                    precomputed_icir = precomputed_icir[keep].rename(columns=rename)
+                if precomputed_z is not None:
+                    precomputed_z = {rename[c]: v for c, v in precomputed_z.items()
+                                     if c in keep}
         self.mat = mat
         self.close = close
         self.h = max(1, int(h))

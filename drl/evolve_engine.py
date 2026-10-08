@@ -2677,6 +2677,10 @@ class EvolveEngine(EvolveObservationsMixin):
                     "net_fitness_scale": float(getattr(settings, "evolve_factor_miner_net_fitness_scale", 500.0) or 1.0),
                     "base_agent": best_agent,   # 续训起点（None=首轮从零）
                     "time_budget": float(getattr(settings, "evolve_train_time_budget", 0.0) or 0.0),
+                    # 2026-10 架构决策（限本标挖掘）：传入主标 → 因子选择空间只
+                    # 保留本标列，配方 100% 单标可部署（曾混入他标列致单标部署
+                    # 权重丢失 combo 大亏 -34%）
+                    "symbol": symbol,
                 },
                 # 不传 on_progress 避免回调跨线程
             )

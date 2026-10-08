@@ -94,6 +94,9 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
         corr_threshold=corr_threshold,
         fitness_mode=fitness_mode, cost_per_turn=cost_per_turn,
         net_fitness_scale=net_fitness_scale,
+        # 2026-10 架构决策（限本标挖掘）：传入主标 → env 动作空间只保留本标列，
+        # 配方 100% 单标可部署（曾混入他标列导致单标部署权重丢失 combo 大亏）
+        symbol=str(cfg.get("symbol", "") or ""),
     )
 
     # 因子矩阵（若未传入则从 OHLCV 计算全部内置因子）
