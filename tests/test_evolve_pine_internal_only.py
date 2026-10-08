@@ -19,7 +19,7 @@ async def test_register_rl_evolve_marks_internal_only_when_no_pine(tmp_path, mon
     eng = EvolveEngine(_MetaDB(), EventBus(), tmp_path / "models")
     monkeypatch.setattr(
         eng, "_export_rl_evolve_pine",
-        lambda: ("", "模型无法导出 Pine：它依赖 factor_miner 组合因子列…"))
+        lambda lineage_name="": ("", "模型无法导出 Pine：它依赖 factor_miner 组合因子列…"))
     captured = {}
     monkeypatch.setattr(ev, "register_dynamic",
                         lambda name, spec: captured.update(spec=spec))
@@ -38,7 +38,7 @@ async def test_register_rl_evolve_not_internal_only_when_pine_ok(tmp_path, monke
     import drl.evolve_engine as ev
     eng = EvolveEngine(_MetaDB(), EventBus(), tmp_path / "models")
     monkeypatch.setattr(eng, "_export_rl_evolve_pine",
-                        lambda: ("//@version=5\nstrategy('x')", ""))
+                        lambda lineage_name="": ("//@version=5\nstrategy('x')", ""))
     captured = {}
     monkeypatch.setattr(ev, "register_dynamic",
                         lambda name, spec: captured.update(spec=spec))

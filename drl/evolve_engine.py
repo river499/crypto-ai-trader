@@ -21,6 +21,7 @@ import json
 import logging
 import math
 import random
+import re
 import threading
 import time
 from datetime import datetime, timezone
@@ -474,6 +475,43 @@ def _reject_downshift_retry(base_interval: int, reject_streak: int, floor: int) 
     return max(base_interval * 5, 300)
 
 
+def _sanitize_lineage_tag(symbol: str, timeframe: str) -> tuple[str, str]:
+    """谱系名片段清洗：品种 `BTC/USDT` → `BTC_USDT`，周期原样（已安全）。
+
+    供 DRL_<品种>_<周期>_<指纹> 谱系命名（2026-10 用户验收）。zoo 名字
+    白名单是 [A-Za-z0-9_.-]+，`/` 必须替换。
+    """
+    sym = re.sub(r"[^A-Za-z0-9]", "_", str(symbol or "")).strip("_") or "SYM"
+    tf = re.sub(r"[^A-Za-z0-9]", "", str(timeframe or "")).strip() or "TF"
+    return sym, tf
+
+
+def _strategy_lineage_name(symbol: str, timeframe: str, train_cfg: dict,
+                           multi_names: Optional[list] = None) -> str:
+    """策略 DRL 谱系名：DRL_<品种>_<周期>_<配置指纹>（2026-10 用户验收）。
+
+    配置指纹取 `_strategy_drl_identity_config`（含 multi_symbol 开关等稳定
+    配置口径）——品种/周期/任一训练口径变化 ⇒ 新谱系文件从零训；改回旧配置
+    ⇒ 按同一名字命中旧谱系续训。**不含**运行时因子注入态（cascade 有无/
+    factor_signature 是逐轮瞬时的，混入会让同一配置的谱系逐轮漂移，重蹈
+    "把训练输出纳入身份 → 回退保护永久旁路"的覆辙）。
+    返回名须通过 zoo._validate_name 白名单（[A-Za-z0-9_.-]+）。
+    """
+    sym, tf = _sanitize_lineage_tag(symbol, timeframe)
+    cfg = _strategy_drl_identity_config(train_cfg, list(multi_names or []))
+    canonical = json.dumps(cfg, sort_keys=True, ensure_ascii=False, default=str,
+                           separators=(",", ":"))
+    import hashlib
+    fp = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:8]
+    return f"DRL_{sym}_{tf}_{fp}"
+
+
+def _strategy_lineage_regex(symbol: str, timeframe: str) -> "re.Pattern":
+    """同品种同周期的谱系名匹配（前缀 DRL_<品种>_<周期>_，任意指纹后缀）。"""
+    sym, tf = _sanitize_lineage_tag(symbol, timeframe)
+    return re.compile(rf"^DRL_{re.escape(sym)}_{re.escape(tf)}_[0-9a-f]+$")
+
+
 def _training_identity(model: str, symbol: str, timeframe: str, *,
                        state_window: int = 1, factor_signature: str = "",
                        config: Optional[dict] = None,
@@ -703,7 +741,9 @@ class EvolveEngine(EvolveObservationsMixin):
                                      # P0-族群：冠军/挑战者轮次计数与当前谱系（展示用）
                                      "_pop_round": 0, "lineage": "main",
                                      # P0 多标的混合训练状态（[]=本轮单标的）
-                                     "multi_symbol": []}
+                                     "multi_symbol": [],
+                                     # 2026-10 谱系隔离：当前训练谱系名（DRL_<品种>_<周期>_<指纹>）
+                                     "lineage_name": ""}
         # 策略 DRL 经验回放缓冲区（跨训练轮存活）：每轮只训 8ep，若缓冲每轮重建，
         # 旧行情经验在轮间被完全丢弃（灾难性遗忘的加速器）。持有实例后，上一轮
         # 乃至更早窗口的轨迹会参与本轮 PPO 更新（旧轨迹经重要性比率自然衰减）。
@@ -725,6 +765,13 @@ class EvolveEngine(EvolveObservationsMixin):
         self._gap01_pass_version: Optional[int] = None
         self._gap01_pass_streak: int = 0
         self._rounds_total: dict[str, int] = {m: 0 for m in self._models}
+        # 2026-10 谱系隔离（用户验收：轮次展示要按谱系从 1 起）：各**谱系**已落库的
+        # 轮次数（键=谱系名/factor_miner，值=max round_no）。展示层（模型卡「N 轮」、
+        # KPI 累计轮次、曲线统计）都读它，而不是跨谱系共享的 _rounds_total——
+        # 后者是进程内累计计数：换品种/换配置（=换谱系）后仍显示旧谱系的 1908，
+        # 用户看到的就是"轮次不是从 1 开始"。启动时由 _restore_episode_counts 用
+        # DB 的 max(round_no) group by model 填充（无需额外查询）。
+        self._lineage_rounds: dict[str, int] = {}
         self._stall_rounds = max(2, int(getattr(settings, "evolve_stall_rounds", 10)))
         # 从配置读取间隔
         self._factor_miner_interval = getattr(settings, "evolve_factor_miner_interval", 60)
@@ -756,6 +803,9 @@ class EvolveEngine(EvolveObservationsMixin):
         # 部署编排：可选的运行时 reload 回调（由 TradingEngine 注入）。
         # 未配置时部署仍完成文件与注册表层，runtime_reload 标记 skipped。
         self._deployment_reload: Optional[Callable[[str, int, dict], Awaitable[Optional[dict]]]] = None
+        # 2026-10 谱系隔离：deploy_model 收谱系名（DRL_...）——管线名守卫放行
+        # 管线名（factor_miner/strategy_drl 别名）与谱系名两类入参。
+        self._deploy_lineages: tuple = ("factor_miner", "strategy_drl")
         # 部署/候选状态：candidate 是本轮训练结果，deployed 是当前 best 快照。
         # 回退轮 candidate_fitness 与 deployed_fitness 分离后，UI 不再误把
         # 被回退的候选值当成"当前模型收益"。
@@ -781,6 +831,20 @@ class EvolveEngine(EvolveObservationsMixin):
             return
         self._running = True
         self._paused = False
+        # 2026-10 谱系隔离（用户验收）：旧全局谱系（strategy_drl / strategy_drl_alt）
+        # 一次性迁移到当前配置谱系（DRL_<品种>_<周期>_<指纹>），历史版本/轮次曲线不丢。
+        # KV 标记幂等——只在首次启动迁移，之后为空操作。
+        try:
+            await self._migrate_strategy_lineage()
+        except Exception as e:  # noqa: BLE001
+            log.warning("[evolve] 策略谱系迁移失败（不影响启动，旧谱系保留）: %s", e)
+        # 谱系轮次重编号：迁移保留了旧的全局 round_no（现场：BTC 谱系 501 行编号到
+        # 1907）→ 曲线 x 轴不从 1 起。一次性按谱系重编 1..N（KV 幂等），必须在
+        # _restore_episode_counts 之前跑（后者按 max(round_no) 恢复轮次展示）。
+        try:
+            await self._renumber_lineage_rounds()
+        except Exception as e:  # noqa: BLE001
+            log.warning("[evolve] 谱系轮次重编号失败（不影响启动）: %s", e)
         # 启动恢复：只要训练产物（flat 模型文件）存在就注册对应策略，
         # 保证「由持续进化训练的策略」在重启/多轮回退后依然在其他模块可选可用
         try:
@@ -864,8 +928,8 @@ class EvolveEngine(EvolveObservationsMixin):
                 s.add(AiStrategy(name=name, spec_json=_json.dumps(spec, ensure_ascii=False)))
             await s.commit()
 
-    def _export_rl_evolve_pine(self) -> tuple[str, str]:
-        """从磁盘上的 strategy_drl 最佳模型现场导出 Pine，返回 (代码, 不可导出原因)。
+    def _export_rl_evolve_pine(self, lineage_name: str = "") -> tuple[str, str]:
+        """从磁盘上的策略 DRL 最佳模型现场导出 Pine，返回 (代码, 不可导出原因)。
 
         为什么注册时读文件重导，而不是复用训练返回值里的 pine_code：
         1. 回退分支在写 pine_code 之前就 return 了，注册的却是历史最佳模型；
@@ -876,27 +940,39 @@ class EvolveEngine(EvolveObservationsMixin):
         由前端显式提示——绝不回落到别的策略模板（那是假代码）。
         """
         from .pine_export import export_pine_from_model
-        return export_pine_from_model(self.zoo._flat_path("strategy_drl"), "rl_evolve")
+        # 2026-10 谱系隔离：按指定谱系（缺省=当前配置谱系）取 flat，
+        # 与训练/部署/观测三方同源（此前读全局 strategy_drl）。
+        _target = lineage_name or self._strategy_lineage_for(self._next_symbol())
+        return export_pine_from_model(self.zoo._flat_path(_target), "rl_evolve")
 
-    async def _register_rl_evolve(self) -> None:
-        """把当前 strategy_drl 最佳（flat）模型注册为 rl_evolve 策略并落库。"""
+    async def _register_rl_evolve(self, lineage_name: str = "") -> None:
+        """把指定谱系的最佳（flat）模型注册为策略并落库。
+
+        2026-10 谱系隔离（用户验收）：策略名 = 谱系名（DRL_<品种>_<周期>_<指纹>）。
+        策略工坊/全部策略处原本就有版本显示（version 字段），随谱系 zoo 版本走；
+        用户删除该策略后，下一轮接受路径按同名谱系**再次创建**（模型文件仍在，
+        register_dynamic 幂等覆盖）。model_path 指向谱系 flat 文件。
+        """
+        lineage_name = lineage_name or self._strategy_lineage_for(self._next_symbol())
         episodes = getattr(settings, "evolve_strategy_drl_episodes", 8)
         # Pine 导出是同步文件读 + 字符串拼装（潜在几百 KB），放线程池防阻塞事件循环
-        pine_code, pine_note = await asyncio.to_thread(self._export_rl_evolve_pine)
+        pine_code, pine_note = await asyncio.to_thread(self._export_rl_evolve_pine, lineage_name)
         if pine_note:
-            log.warning("[evolve] rl_evolve 无法导出 Pine：%s", pine_note)
+            log.warning("[evolve] %s 无法导出 Pine：%s", lineage_name, pine_note)
+        sym_tag, tf_tag = _sanitize_lineage_tag(self._next_symbol(), self._effective_timeframe())
         spec = {
-            "name": "rl_evolve",
-            "title": f"RL持续进化·{settings.default_symbol}",
-            "description": f"持续进化引擎训练的强化学习策略（{episodes}轮/轮）",
+            "name": lineage_name,
+            "title": f"RL持续进化·{sym_tag}·{tf_tag}",
+            "description": f"持续进化引擎训练的强化学习策略（{episodes}轮/轮，{sym_tag} {tf_tag}）",
             "logic": "MDP建模+策略梯度训练，持续进化自动续训",
             "executor": "rl_adaptive",
             "param_schema": RLAdaptiveStrategy.param_schema,
-            "params": {"model_path": str(self.zoo._flat_path("strategy_drl")), "buy_zone": 0.02},
+            "params": {"model_path": str(self.zoo._flat_path(lineage_name)), "buy_zone": 0.02},
             "risk_tips": ["持续进化模型，自动回退保护"],
             "created_by": "evolve_engine",
-            "version": f"v{self.zoo.best_version('strategy_drl') or 0}",
-            "base_symbol": settings.default_symbol,
+            # 版本显示跟随谱系 zoo（用户验收：策略列表处显示训练版本）
+            "version": f"v{self.zoo.best_version(lineage_name) or 0}",
+            "base_symbol": self._next_symbol(),
             "base_timeframe": self._effective_timeframe(),
             "pine_code": pine_code,
             "pine_note": pine_note,
@@ -904,10 +980,11 @@ class EvolveEngine(EvolveObservationsMixin):
             #（诊断报告建议第5条(b)：不假装可以上图，也不回落假模板）。
             "internal_only": bool(pine_note),
         }
-        register_dynamic("rl_evolve", spec)
-        await self._upsert_ai_strategy("rl_evolve", spec)
-        log.info("[evolve] 策略 %s 已注册（pine %s）",
-                 "rl_evolve", f"{len(pine_code)}B" if pine_code else "不可导出")
+        register_dynamic(lineage_name, spec)
+        await self._upsert_ai_strategy(lineage_name, spec)
+        log.info("[evolve] 策略 %s 已注册（pine %s, 版本跟随谱系 v%d）",
+                 lineage_name, f"{len(pine_code)}B" if pine_code else "不可导出",
+                 self.zoo.best_version(lineage_name) or 0)
 
     # ---- 进化组合因子策略部署（Task：进化因子使用场景）----
 
@@ -1089,10 +1166,55 @@ class EvolveEngine(EvolveObservationsMixin):
         此前 rl_evolve 只在「训练成功且未被回退/拦截」时注册——一旦多轮回退
         （新模型 fitness 低于历史最佳×阈值即回退，是常态），训练产物永远不出现在
         策略库，其他模块（回测/实盘/统一策略）无法使用持续进化成果。
+        2026-10 谱系隔离：按**当前配置谱系**补注册（DRL_<品种>_<周期>_<指纹>）；
+        用户删除过的谱系策略在此按同名谱系再次创建（模型文件仍在，幂等覆盖）。
         """
         from strategies import get_dynamic
-        if self.zoo._flat_path("strategy_drl").exists() and get_dynamic("rl_evolve") is None:
-            await self._register_rl_evolve()
+        _lineage = self._strategy_lineage_for(self._next_symbol())
+        if self.zoo._flat_path(_lineage).exists() and get_dynamic(_lineage) is None:
+            await self._register_rl_evolve(_lineage)
+        # 旧命名条目（rl_evolve）退役：避免策略列表出现两份同源策略
+        # （旧条目版本停在迁移前，破坏"版本显示跟随谱系"的用户验收）
+        await self._retire_legacy_evolve_strategy()
+
+    async def _retire_legacy_evolve_strategy(self) -> None:
+        """退役旧命名（rl_evolve / strategy_drl）的持续进化策略注册（2026-10 谱系隔离）。
+
+        谱系化后策略名 = 谱系名（DRL_<品种>_<周期>_<指纹>）。旧条目若不退役，策略
+        工坊/全部策略里会出现两份同源策略，且旧条目版本停在迁移前——用户验收要求
+        "训练的版本显示跟随到其他显示策略的地方"，重复条目正好破坏这一点。
+
+        安全前提：仅当**当前谱系模型文件已存在**（新条目可用）时才退役，绝不把唯一
+        可用策略删掉。注册表条目与 ai_strategies 库行**都要删**：restore_from_db 会
+        把库里每一行恢复进注册表，只删内存条目下次启动就复活。
+        幂等：迁移是 KV 一次性的，本方法每次启动都跑，已退役时零操作。
+        """
+        from strategies import get_dynamic, remove_dynamic
+        lineage = self._strategy_lineage_for(self._next_symbol())
+        if not self.zoo._flat_path(lineage).exists():
+            return
+        if get_dynamic(lineage) is None:
+            await self._register_rl_evolve(lineage)
+        for legacy in ("rl_evolve", "strategy_drl"):
+            if legacy == lineage:
+                continue
+            spec = get_dynamic(legacy)
+            if not spec or spec.get("created_by") != "evolve_engine":
+                continue
+            try:
+                remove_dynamic(legacy)
+            except Exception as e:  # noqa: BLE001
+                log.warning("[evolve] 退役旧策略 %s 失败: %s", legacy, e)
+                continue
+            try:
+                from sqlalchemy import delete
+                from core.database import AiStrategy
+                async with self.db.session() as s:
+                    await s.execute(delete(AiStrategy).where(AiStrategy.name == legacy))
+                    await s.commit()
+            except Exception as e:  # noqa: BLE001
+                log.warning("[evolve] 删除旧策略库行 %s 失败（重启可能复活）: %s", legacy, e)
+            log.info("[evolve] 已退役旧命名策略 %s → 谱系策略 %s", legacy, lineage)
 
     async def _restore_combo_deploy_status(self) -> None:
         """启动时恢复进化组合因子的部署状态键（combo_strategy 等）。
@@ -1127,6 +1249,111 @@ class EvolveEngine(EvolveObservationsMixin):
         except Exception as e:  # noqa: BLE001
             log.warning("[evolve] 恢复组合因子部署状态失败（不影响启动）: %s", e)
 
+    async def _migrate_strategy_lineage(self) -> dict:
+        """旧全局谱系 → 当前配置谱系 一次性迁移（2026-10 用户验收，KV 幂等）。
+
+        把 strategy_drl / strategy_drl_alt 的 best/flat/meta/versions/base 全套
+        模型文件复制到 DRL_<品种>_<周期>_<指纹>（+ _alt）谱系名下，evolve_rounds
+        的历史轮次一并改写 model 键（曲线接续显示）。迁移标记存 KV（一次执行，
+        重复启动空操作）；目标已存在时不覆盖（用户可能已在新谱系上训练过）。
+        文件操作放线程池（gzip 复制是潜在几百 KB 磁盘 I/O）。
+        """
+        marker = "evolve_strategy_lineage_migrated_v1"
+        already = await self.db.kv_get(marker)
+        if already:
+            return {"ok": True, "skipped": True}
+        champion = self._strategy_lineage_for(self._next_symbol())
+        alt = champion + "_alt"
+
+        def _copy_model(src: str, dst: str) -> list[str]:
+            """模型目录全家桶复制（best/versions/meta/base/flat），返回复制的文件名。"""
+            import shutil
+            done: list[str] = []
+            src_dir = self.zoo._model_dir(src)
+            if not src_dir.exists():
+                return done
+            for f in sorted(src_dir.iterdir()):
+                if f.is_file():
+                    shutil.copy2(f, self.zoo._model_dir(dst) / f.name)
+                    done.append(f.name)
+            flat = self.zoo._flat_path(src)
+            if flat.exists():
+                shutil.copy2(flat, self.zoo._flat_path(dst))
+                done.append(flat.name)
+            return done
+
+        copied = await asyncio.to_thread(_copy_model, "strategy_drl", champion)
+        copied_alt = await asyncio.to_thread(_copy_model, "strategy_drl_alt", alt)
+        # 轮次历史改写到新谱系键（曲线按谱系过滤后历史仍可见）
+        migrated_rounds = 0
+        from core.database import EvolveRound
+        from sqlalchemy import update
+        async with self.db.session() as s:
+            res = await s.execute(update(EvolveRound)
+                                  .where(EvolveRound.model == "strategy_drl")
+                                  .values(model=champion))
+            migrated_rounds = int(res.rowcount or 0)
+            await s.commit()
+        await self.db.kv_set(marker, json.dumps({
+            "champion": champion, "alt": alt,
+            "files": len(copied) + len(copied_alt), "rounds": migrated_rounds,
+            "at": time.time()}, ensure_ascii=False))
+        # 迁移后立即退役旧命名策略条目（不然策略列表里新旧两份同源策略并存，
+        # 旧条目版本停在迁移前）；启动路径 _restore_evolve_strategies 再兜一次，
+        # 覆盖"迁移标记已写、退役逻辑才补上"的既有安装。
+        try:
+            await self._retire_legacy_evolve_strategy()
+        except Exception as e:  # noqa: BLE001
+            log.warning("[evolve] 迁移后退役旧策略失败（下次启动重试）: %s", e)
+        log.info("[evolve] 策略谱系迁移完成：strategy_drl(alt) → %s（模型文件 %d/%d 个，"
+                 "轮次 %d 条）", champion, len(copied), len(copied_alt), migrated_rounds)
+        return {"ok": True, "champion": champion, "alt": alt,
+                "files": len(copied) + len(copied_alt), "rounds": migrated_rounds}
+
+    async def _renumber_lineage_rounds(self) -> dict:
+        """把各 DRL 谱系的轮次重编号为 1..N（一次性，KV 幂等）。
+
+        为什么需要：一次性迁移只把 model 键改写成语系名，**保留了旧的全局
+        round_no**（现场数据：BTC 谱系 501 行，编号却到 1907）——曲线 x 轴从
+        1400+ 起，用户看到的是"轮次不是从 1 开始"。谱系隔离后轮次应当是该谱系
+        **自己的**序号，故按 (round_no, id) 顺序重编为 1..N。
+        只改 round_no（id/ts/fitness/status/audit 原样保留），可反复执行；
+        factor_miner 等非谱系键不动。
+        """
+        marker = "evolve_strategy_lineage_renumber_v2"
+        already = await self.db.kv_get(marker)
+        if already:
+            return {"ok": True, "skipped": True}
+        from core.database import EvolveRound
+        from sqlalchemy import select, update
+        keys: list[str] = []
+        rows = 0
+        try:
+            async with self.db.session() as s:
+                keys = [r[0] for r in (await s.execute(
+                    select(EvolveRound.model)
+                    .where(EvolveRound.model.like("DRL\\_%", escape="\\"))
+                    .group_by(EvolveRound.model))).all()]
+                for k in keys:
+                    ids = [r[0] for r in (await s.execute(
+                        select(EvolveRound.id)
+                        .where(EvolveRound.model == k)
+                        .order_by(EvolveRound.round_no, EvolveRound.id))).all()]
+                    for i, rid in enumerate(ids, start=1):
+                        await s.execute(update(EvolveRound)
+                                        .where(EvolveRound.id == rid)
+                                        .values(round_no=i))
+                    rows += len(ids)
+                await s.commit()
+        except Exception as e:  # noqa: BLE001
+            log.warning("[evolve] 谱系轮次重编号失败（不影响训练）: %s", e)
+            return {"ok": False, "error": str(e)}
+        await self.db.kv_set(marker, json.dumps(
+            {"keys": len(keys), "rows": rows, "at": time.time()}, ensure_ascii=False))
+        if rows:
+            log.info("[evolve] 谱系轮次已重编号为 1..N：%d 条谱系的 %d 行", len(keys), rows)
+        return {"ok": True, "lineages": len(keys), "rows": rows}
+
     async def _restore_episode_counts(self) -> None:
         """重启后从 evolve_rounds 恢复各管线已完成轮次（episode 计数）。
 
@@ -1145,8 +1372,13 @@ class EvolveEngine(EvolveObservationsMixin):
             log.warning("[evolve] 读取历史轮次失败（轮次从 0 开始）: %s", e)
             return
         counts = {model: (max_round or 0) for model, max_round in rows}
+        # 2026-10 谱系隔离：按谱系记已落库轮次（展示层按谱系读，见 __init__ 注释）
+        self._lineage_rounds = dict(counts)
         self._factor_miner_status["episode"] = counts.get("factor_miner", 0)
-        self._strategy_drl_status["episode"] = counts.get("strategy_drl", 0)
+        # 2026-10 谱系隔离：strategy_drl 轮次按谱系名记键——当前配置谱系的
+        # max(round_no) 即该谱系的累计轮次（无记录回落 0，新谱系从 1 连号）。
+        self._strategy_drl_status["episode"] = counts.get(
+            self._strategy_lineage_for(self._next_symbol()), 0)
         # 连续拒绝数同样要跨重启接续：锁死是"上一轮还没解开"的状态，
         # 重启不该让它看起来像刚恢复正常
         try:
@@ -1154,43 +1386,56 @@ class EvolveEngine(EvolveObservationsMixin):
             # 们算回来——否则横幅会显示一个"没人能追平"的 streak（现场实测 35/10）。
             # EvolveRound.ts 是 SQLite CURRENT_TIMESTAMP（naive UTC），故这里转成同基准。
             cutoffs: dict[str, Any] = {}
+            # 2026-10 谱系隔离：锚点/重置记录落在**谱系名**下——账界线也要按谱系读
+            # （按管线名读会取不到 reset，把已作废基线前的连拒算回来）。
+            _cur_lineage_cut = self._strategy_lineage_for(self._next_symbol())
             for m in self._models:
-                rst = (self.zoo.best_info(m).get("reset") or {})
+                _cut_key = (_cur_lineage_cut if m == "strategy_drl" else m)
+                rst = (self.zoo.best_info(_cut_key).get("reset") or {})
                 if rst.get("timestamp"):
                     cutoffs[m] = datetime.fromtimestamp(
                         rst["timestamp"], tz=timezone.utc).replace(tzinfo=None)
+            # 每模型最近若干轮的 (model, status, round_no, ts)，按轮次倒序累积
+            hist: list[Any] = []
             async with self.db.session() as s:
                 # P2-9：按模型分查 + LIMIT（连续 streak 在第 1 条 ok/锚点重置处即终止，
                 # 每模型最多需要 stall_rounds+1 条；此前无 WHERE/LIMIT 全表载入，长期
                 # 运行后重启耗时会随 evolve_rounds 表增长）
-                hist: list[Any] = []
+                # 2026-10 谱系隔离：strategy_drl 轮次按谱系名落库——恢复查询也按
+                # **当前配置谱系**取行；streak 仍写回管线名键（引擎级语义，UI 读它）。
+                # cutoff 同样按谱系 best 的 reset 时间戳取。
+                _cur_lineage = self._strategy_lineage_for(self._next_symbol())
                 for m in self._models:
+                    _query_key = (_cur_lineage if m == "strategy_drl" else m)
                     rows_m = (await s.execute(
                         select(EvolveRound.model, EvolveRound.status, EvolveRound.round_no,
                                EvolveRound.ts)
-                        .where(EvolveRound.model == m)
+                        .where(EvolveRound.model == _query_key)
                         .order_by(EvolveRound.round_no.desc())
                         .limit(int(self._stall_rounds) + 1))).all()
                     hist.extend(rows_m)
             seen: set[str] = set()
             streaks: dict[str, int] = {m: 0 for m in self._models}
+            _cur_lineage2 = self._strategy_lineage_for(self._next_symbol())
             for model, st, _rn, ts in hist:  # 已按 round_no 倒序
-                if model not in streaks or model in seen:
+                # 谱系行归账到管线名键（strategy_drl），其余键原样
+                _acct = ("strategy_drl" if model == _cur_lineage2 else model)
+                if _acct not in streaks or _acct in seen:
                     continue
-                cutoff = cutoffs.get(model)
+                cutoff = cutoffs.get(_acct)
                 if cutoff is not None and ts is not None and ts < cutoff:
-                    seen.add(model)
+                    seen.add(_acct)
                     continue
                 if st == "ok":
-                    seen.add(model)
+                    seen.add(_acct)
                     continue
                 if st == "demo_blocked":
                     # run24 修复：与运行时 _log_round 口径一致——demo_blocked
                     # 行不计入连续拒绝（P1-3 修复只覆盖了运行时路径，重启恢复
                     # 曾把交易所故障期计入 streak，误报 stalled/诱导重置锚点）
-                    seen.add(model)
+                    seen.add(_acct)
                     continue
-                streaks[model] += 1
+                streaks[_acct] += 1
             self._reject_streak.update(streaks)
         except Exception as e:  # noqa: BLE001
             log.warning("[evolve] 读取连续拒绝历史失败: %s", e)
@@ -1322,11 +1567,24 @@ class EvolveEngine(EvolveObservationsMixin):
 
         P4-E1：anchor 由 status() 预取传入——每个模型每轮 status() 只调一次
         best_info，此前 _pipeline_view 内又读一次（前端秒级轮询时重复磁盘 I/O）。
+        2026-10 谱系隔离：strategy_drl 的部署画像（deployed_* / last_outcome）
+        按**谱系名**键读——训练函数 _mark_deployment_status 现以谱系名写入；
+        reject_streak/rounds_total 仍按管线名（引擎级语义，跨谱系保留）。
         """
         out = dict(base)
         streak = int(self._reject_streak.get(model, 0))
         out["reject_streak"] = streak
         out["rounds_total"] = int(self._rounds_total.get(model, 0))
+        # 2026-10 谱系隔离（用户验收：轮次展示要从 1 起）：strategy_drl 的轮次展示
+        # 按**当前谱系自己**已落库的轮次数——换品种/换配置后立刻归位到该谱系的
+        # 计数（新谱系=0，训练后 1、2、3…），而不是进程内跨谱系累计值
+        # （否则新谱系会显示旧谱系的 1908，用户看到"轮次不是从 1 开始"）。
+        if model == "strategy_drl":
+            _cur = self._strategy_lineage_for(self._next_symbol())
+            _n = int(self._lineage_rounds.get(_cur, 0))
+            out["episode"] = _n
+            out["rounds_total"] = _n
+            out["lineage_rounds"] = _n
         stalled = streak >= self._stall_rounds
         out["stalled"] = stalled
         # 真锁死 = 连续未接受 且 被一份"不可能追上"的基线压住。
@@ -1335,8 +1593,17 @@ class EvolveEngine(EvolveObservationsMixin):
         out["anchor_locked"] = bool(stalled and anchor.get("fitness") is not None
                                     and not anchor.get("comparable"))
         out["stall_reason"] = ""
-        # 部署/候选画像：candidate vs deployed 分离（Task 2 契约）
-        _ds = self._deploy_status.get(model, {})
+        # 谱系部署画像：strategy_drl 用当前谱系名（与 _mark_deployment_status 写入端同键）
+        _ds_key = (self._strategy_drl_status.get("lineage_name")
+                   if model == "strategy_drl"
+                   and self._strategy_drl_status.get("lineage_name") else model)
+        _ds = self._deploy_status.get(_ds_key) or self._deploy_status.get(model, {})
+        # 谱系画像为空时从 zoo best 即时回填一次（迁移后首轮轮询即有值，无需等训练）
+        if not _ds.get("deployed_version") and model == "strategy_drl":
+            info = anchor or {}
+            _ds = {**_ds, "deployed_version": info.get("version"),
+                   "deployed_fitness": info.get("fitness"),
+                   "deployed_source": info.get("data_source") or ""}
         out["candidate_fitness"] = _ds.get("candidate_fitness")
         out["deployed_fitness"] = _ds.get("deployed_fitness")
         out["deployed_version"] = _ds.get("deployed_version")
@@ -1344,6 +1611,11 @@ class EvolveEngine(EvolveObservationsMixin):
         out["last_outcome"] = _ds.get("last_outcome") or ""
         out["anchor_mismatch"] = _ds.get("anchor_mismatch") or ""
         out["runtime_reload"] = _ds.get("runtime_reload") or "skipped"
+        # 2026-10 谱系隔离：把当前谱系名一并暴露（前端卡片显示统一命名
+        # DRL_<品种>_<周期>_<指纹>，用户据此确认"当前在用哪份训练文件"）。
+        # 键名用 lineage_name，避免与回合的 lineage(main/challenger) 语义混淆。
+        if model == "strategy_drl":
+            out["lineage_name"] = self._strategy_lineage_for(self._next_symbol())
         if stalled:
             _anchor_txt = ("无锚点" if anchor.get("fitness") is None
                            else f"fitness={anchor['fitness']}"
@@ -1391,9 +1663,13 @@ class EvolveEngine(EvolveObservationsMixin):
         注：元策略训练/部署分支已移除（2026-09-28）——meta_controller 不再是
         进化模型（deploy_model 按 _models 拦截），既有的已注册策略与模型文件
         不受影响，运行时仍可按 model_path 加载使用。
+        2026-10 谱系隔离：deploy_model 现在收**谱系名**（DRL_...，由
+        _train_strategy_drl_once 传入）——谱系名属于 strategy_drl 家族
+        （DRL_ 前缀），按该谱系名注册策略（版本显示跟随谱系 zoo）。
         """
-        if name == "strategy_drl":
-            await self._register_rl_evolve()
+        if name == "strategy_drl" or _strategy_lineage_regex(
+                self._next_symbol(), self._effective_timeframe()).fullmatch(name or ""):
+            await self._register_rl_evolve(name if name != "strategy_drl" else "")
 
     async def _audit_manual_rollback(self, name: str, version: int, *, reason: str,
                                      runtime_reload: dict, registered: bool) -> None:
@@ -1418,8 +1694,13 @@ class EvolveEngine(EvolveObservationsMixin):
         reload 失败时尝试恢复部署前的 best 快照，仍失败则保留现场并返回错误。
         _train_lock 由调用方在必要时持有；本方法不重复加锁。
         """
-        if name not in self._models:
-            return {"ok": False, "error": f"未知模型 {name}，可选：{'/'.join(self._models)}",
+        # 2026-10 谱系隔离：deploy_model 接受**谱系名**（DRL_...，训练函数传入）
+        # 或管线名（factor_miner / strategy_drl=当前谱系别名）。运行时 reload 回调
+        # 与 UI 版本弹层都按谱系名走。
+        if name == "strategy_drl":
+            name = self._strategy_lineage_for(self._next_symbol())
+        if name not in self._deploy_lineages and not name.startswith("DRL_"):
+            return {"ok": False, "error": f"未知模型 {name}，可选：{'/'.join(self._models)} / DRL_ 谱系名",
                     "version": version, "meta": {}, "runtime_reload": {},
                     "registered": False}
         zoo = self.zoo
@@ -1499,7 +1780,14 @@ class EvolveEngine(EvolveObservationsMixin):
         tasks_alive = {t.get_name(): not t.done() for t in self._tasks}
         # P4-E1：锚点画像只读一次（_pipeline_view 与 anchor 字段共用），
         # 消除秒级轮询下的重复 meta.json 磁盘读
-        anchors = {m: self.zoo.best_info(m) for m in self._models}
+        # 2026-10 谱系隔离：strategy_drl 锚点读**当前配置谱系**（DRL_...）——
+        # status/面板/版本显示全部跟随谱系；factor_miner 语义不变。
+        _cur_sym = self._symbols[self._symbol_idx % len(self._symbols)]
+        _cur_lineage = self._strategy_lineage_for(_cur_sym)
+        anchors = {
+            "factor_miner": self.zoo.best_info("factor_miner"),
+            "strategy_drl": self.zoo.best_info(_cur_lineage),
+        }
         # 保活视角：应当存活的训练循环里，有哪几条已经不在了。
         # 「引擎开着但已停训」此前完全不可观测（tasks_alive 算了却无人消费），
         # 这里把它升级为带判定的健康信号，前端/AI 都能据此判断是否真的在跑。
@@ -1527,6 +1815,10 @@ class EvolveEngine(EvolveObservationsMixin):
             "timeframe": self._effective_timeframe(),
             "factor_miner": self._pipeline_view("factor_miner", self._factor_miner_status, anchors["factor_miner"]),
             "strategy_drl": self._pipeline_view("strategy_drl", self._strategy_drl_status, anchors["strategy_drl"]),
+            # 2026-10 谱系隔离：当前配置谱系名（DRL_<品种>_<周期>_<指纹>）——
+            # 前端曲线/版本弹层按它请求 /rounds?model=... / /versions?name=...
+            "strategy_drl_lineage": _cur_lineage,
+            "strategy_drl_alt_lineage": _cur_lineage + "_alt",
             # 锚点（回退基线）画像：fitness 数值 + 口径凭证，前端据此解释"为什么不接受"
             "anchor": anchors,
             "stall_rounds": self._stall_rounds,
@@ -1546,15 +1838,24 @@ class EvolveEngine(EvolveObservationsMixin):
         后台训练又写回 meta（追加版本记录），旧快照 replace 覆盖导致版本记录
         丢失更新；zoo.reset_anchor 含 gzip/复制写盘，放 to_thread 防阻塞事件循环。
         """
-        if name not in self._models:
-            return {"ok": False, "error": f"未知模型 {name}，可选：{'/'.join(self._models)}"}
+        # 2026-10 谱系隔离：锚点重置接受**谱系名**（DRL_...，UI 版本弹层按谱系调）
+        # 与管线名（factor_miner / strategy_drl=当前谱系的旧式别名）两种入参。
+        if name == "strategy_drl":
+            name = self._strategy_lineage_for(self._next_symbol())
+        if name not in self._models and not name.startswith("DRL_"):
+            return {"ok": False, "error": f"未知模型 {name}，可选：{'/'.join(self._models)} / DRL_ 谱系名"}
         async with self._train_lock:
             try:
                 out = await asyncio.to_thread(self.zoo.reset_anchor, name, reason=reason)
             except Exception as e:  # noqa: BLE001
                 log.warning("[evolve] 锚点重置失败(%s): %s", name, e)
                 return {"ok": False, "error": str(e)}
-        self._reject_streak[name] = 0
+        # 2026-10 谱系隔离：streak/rounds_total 是**引擎级**计数，键恒为管线名
+        # （strategy_drl）——谱系名解析后清 streak 必须按管线名键清，否则 UI 的
+        # 锁死横幅（按 strategy_drl 读 streak）看不到重置效果。
+        _pipeline_key = name if name in self._models else (
+            "strategy_drl" if name.startswith("DRL_") else name)
+        self._reject_streak[_pipeline_key] = 0
         try:
             from core.notify import notify
             cleared = out.get("cleared") or {}
@@ -1888,6 +2189,18 @@ class EvolveEngine(EvolveObservationsMixin):
     def _effective_timeframe(self) -> str:
         """训练时间周期：面板独立配置优先，缺省回落 default_timeframe。"""
         return getattr(settings, "evolve_timeframe", "") or settings.default_timeframe
+
+    def _strategy_lineage_for(self, symbol: str) -> str:
+        """当前配置下（品种×周期×训练口径）的策略 DRL 谱系名。
+
+        _train_strategy_drl_once 的 zoo 读写与观测 mixin 的部署模型读取
+        全部走这个名字（DRL_<品种>_<周期>_<指纹>，2026-10 用户验收）。
+        期间配置被面板热更 ⇒ 下一次训练自动落到新谱系文件（旧谱系留档）。
+        """
+        return _strategy_lineage_name(
+            symbol, self._effective_timeframe(),
+            _strategy_drl_train_cfg(getattr(settings, "evolve_strategy_drl_episodes", 8)),
+            list(getattr(settings, "evolve_symbols", []) or []))
 
     # ---- 通用训练循环模板 ----
 
@@ -2727,7 +3040,9 @@ class EvolveEngine(EvolveObservationsMixin):
                     # 仅 PASS 累计；FAIL/INCONCLUSIVE 或部署版本变化即清零（不交易/
                     # 证据不足不算稳定 PASS，杜绝"窗口滑动运气"——v36/v41/v42 教训）。
                     try:
-                        _deploy_ver = (self.zoo.best_info("strategy_drl") or {}).get("version")
+                        # 2026-10 谱系隔离：版本变化检测按当前配置谱系（观测同源）
+                        _deploy_ver = (self.zoo.best_info(
+                            self._strategy_lineage_for(symbol)) or {}).get("version")
                     except Exception:  # noqa: BLE001
                         _deploy_ver = None
                     if _deploy_ver != self._gap01_pass_version:
@@ -2764,7 +3079,7 @@ class EvolveEngine(EvolveObservationsMixin):
 
         # P0-族群：冠军/挑战者 K=2 交替。_pop_round 每完成一轮真实训练递增一次
         # （增量门跳过/故障跳过不计），偶数为冠军轮（走原路径，部署+注册），
-        # 奇数为挑战者轮（独立谱系 strategy_drl_alt，须显著优于冠军才晋升）。
+        # 奇数为挑战者轮（独立谱系，须显著优于冠军才晋升）。
         # 每轮仍只训一个模型 → 墙钟成本不变；多样性来自两条谱系独立进化。
         _pop_on = bool(getattr(settings, "evolve_strategy_drl_population", True))
         # force（手动触发）恒走冠军谱系：手动训练语义是"更新部署模型"，
@@ -2777,14 +3092,23 @@ class EvolveEngine(EvolveObservationsMixin):
         if not _demo_round:
             self._strategy_drl_status["_pop_round"] = _round_no + 1
         self._strategy_drl_status["lineage"] = "challenger" if is_challenger else "main"
-        lineage_name = "strategy_drl_alt" if is_challenger else "strategy_drl"
+        # 2026-10 谱系隔离（用户验收）：训练文件按 DRL_<品种>_<周期>_<配置指纹> 命名。
+        # 冠军谱系 = 当前配置的谱系名；挑战者谱系 = 同名 + "_alt" 后缀（zoo 白名单
+        # 允许字母数字下划线）。配置/品种/周期变更 ⇒ 谱系名变化 ⇒ 自动落到新文件
+        # 从零训；改回旧配置 ⇒ 同名命中旧谱系续训。self._strategy_drl_lineage 在
+        # 迁移（_migrate_strategy_lineage）后更新，训练函数每次进入都按当前配置重算。
+        lineage_name = (self._strategy_lineage_for(symbol)
+                        + ("_alt" if is_challenger else ""))
+        self._strategy_drl_status["lineage_name"] = lineage_name
 
         # 3. 加载本轮谱系的上次最佳模型（续训）。
         # 族群根因修复（2026-09-19）：挑战者谱系若 best 为空（OOS 门失败从未更新），
         # 回退到独立「训练基线」槽位续训，避免每轮从零训练（fitness 恒 0 的死循环）。
+        # 2026-10 谱系隔离：base 槽位住在谱系自己的模型目录内（base.json.gz），
+        # 因此挑战者基线直接按 lineage_name（…_alt）读写，无需额外后缀。
         agent = self.zoo.load_agent(lineage_name)
         if agent is None and is_challenger:
-            agent = self.zoo.load_agent_base("strategy_drl_alt")
+            agent = self.zoo.load_agent_base(lineage_name)
         best_agent = agent
 
         # 连续拒绝 / GAP-01 FAIL from-scratch 重置（仅冠军轮）：
@@ -2982,7 +3306,13 @@ class EvolveEngine(EvolveObservationsMixin):
         else:
             new_fitness = float(_br if _br is not None
                                 else history[-1].get("best_ret") or 0.0)
-        anchor = self.zoo.best_info("strategy_drl")
+        # 2026-10 谱系隔离：锚点/晋升/部署比较全部锚定到**当前谱系名**——
+        # champion_name 是本轮冠军轮要读写的谱系（DRL_<品种>_<周期>_<指纹>），
+        # alt_name 是挑战者谱系（+ _alt）。跨谱系（改配置前后）永不互比：
+        # identity 指纹与 zoo 文件已按谱系隔离，这里只是保持既有硬编码点位语义。
+        champion_name = self._strategy_lineage_for(symbol)
+        alt_name = champion_name + "_alt"
+        anchor = self.zoo.best_info(champion_name)
         prev_fitness = anchor.get("fitness") or 0.0
         self._strategy_drl_status["episode"] += 1
         self._strategy_drl_status["fitness"] = round(new_fitness, 5)
@@ -3021,7 +3351,8 @@ class EvolveEngine(EvolveObservationsMixin):
                 log.warning("[evolve] 策略DRL demo 存档失败: %s", e)
             await self._log_round("strategy_drl", symbol, self._effective_timeframe(),
                                   "demo", new_fitness, status="demo_blocked",
-                                  lineage=("challenger" if is_challenger else "main"))
+                                  lineage=("challenger" if is_challenger else "main"),
+                                  lineage_name=lineage_name)
             return "demo"
 
         # 族群根因修复（2026-09-19）：挑战者轮无论后续 OOS 门/回退结果如何，
@@ -3031,7 +3362,7 @@ class EvolveEngine(EvolveObservationsMixin):
         if is_challenger:
             try:
                 await asyncio.to_thread(self.zoo.save_agent_base,
-                                        result["agent"], "strategy_drl_alt")
+                                        result["agent"], alt_name)
             except Exception as e:  # noqa: BLE001
                 log.warning("[evolve] 挑战者训练基线保存失败: %s", e)
 
@@ -3041,7 +3372,7 @@ class EvolveEngine(EvolveObservationsMixin):
         # 行情一辈子也够不到，只会把每一轮都判成"退化"，进化循环事实上停摆。
         # P0-族群：冠军轮走"退化即回退"；挑战者轮走"显著优于冠军才晋升"——
         # 挑战者永不动部署端（best/flat/注册全保留），只有晋升那一轮才接管冠军槽位。
-        # 挑战者轮的晋升只依赖冠军锚点（best_info("strategy_drl")），与挑战者自身
+        # 挑战者轮的晋升只依赖冠军锚点（当前配置谱系 best_info），与挑战者自身
         # 起点无关——首轮 alt 槽位为空（best_agent=None）也应能与冠军比较。
         promote = False  # 挑战者轮晋升标志（冠军轮恒 False，不用）
         if is_challenger:
@@ -3067,7 +3398,10 @@ class EvolveEngine(EvolveObservationsMixin):
         elif best_agent is not None and anchor.get("comparable"):
             identity_mismatch = _identity_mismatch(anchor, _identity)
             if identity_mismatch:
-                self._mark_deployment_status("strategy_drl", anchor_mismatch=identity_mismatch)
+                # 2026-10 谱系隔离：部署状态按**谱系名**记（与其余
+                # _mark_deployment_status(champion_name, ...) 同键，UI/_pipeline_view 读它）
+                self._mark_deployment_status(champion_name or "strategy_drl",
+                                             anchor_mismatch=identity_mismatch)
                 log.info("[evolve] 策略DRL 锚点身份不可比（%s），跳过回退比较", identity_mismatch)
             oos_report = result.get("oos_report") or {}
             # 2026-10 审计修复（HIGH）：回退比较用**超额**口径（oos_excess）——
@@ -3100,16 +3434,18 @@ class EvolveEngine(EvolveObservationsMixin):
                 except Exception:  # noqa: BLE001
                     pass
                 await self.deploy_model(
-                    "strategy_drl", anchor.get("version") or self.zoo.best_version("strategy_drl"),
+                    champion_name,
+                    anchor.get("version") or self.zoo.best_version(champion_name),
                     outcome="rollback", symbol=symbol, timeframe=self._effective_timeframe(),
                     reason=f"新模型退化({cmp_desc})")
-                self._mark_deployment_status("strategy_drl", outcome="rollback",
+                self._mark_deployment_status(champion_name, outcome="rollback",
                                              candidate_fitness=new_fitness)
                 # P2-13：回退轮次也要落库（此前回退路径漏记，曲线因此长期空白）
                 _oos_report_rb = result.get("oos_report") or {}
                 await self._log_round(
                     "strategy_drl", symbol, self._effective_timeframe(),
                     data_source_used, new_fitness,
+                    lineage_name=lineage_name,
                     status="rollback",
                     oos_ret=_oos_report_rb.get("oos_ret", 0.0) or 0.0,
                     decay=_oos_report_rb.get("decay", 0.0) or 0.0,
@@ -3121,7 +3457,8 @@ class EvolveEngine(EvolveObservationsMixin):
                     "model": "strategy_drl",
                     "fitness": float(new_fitness),
                     "status": "rollback",
-                    "deployed_version": self.zoo.best_version("strategy_drl"),
+                    "lineage_name": champion_name,
+                    "deployed_version": self.zoo.best_version(champion_name),
                 }, source="evolve_engine"))
                 return
         elif best_agent is not None:
@@ -3154,6 +3491,7 @@ class EvolveEngine(EvolveObservationsMixin):
             await self._log_round(
                 "strategy_drl", symbol, self._effective_timeframe(),
                 data_source_used, new_fitness,
+                lineage_name=lineage_name,
                 status="oos_rejected",
                 oos_ret=(result.get("oos_report") or {}).get("oos_ret", 0.0) or 0.0,
                 decay=(result.get("oos_report") or {}).get("decay", 0.0) or 0.0,
@@ -3215,6 +3553,7 @@ class EvolveEngine(EvolveObservationsMixin):
             await self._log_round(
                 "strategy_drl", symbol, self._effective_timeframe(),
                 data_source_used, new_fitness,
+                lineage_name=lineage_name,
                 status="cross_rejected",
                 oos_ret=(result.get("oos_report") or {}).get("oos_ret", 0.0) or 0.0,
                 decay=(result.get("oos_report") or {}).get("decay", 0.0) or 0.0,
@@ -3255,6 +3594,7 @@ class EvolveEngine(EvolveObservationsMixin):
                 await self._log_round(
                     "strategy_drl", symbol, self._effective_timeframe(),
                     data_source_used, new_fitness,
+                    lineage_name=lineage_name,
                     status="longwindow_rejected",
                     oos_ret=(result.get("oos_report") or {}).get("oos_ret", 0.0) or 0.0,
                     decay=(result.get("oos_report") or {}).get("decay", 0.0) or 0.0,
@@ -3278,7 +3618,8 @@ class EvolveEngine(EvolveObservationsMixin):
         if is_challenger and not promote:
             # 挑战者谱系自保护：新模型若相对挑战者自身锚点退化（< 自身×threshold），
             # 只存档不覆盖 alt 槽位——谱系质量优先，退化模型不进族群。
-            alt_anchor = self.zoo.best_info("strategy_drl_alt")
+            # 2026-10 谱系隔离：alt 锚点/存档/落盘全部按 alt_name（谱系名+_alt）。
+            alt_anchor = self.zoo.best_info(alt_name)
             # 2026-10 审计修复（MED）：挑战者自回退须有身份守卫——配置变更（奖励口径/
             # 决策间隔/因子注入等）后，新候选与旧 alt 锚点的 fitness 口径可能不同量级，
             # 硬比较会"新口径更小的 exponent"误判退化并丢谱系。冠军路径已有守卫，
@@ -3290,7 +3631,7 @@ class EvolveEngine(EvolveObservationsMixin):
                 log.info("[evolve] 策略DRL挑战者相对自身退化（%.4f < %.4f×%.2f），只存档不更新谱系",
                          new_fitness, float(alt_prev), self._rollback_threshold)
                 try:
-                    await asyncio.to_thread(self.zoo.save_agent_archive, result["agent"], "strategy_drl_alt",
+                    await asyncio.to_thread(self.zoo.save_agent_archive, result["agent"], alt_name,
                                             meta={"fitness": new_fitness, "timestamp": time.time(),
                                                   "data_source": data_source_used,
                                                   "oos_ret": (result.get("oos_report") or {}).get("oos_ret"),
@@ -3300,6 +3641,7 @@ class EvolveEngine(EvolveObservationsMixin):
                 await self._log_round(
                     "strategy_drl", symbol, self._effective_timeframe(),
                     data_source_used, new_fitness,
+                    lineage_name=lineage_name,
                     status="challenger_degraded",
                     oos_ret=(result.get("oos_report") or {}).get("oos_ret", 0.0) or 0.0,
                     decay=(result.get("oos_report") or {}).get("decay", 0.0) or 0.0,
@@ -3315,7 +3657,7 @@ class EvolveEngine(EvolveObservationsMixin):
                 return
             log.info("[evolve] 策略DRL挑战者更新自身谱系（不晋升，冠军部署不动）")
             try:
-                await asyncio.to_thread(self.zoo.save_agent, result["agent"], "strategy_drl_alt",
+                await asyncio.to_thread(self.zoo.save_agent, result["agent"], alt_name,
                                         meta={"fitness": new_fitness, "timestamp": time.time(),
                                               "data_source": data_source_used,
                                               "oos_ret": (result.get("oos_report") or {}).get("oos_ret"),
@@ -3327,6 +3669,7 @@ class EvolveEngine(EvolveObservationsMixin):
             await self._log_round(
                 "strategy_drl", symbol, self._effective_timeframe(),
                 data_source_used, new_fitness,
+                lineage_name=lineage_name,
                 status="challenger_kept",
                 oos_ret=(result.get("oos_report") or {}).get("oos_ret", 0.0) or 0.0,
                 decay=(result.get("oos_report") or {}).get("decay", 0.0) or 0.0,
@@ -3360,9 +3703,9 @@ class EvolveEngine(EvolveObservationsMixin):
             # 必须在本轮覆盖冠军槽位**之前**先读旧冠军权重，否则读到新模型。
             if is_challenger:
                 try:
-                    old_champ = self.zoo.load_agent("strategy_drl")
+                    old_champ = self.zoo.load_agent(champion_name)
                     if old_champ is not None:
-                        await asyncio.to_thread(self.zoo.save_agent, old_champ, "strategy_drl_alt",
+                        await asyncio.to_thread(self.zoo.save_agent, old_champ, alt_name,
                                                 meta={"fitness": anchor.get("fitness"),
                                                       "timestamp": time.time(),
                                                       "data_source": anchor.get("data_source") or data_source_used,
@@ -3425,7 +3768,7 @@ class EvolveEngine(EvolveObservationsMixin):
             # （next_version 递增 + versions 追加）→ 版本历史留无文件幽灵条目。
             try:
                 await asyncio.to_thread(self.zoo.save_agent, result["agent"],
-                                        "strategy_drl", meta=_accept_meta)
+                                        champion_name, meta=_accept_meta)
             except Exception as e:  # noqa: BLE001
                 log.exception("[evolve] 策略DRL接受路径存档失败: %s", e)
                 self._strategy_drl_status["last_error"] = f"模型存档失败: {e}"
@@ -3433,12 +3776,13 @@ class EvolveEngine(EvolveObservationsMixin):
                 await self._log_round(
                     "strategy_drl", symbol, self._effective_timeframe(),
                     data_source_used, new_fitness, status="save_error",
-                    oos_ret=_err_oos.get("oos_ret", 0.0) or 0.0,
+                      lineage_name=lineage_name,
+                      oos_ret=_err_oos.get("oos_ret", 0.0) or 0.0,
                     decay=_err_oos.get("decay", 0.0) or 0.0,
                     position_ratio=_err_oos.get("oos_position_ratio", 0.0) or 0.0,
                     lineage=("challenger" if is_challenger else "main"))
                 return
-            self._mark_deployment_status("strategy_drl", outcome="accepted",
+            self._mark_deployment_status(champion_name, outcome="accepted",
                                          candidate_fitness=new_fitness)
         try:
             from core.notify import notify
@@ -3457,6 +3801,7 @@ class EvolveEngine(EvolveObservationsMixin):
             await self._log_round(
                 "strategy_drl", symbol, self._effective_timeframe(),
                 "demo", new_fitness,
+                lineage_name=lineage_name,
                 status="demo_blocked",
                 oos_ret=_oos_report_d.get("oos_ret", 0.0) or 0.0,
                 decay=_oos_report_d.get("decay", 0.0) or 0.0,
@@ -3465,8 +3810,10 @@ class EvolveEngine(EvolveObservationsMixin):
             return
         else:
             # 6.1 在兼容格式 JSON 中追加训练元数据（与 web/api/drl.py 同格式）
+            # 2026-10 谱系隔离：flat 元数据同样写谱系文件（rl_adaptive 按
+            # model_path 加载——注册 spec 的 model_path 也已指向谱系 flat）。
             try:
-                flat_path = self.zoo._flat_path("strategy_drl")
+                flat_path = self.zoo._flat_path(champion_name)
                 if flat_path.exists():
                     import json
 
@@ -3524,6 +3871,7 @@ class EvolveEngine(EvolveObservationsMixin):
         await self._log_round(
             "strategy_drl", symbol, self._effective_timeframe(),
             data_source_used, new_fitness,
+            lineage_name=lineage_name,
             status="ok",
             oos_ret=_oos_report.get("oos_ret", 0.0) or 0.0,
             decay=_oos_report.get("decay", 0.0) or 0.0,
@@ -3621,15 +3969,20 @@ class EvolveEngine(EvolveObservationsMixin):
                          selected_factors: Optional[list] = None,
                          round_no: Optional[int] = None,
                          audit: Optional[dict] = None,
-                         lineage: str = "") -> None:
+                         lineage: str = "",
+                         lineage_name: Optional[str] = None) -> None:
         """P2-13：训练轮次落库（evolve_rounds 表）。失败仅记日志，不影响训练流程。
 
         Task 5：audit 为人工操作的审计载荷（manual_rollback 等），与
         selected_factors 一样以 JSON 文本落库（老行 read 端兼容两种格式）。
         lineage：族群谱系（strategy_drl 冠军/挑战者），前端曲线据此分系显示。
+        2026-10 谱系隔离：lineage_name = 训练谱系名（DRL_<品种>_<周期>_<指纹>），
+        strategy_drl 的轮次按谱系名记 model 键（曲线/接口按谱系过滤）。
         """
         # 连续拒绝计数先于落库：锁死判定要在落库失败时依然有效（前端提示依赖它）
         self._rounds_total[model] = int(self._rounds_total.get(model, 0)) + 1
+        # 2026-10 谱系隔离：streak 是引擎级计数，键恒为管线名（strategy_drl）——
+        # 轮次按谱系名落库后，清零/递增仍必须用管线名键（UI 锁死横幅读它）。
         if status == "ok":
             self._reject_streak[model] = 0
         elif status == "demo_blocked":
@@ -3643,15 +3996,26 @@ class EvolveEngine(EvolveObservationsMixin):
         try:
             from core.database import EvolveRound
             from sqlalchemy import select, func, delete
+            # 2026-10 谱系隔离：strategy_drl 的轮次按**谱系名**（DRL_...）记 model 键、
+            # round_no 按谱系连号——曲线/接口按谱系过滤后各自连续；其它管线（factor_miner
+            # 等）保持原 model 键不变。lineage_name 显式传入优先，否则冠军谱系推导。
+            _lineage_key = model
+            if model == "strategy_drl":
+                _lineage_key = (lineage_name
+                                or self._strategy_drl_status.get("lineage_name")
+                                or self._strategy_lineage_for(symbol))
             if round_no is None:
                 async with self.db.session() as s:
                     cur_max = (await s.execute(
                         select(func.max(EvolveRound.round_no))
-                        .where(EvolveRound.model == model))).scalar_one()
+                        .where(EvolveRound.model == _lineage_key))).scalar_one()
                     round_no = int(cur_max or 0) + 1
+            # 2026-10 谱系隔离：同步该谱系的轮次计数（展示层读它；换谱系立即归位）
+            self._lineage_rounds[_lineage_key] = max(
+                int(self._lineage_rounds.get(_lineage_key, 0)), int(round_no or 0))
             async with self.db.session() as s:
                 s.add(EvolveRound(
-                    model=model, symbol=symbol, timeframe=timeframe,
+                    model=_lineage_key, symbol=symbol, timeframe=timeframe,
                     data_source=data_source, round_no=round_no,
                     fitness=float(fitness), oos_ret=float(oos_ret),
                     decay=float(decay), position_ratio=float(position_ratio),
@@ -3663,17 +4027,18 @@ class EvolveEngine(EvolveObservationsMixin):
                 ))
                 # P2-9：每模型保留最近 N 轮（含 demo/oos_rejected/rollback），
                 # 防止 evolve_rounds 表长期运行无界增长、重启全表扫描变慢
+                # 2026-10 谱系隔离：裁剪同样按谱系键（每条谱系独立保留 N 轮）
                 keep = max(100, int(getattr(settings, "evolve_rounds_keep", 500)))
                 # run12 E1：cutoff 查询 + delete 合并为单条 DELETE（标量子查询），
                 # 省一次 aiosqlite 往返（约 -17% 全序列）；无 cutoff 时（表未超
                 # keep 行）子查询返回 NULL，`id < NULL` 恒假 → 不删行，语义等价
                 # （.optim/probe_evolve_merge.py：超阈/未超阈边界逐行对比 PASS）
                 cutoff_subq = (select(EvolveRound.id)
-                               .where(EvolveRound.model == model)
+                               .where(EvolveRound.model == _lineage_key)
                                .order_by(EvolveRound.id.desc())
                                .offset(keep).limit(1).scalar_subquery())
                 await s.execute(delete(EvolveRound)
-                                .where(EvolveRound.model == model,
+                                .where(EvolveRound.model == _lineage_key,
                                        EvolveRound.id < cutoff_subq))
                 await s.commit()
         except Exception as e:  # noqa: BLE001

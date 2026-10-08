@@ -1735,9 +1735,11 @@ class TradingEngine:
                                            meta: dict) -> dict:
         """持续进化部署后的运行时热加载：让当前策略实例使用刚回退/接受的模型。
 
-        只在当前策略确实运行目标模型族时才重载（strategy_drl/rl_evolve → RL 策略，
-        meta_controller → 元控制器）；用户当前用的是其他策略时返回 skipped，
-        绝不替换用户选中的策略。持 _strategy_lock，与 K 线处理互斥。
+        只在当前策略确实运行目标模型族时才重载（strategy_drl/rl_evolve/DRL_ 谱系
+        → RL 策略，meta_controller → 元控制器）；用户当前用的是其他策略时返回
+        skipped，绝不替换用户选中的策略。持 _strategy_lock，与 K 线处理互斥。
+        2026-10 谱系隔离：部署入口现以**谱系名**（DRL_<品种>_<周期>_<指纹>）调用
+        本回调——DRL_ 前缀一律视为 RL 策略族。
         """
         from strategies.rl_adaptive import RLAdaptiveStrategy
         from strategies.meta import MetaController
@@ -1750,7 +1752,9 @@ class TradingEngine:
                     return {"status": "reloaded", "model": model_name, "version": version}
                 return {"status": "failed", "model": model_name, "version": version,
                         "error": "元控制器模型重载失败"}
-            if model_name in ("strategy_drl", "rl_evolve") and isinstance(st, RLAdaptiveStrategy):
+            if ((model_name in ("strategy_drl", "rl_evolve")
+                 or str(model_name or "").startswith("DRL_"))
+                and isinstance(st, RLAdaptiveStrategy)):
                 self._pending_signal = None
                 if st.reload_model():
                     log.info("[engine] RL 策略模型已热加载 (v%d)", version)

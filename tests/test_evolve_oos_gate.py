@@ -116,6 +116,12 @@ def _result(best_ret=0.30, oos_ret=0.05, blocked=False):
     }
 
 
+def _lineage(eng) -> str:
+    """2026-10 谱系隔离：策略 DRL 的模型/版本/轮次按谱系名（DRL_<品种>_<周期>_<指纹>）
+    落——断言与引擎写入端同源推导（此前全用全局 strategy_drl）。"""
+    return eng._strategy_lineage_for(eng._next_symbol())
+
+
 @pytest.fixture
 def engine(tmp_path, monkeypatch):
     from core.bus import EventBus
@@ -159,21 +165,22 @@ async def test_rejected_model_does_not_take_over_live_files(engine):
     但不占版本名额（P4-C2：废模型不得把真改进版挤出版本历史）。"""
     eng, registered, holder = engine
     holder["result"] = _result(blocked=True, oos_ret=-0.2)
-    flat = eng.zoo._flat_path("strategy_drl")
+    lineage = _lineage(eng)
+    flat = eng.zoo._flat_path(lineage)
     flat.write_text(json.dumps({"marker": "old-best"}), encoding="utf-8")
 
     await eng._train_strategy_drl_once()
 
     assert registered == [], "被 OOS 硬门拦截的模型不得注册为实盘策略"
     assert json.loads(flat.read_text(encoding="utf-8")) == {"marker": "old-best"}, \
-        "被拦截的模型不得覆盖实盘读取的 strategy_drl.json"
-    assert not eng.zoo._best_path("strategy_drl").exists()
+        "被拦截的模型不得覆盖实盘读取的谱系模型文件"
+    assert not eng.zoo._best_path(lineage).exists()
     assert "过拟合" in eng._strategy_drl_status["oos_rejected"]
     # P4-C2：被拦模型归档到 archive/ 子目录（保留研究痕迹），但不占版本名额
-    archive_dir = eng.zoo._model_dir("strategy_drl") / "archive"
+    archive_dir = eng.zoo._model_dir(lineage) / "archive"
     assert archive_dir.exists() and any(archive_dir.glob("*.json.gz")), \
         "被拦截模型应归档到 archive/ 以便复盘"
-    assert not eng.zoo.list_versions("strategy_drl"), \
+    assert not eng.zoo.list_versions(lineage), \
         "被拦截模型不得占用版本名额（避免挤掉真正的改进版）"
 
 
@@ -187,5 +194,5 @@ async def test_passing_model_registers_and_uses_summary_fitness(engine):
     assert registered == ["rl_evolve"]
     assert eng._strategy_drl_status["fitness"] == 0.30
     assert eng._strategy_drl_status["oos_rejected"] == ""
-    assert eng.zoo.best_fitness("strategy_drl") == 0.30
-    assert eng.zoo._best_path("strategy_drl").exists()
+    assert eng.zoo.best_fitness(_lineage(eng)) == 0.30
+    assert eng.zoo._best_path(_lineage(eng)).exists()

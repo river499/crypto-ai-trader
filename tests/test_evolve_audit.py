@@ -48,6 +48,16 @@ class _EvolveStub:
             "registered": True, "error": None}
         self._train_lock = __import__("asyncio").Lock()
         self.zoo = _ZooStub()
+        self._symbols = ["ETH/USDT"]
+        self._symbol_idx = 0
+
+    # 2026-10 谱系隔离：/versions /rollback /rounds 会把 strategy_drl 解析为
+    # 当前配置谱系——替身按同规则透传（stub 无真实谱系，返回管线名本身）。
+    def _next_symbol(self):
+        return self._symbols[self._symbol_idx % len(self._symbols)]
+
+    def _strategy_lineage_for(self, symbol: str):
+        return "strategy_drl"
 
     async def deploy_model(self, name, version, **kwargs):
         self.calls.append((name, version, kwargs["outcome"]))

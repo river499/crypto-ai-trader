@@ -67,7 +67,10 @@ async def test_challenger_round_saves_training_base_even_if_oos_rejected(tmp_pat
     eng._strategy_drl_status["_pop_round"] = 1  # 挑战者轮
     await eng._train_strategy_drl_once(force=False)
 
-    assert any(name == "strategy_drl_alt" for _, name in calls), \
+    # 2026-10 谱系隔离：基线按谱系名（DRL_..._alt）保存——断言名 = 当前配置
+    # 谱系 + _alt（与训练写入端同源推导），语义不变：挑战者轮 OOS 失败也存基线。
+    _lineage_alt = eng._strategy_lineage_for(eng._next_symbol()) + "_alt"
+    assert any(name == _lineage_alt for _, name in calls), \
         "挑战者轮 OOS 失败也应保存训练基线"
 
 
@@ -106,4 +109,6 @@ async def test_challenger_round_loads_base_as_fallback(tmp_path, monkeypatch):
 
     eng._strategy_drl_status["_pop_round"] = 1  # 挑战者轮
     await eng._train_strategy_drl_once(force=False)
-    assert "strategy_drl_alt" in loaded, "挑战者轮应从训练基线续训"
+    # 2026-10 谱系隔离：基线兜底按谱系名（DRL_..._alt）加载
+    _lineage_alt = eng._strategy_lineage_for(eng._next_symbol()) + "_alt"
+    assert _lineage_alt in loaded, "挑战者轮应从训练基线续训"

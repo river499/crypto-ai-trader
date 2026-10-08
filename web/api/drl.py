@@ -983,18 +983,43 @@ async def evaluate_oos(name: str, body: OosEvalIn):
 
 @router.post("/models/{name}/delete")
 async def delete_model(name: str, db=Depends(get_db), engine=Depends(get_engine)):
-    """删除已训练模型：删除模型文件 + 对应动态策略 + AiStrategy 记录。"""
+    """删除已训练模型：删除模型文件 + 对应动态策略 + AiStrategy 记录。
+
+    2026-10 谱系隔离（用户验收）：name 可为 DRL_<品种>_<周期>_<指纹> 谱系名——
+    此时删除**谱系全家桶**（模型目录 best/meta/versions/base + flat + 动态策略 +
+    AiStrategy 行）。用户删掉的谱系在下一轮训练时按同名谱系**自动重建训练文件**
+    （从零开始训），引擎无需任何额外操作。
+    """
     import os as _os
+    import shutil as _shutil
+    is_lineage = name.startswith("DRL_")
     path = _model_path(name)
-    if not path.exists():
+    model_dir = MODEL_DIR / name
+    if not path.exists() and not (is_lineage and model_dir.exists()):
         raise HTTPException(status_code=404, detail=f"模型 {name} 不存在")
-    strategy_name = f"rl_{name}"
+    strategy_name = name if is_lineage else f"rl_{name}"
     # 当前正在使用该模型策略时禁止删除
     if engine.strategy.name == strategy_name:
         raise HTTPException(status_code=400, detail="该模型策略正在使用中，请先切换其他策略再删除")
+    # 正在进行的谱系训练禁止删除（否则训练写盘与删除竞态）
     try:
-        # 1. 删除模型文件
-        _os.remove(str(path))
+        evo = getattr(engine, "evolve", None)
+        if is_lineage and evo is not None and evo._strategy_drl_status.get("lineage_name") == name \
+                and evo._strategy_drl_status.get("active"):
+            raise HTTPException(status_code=409, detail="该谱系正在训练中，请稍后再删除")
+    except HTTPException:
+        raise
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        # 1. 删除模型文件（谱系：目录 + flat；非谱系：flat）
+        if is_lineage:
+            if model_dir.exists():
+                _shutil.rmtree(model_dir)
+            if path.exists():
+                _os.remove(str(path))
+        else:
+            _os.remove(str(path))
         # 2. 移除动态策略注册
         from strategies import remove_dynamic, dynamic_names
         if strategy_name in dynamic_names():
@@ -1007,8 +1032,10 @@ async def delete_model(name: str, db=Depends(get_db), engine=Depends(get_engine)
             if row:
                 await s.delete(row)
                 await s.commit()
-        log.info("[drl] 模型 %s 已删除", name)
+        log.info("[drl] 模型 %s 已删除%s", name, "（谱系全家桶）" if is_lineage else "")
         return {"ok": True, "deleted": name}
+    except HTTPException:
+        raise
     except Exception as e:  # noqa: BLE001
         log.exception("[drl] 删除模型失败")
         raise HTTPException(status_code=400, detail=f"删除模型失败: {e}")

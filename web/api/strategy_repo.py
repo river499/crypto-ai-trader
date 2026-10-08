@@ -3,6 +3,7 @@
 所有在本软件生成的策略（内置 / AI 设计 / AI 迭代 / DRL 训练 / 仓库模板）
 都能在这里看到、改名或删除。内置策略受保护不可删除。
 """
+import asyncio
 import logging
 import re
 
@@ -195,7 +196,10 @@ async def repo_all(db=Depends(get_db)):
             "status": s.get("status", "active"), "draft": bool(s.get("draft")),
             "draft_reason": s.get("draft_reason", ""),
             "overfit_inconclusive": s.get("overfit_inconclusive", False),
-            "is_evolve": kind == "进化" or s["name"] == "rl_evolve",
+            # 2026-10 谱系隔离：持续进化产物现按谱系名（DRL_<品种>_<周期>_<指纹>）注册，
+            # 旧名 rl_evolve 保留兼容（历史注册行仍需亮"进化"徽标）
+            "is_evolve": (kind == "进化" or s["name"] == "rl_evolve"
+                          or str(s["name"]).startswith("DRL_")),
             "can_edit": True,
             # 代码本体不内嵌：一份 DRL 权重脚本约 44KB，几十条列表会撑爆响应，
             # 前端按 has_pine 决定走 GET /pine/{name}，按 pine_note 显示原因
@@ -346,12 +350,32 @@ async def repo_rename(body: RenameIn, db=Depends(get_db), engine=Depends(get_eng
 
 @router.post("/delete")
 async def repo_delete(body: DeleteIn, db=Depends(get_db), engine=Depends(get_engine)):
-    """删除动态策略（内置策略不可删除；当前正在使用的不可删除）。"""
+    """删除动态策略（内置策略不可删除；当前正在使用的不可删除）。
+
+    2026-10 谱系隔离（用户验收）：删除的是持续进化训练策略（谱系名 DRL_...）时
+    **连同该谱系的训练文件一起删除**——用户口径："如果训练策略已经被用户删除则
+    再次创建新的训练文件"。若只删策略注册而留下模型文件，下一轮同配置训练会继续
+    读旧 best/flat 续训，用户以为已删除、实际仍沿用旧训练成果，与口径不符；
+    文件删净后，下一轮训练按同名谱系从零重建（版本从 v1 起）。
+    """
     name = body.name.strip()
     if not name or name not in dynamic_names():
         raise HTTPException(status_code=404, detail=f"策略 {name} 不存在或为内置策略")
     if engine.strategy.name == name:
         raise HTTPException(status_code=400, detail="当前正在使用该策略，请先切换到其他策略再删除")
+    # 谱系策略：校验 + 训练中保护（删除会 rmtree 模型目录，训练写盘时删除是竞态）
+    spec = get_dynamic(name) or {}
+    evo = getattr(engine, "evolve", None)
+    is_evolve_lineage = str(name).startswith("DRL_") and spec.get("created_by") == "evolve_engine"
+    if is_evolve_lineage and evo is not None:
+        try:
+            if (evo._strategy_drl_status.get("lineage_name") == name
+                    and evo._strategy_drl_status.get("active")):
+                raise HTTPException(status_code=409, detail="该谱系正在训练中，请稍后再删除")
+        except HTTPException:
+            raise
+        except Exception:  # noqa: BLE001
+            pass
     try:
         remove_dynamic(name)
         from core.database import AiStrategy
@@ -359,7 +383,22 @@ async def repo_delete(body: DeleteIn, db=Depends(get_db), engine=Depends(get_eng
         async with db.session() as s:
             await s.execute(delete(AiStrategy).where(AiStrategy.name == name))
             await s.commit()
+        if is_evolve_lineage and evo is not None:
+            # 训练文件（谱系全家桶）：best/meta/versions/base/archive + flat。
+            # 注意 zoo._model_dir() 会 mkdir，存在性判断必须用 models_dir 直连。
+            import shutil
+            zoo = getattr(evo, "zoo", None)
+            if zoo is not None:
+                model_dir = zoo.models_dir / name
+                if model_dir.exists():
+                    await asyncio.to_thread(shutil.rmtree, model_dir, True)
+                flat = zoo._flat_path(name)
+                if flat.exists():
+                    await asyncio.to_thread(flat.unlink)
+                log.info("[strategy-repo] 谱系策略 %s 已删除（含训练文件，下轮训练将重建）", name)
         return {"ok": True, "deleted": name}
+    except HTTPException:
+        raise
     except Exception as e:  # noqa: BLE001
         log.exception("[strategy-repo] 删除失败")
         raise HTTPException(status_code=400, detail=f"删除失败: {e}")

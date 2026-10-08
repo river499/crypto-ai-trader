@@ -230,7 +230,9 @@ def engine(tmp_path, monkeypatch):
                         lambda df_, cfg_, on_progress=None, extra_dfs=None: holder["result"])
     registered: list = []
     monkeypatch.setattr(ev, "register_dynamic", lambda name, spec: registered.append(name))
-    monkeypatch.setattr(eng, "_register_rl_evolve", lambda: _noop_register(registered))
+    # 2026-10 谱系隔离：_register_rl_evolve 现收谱系名参数（lambda 须接受它）
+    monkeypatch.setattr(eng, "_register_rl_evolve",
+                        lambda lineage_name="": _noop_register(registered))
 
     async def _no_cross(agent, train_symbol, state_window, train_cfg=None):
         return None
@@ -243,13 +245,19 @@ async def _noop_register(registered):
     registered.append("rl_evolve")
 
 
+def _lineage(eng) -> str:
+    """当前配置谱系名（DRL_<品种>_<周期>_<指纹>）——与训练/部署写入端同源。"""
+    return eng._strategy_lineage_for(eng._next_symbol())
+
+
 def _seed_anchor(eng, fitness, data_source, oos_ret=None, identity=None):
     meta = {"fitness": fitness, "data_source": data_source}
     if oos_ret is not None:
         meta["oos_ret"] = oos_ret
     if identity:
         meta.update(identity)
-    eng.zoo.save_agent(_agent(), "strategy_drl", meta=meta)
+    # 2026-10 谱系隔离：锚点按**当前配置谱系**（DRL_...）落——与训练写入端同源
+    eng.zoo.save_agent(_agent(), _lineage(eng), meta=meta)
 
 
 @pytest.mark.asyncio
@@ -263,8 +271,8 @@ async def test_demo_anchor_does_not_block_a_profitable_exchange_model(engine):
 
     await eng._train_strategy_drl_once()
 
-    assert eng.zoo.best_fitness("strategy_drl") == 0.30, "真实模型应重建锚点"
-    assert eng.zoo.best_info("strategy_drl")["data_source"] == "exchange"
+    assert eng.zoo.best_fitness(_lineage(eng)) == 0.30, "真实模型应重建锚点"
+    assert eng.zoo.best_info(_lineage(eng))["data_source"] == "exchange"
     assert registered == ["rl_evolve"]
 
 
@@ -293,8 +301,8 @@ async def test_comparable_exchange_anchor_still_protects(engine):
 
     await eng._train_strategy_drl_once()
 
-    assert eng.zoo.best_fitness("strategy_drl") == 9.0, "同口径退化模型不得覆盖锚点"
-    assert eng.zoo.best_info("strategy_drl")["fitness"] == 9.0
+    assert eng.zoo.best_fitness(_lineage(eng)) == 9.0, "同口径退化模型不得覆盖锚点"
+    assert eng.zoo.best_info(_lineage(eng))["fitness"] == 9.0
 
 
 @pytest.mark.asyncio
@@ -307,8 +315,8 @@ async def test_legacy_anchor_without_identity_does_not_block_new_model(engine):
 
     await eng._train_strategy_drl_once()
 
-    assert eng.zoo.best_fitness("strategy_drl") == 0.30
-    assert eng._deploy_status["strategy_drl"]["anchor_mismatch"]
+    assert eng.zoo.best_fitness(_lineage(eng)) == 0.30
+    assert eng._deploy_status[_lineage(eng)]["anchor_mismatch"]
 
 
 @pytest.mark.asyncio
@@ -334,7 +342,7 @@ async def test_status_exposes_anchor_and_stall(engine):
     assert eng.status()["strategy_drl"]["anchor_locked"] is False
 
     # 重置后（或重启从库里恢复出历史 streak 时）没有基线就谈不上"被基线锁死"
-    eng.zoo.reset_anchor("strategy_drl")
+    eng.zoo.reset_anchor(_lineage(eng))
     view = eng.status()["strategy_drl"]
     assert view["stalled"] is True and view["anchor_locked"] is False
 
@@ -352,13 +360,13 @@ async def test_reset_anchor_via_engine_unlocks_and_reports(engine):
     out = await eng.reset_anchor("strategy_drl", reason="UI 一键重置")
 
     assert out["ok"] is True
-    assert eng.zoo.best_fitness("strategy_drl") is None
+    assert eng.zoo.best_fitness(_lineage(eng)) is None
     assert eng.status()["anchor"]["strategy_drl"]["fitness"] is None
     assert eng._reject_streak["strategy_drl"] == 0
 
     holder["result"] = _result(best_ret=0.28, oos_ret=0.03)
     await eng._train_strategy_drl_once()
-    assert eng.zoo.best_fitness("strategy_drl") == 0.28
+    assert eng.zoo.best_fitness(_lineage(eng)) == 0.28
 
 
 @pytest.mark.asyncio
@@ -389,20 +397,22 @@ async def test_restore_streak_stops_at_anchor_reset(tmp_path):
     db = Database("sqlite+aiosqlite:///:memory:")
     await db.init()
     eng = EvolveEngine(db, EventBus(), tmp_path / "models")
-    eng.zoo.save_agent(_agent(), "strategy_drl",
+    # 2026-10 谱系隔离：strategy_drl 轮次按谱系名记 model 键——
+    # 重置前 6 轮：针对的是那份已作废的 demo 锚点
+    # 重置后 2 轮：才是当前该被数进 streak 的历史
+    _lineage = eng._strategy_lineage_for(eng._next_symbol())
+    eng.zoo.save_agent(_agent(), _lineage,
                        meta={"fitness": 3.916665, "data_source": "demo"})
-    eng.zoo.reset_anchor("strategy_drl")
-    meta = json.loads(eng.zoo._meta_path("strategy_drl").read_text(encoding="utf-8"))
+    eng.zoo.reset_anchor(_lineage)
+    meta = json.loads(eng.zoo._meta_path(_lineage).read_text(encoding="utf-8"))
     cut = datetime.fromtimestamp(meta["anchor_reset"]["timestamp"], tz=timezone.utc).replace(tzinfo=None)
 
     async with db.session() as s:
-        # 重置前 6 轮：针对的是那份已作废的 demo 锚点
         for i in range(1, 7):
-            s.add(EvolveRound(model="strategy_drl", round_no=i, status="rollback",
+            s.add(EvolveRound(model=_lineage, round_no=i, status="rollback",
                               ts=cut - timedelta(minutes=7 - i)))
-        # 重置后 2 轮：才是当前该被数进 streak 的历史
         for i in range(7, 9):
-            s.add(EvolveRound(model="strategy_drl", round_no=i, status="rollback",
+            s.add(EvolveRound(model=_lineage, round_no=i, status="rollback",
                               ts=cut + timedelta(minutes=i - 6)))
         # 没有重置记录的管线：全部历史都算数
         for i in range(1, 4):

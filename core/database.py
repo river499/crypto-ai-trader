@@ -117,7 +117,7 @@ class EvolveRound(Base):
     __tablename__ = "evolve_rounds"
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     ts: Mapped[datetime] = mapped_column(DateTime, default=func.now(), index=True)
-    model: Mapped[str] = mapped_column(String(32), index=True)        # factor_miner / strategy_drl（历史行可能含已移除的 meta_controller）
+    model: Mapped[str] = mapped_column(String(64), index=True)        # factor_miner / strategy_drl / DRL_<品种>_<周期>_<指纹>（谱系名，2026-10 起策略 DRL 轮次按谱系记键；历史行含已移除的 meta_controller）
     symbol: Mapped[str] = mapped_column(String(32), default="")
     timeframe: Mapped[str] = mapped_column(String(16), default="")
     data_source: Mapped[str] = mapped_column(String(16), default="exchange")
@@ -218,6 +218,9 @@ class Database:
                 if cols and "lineage" not in {c[1] for c in cols}:
                     await conn.execute(text(
                         "ALTER TABLE evolve_rounds ADD COLUMN lineage VARCHAR(16) NOT NULL DEFAULT ''"))
+                # 2026-10 谱系隔离（用户验收）：evolve_rounds.model 改存谱系名
+                # （DRL_<品种>_<周期>_<指纹>，alt 更长）——SQLite 动态类型无长度
+                # 约束（VARCHAR(32) 仅文档语义），无需 ALTER；此处仅留迁移注释位。
         log.info("数据库初始化完成: %s", self.engine.url.render_as_string(hide_password=True))
 
     async def close(self) -> None:

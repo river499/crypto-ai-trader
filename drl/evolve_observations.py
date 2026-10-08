@@ -21,7 +21,7 @@ class EvolveObservationsMixin:
     async def _observe_strategy_drl_walkforward(self, df=None) -> Optional[dict]:
         """每轮 strategy DRL 训练后的 walk-forward 多折观测（同品种，不改接受逻辑）。
 
-        用部署中的最佳模型（zoo.load_agent("strategy_drl")）在最近
+        用部署中的最佳模型（当前配置谱系 DRL_<品种>_<周期>_<指纹> 的 best）在最近
         evolve_strategy_drl_walkforward_bars 根K线上切 folds 段做 greedy 评估，
         结果写 models/walkforward_obs.json + 日志摘要，作为"换一段历史也赚"的
         常规可见指标。无模型 / 开关关闭 / 数据不足 → 静默跳过（返回 None）。
@@ -31,11 +31,13 @@ class EvolveObservationsMixin:
         folds = max(1, int(getattr(settings, "evolve_strategy_drl_walkforward_folds", 2) or 0))
         bars = max(2000, int(getattr(settings, "evolve_strategy_drl_walkforward_bars", 6000) or 0))
         min_trades = max(1, int(getattr(settings, "evolve_walkforward_min_trades", 8) or 0))
-        agent = self.zoo.load_agent("strategy_drl")
-        if agent is None:
-            log.info("[evolve] walk-forward观测跳过：无 strategy_drl 最佳模型")
-            return None
+        # 2026-10 谱系隔离：观测部署模型按**当前配置谱系**（与训练/部署同源）
         symbol = self._strategy_drl_status.get("symbol") or self._next_symbol()
+        _obs_lineage = self._strategy_lineage_for(symbol)
+        agent = self.zoo.load_agent(_obs_lineage)
+        if agent is None:
+            log.info("[evolve] walk-forward观测跳过：无 %s 最佳模型", _obs_lineage)
+            return None
         if df is None:
             df = await self._fetch_latest_data(symbol=symbol)
         # 2026-09-21：观测口径与训练窗口解耦——考试要覆盖更长历史（bars），
@@ -63,7 +65,7 @@ class EvolveObservationsMixin:
         import json as _json
         factor_composite: Optional[dict] = None
         factor_mu, factor_sd = 0.0, 1.0
-        flat_path = self.zoo._flat_path("strategy_drl")
+        flat_path = self.zoo._flat_path(_obs_lineage)
         if flat_path.exists():
             try:
                 md = _json.loads(flat_path.read_text(encoding="utf-8"))
@@ -163,11 +165,13 @@ class EvolveObservationsMixin:
         bars = max(2000, int(getattr(settings, "evolve_gap01_bars", 6000) or 0))
         min_trades = max(1, int(getattr(settings, "evolve_gap01_min_trades", 8) or 0))
         mult = max(1.0, float(getattr(settings, "evolve_gap01_cost_multiplier", 2.0) or 0.0))
-        agent = self.zoo.load_agent("strategy_drl")
-        if agent is None:
-            log.info("[evolve] GAP-01观测跳过：无 strategy_drl 最佳模型")
-            return None
+        # 2026-10 谱系隔离：GAP-01 观测按当前配置谱系（与训练/部署同源）
         symbol = self._strategy_drl_status.get("symbol") or self._next_symbol()
+        _obs_lineage = self._strategy_lineage_for(symbol)
+        agent = self.zoo.load_agent(_obs_lineage)
+        if agent is None:
+            log.info("[evolve] GAP-01观测跳过：无当前谱系最佳模型")
+            return None
         if df is None:
             df = await self._fetch_latest_data(symbol=symbol)
         # 2026-09-21：GAP-01 观测与训练窗口解耦——考试按 bars（15000）覆盖更长
@@ -194,7 +198,7 @@ class EvolveObservationsMixin:
         import json as _json
         factor_composite: Optional[dict] = None
         factor_mu, factor_sd = 0.0, 1.0
-        flat_path = self.zoo._flat_path("strategy_drl")
+        flat_path = self.zoo._flat_path(_obs_lineage)
         if flat_path.exists():
             try:
                 md = _json.loads(flat_path.read_text(encoding="utf-8"))
@@ -306,7 +310,9 @@ class EvolveObservationsMixin:
         """
         if not getattr(settings, "evolve_strategy_drl_longwindow_obs", True):
             return
-        if not self.zoo._flat_path("strategy_drl").exists():
+        # 2026-10 谱系隔离：长窗回放按当前配置谱系（与训练/部署同源）
+        symbol = self._strategy_drl_status.get("symbol") or self._next_symbol()
+        if not self.zoo._flat_path(self._strategy_lineage_for(symbol)).exists():
             return
         bars30 = max(1000, int(getattr(settings, "evolve_strategy_drl_longwindow_30d_bars", 8640)))
         bars90 = max(1000, int(getattr(settings, "evolve_strategy_drl_longwindow_90d_bars", 25920)))
@@ -327,7 +333,7 @@ class EvolveObservationsMixin:
         df30 = df.iloc[-bars30:]
         df90 = df.iloc[-bars90:]
         data_ok = len(df30) >= 5000 and len(df90) >= 5000
-        model_path = str(self.zoo._flat_path("strategy_drl"))
+        model_path = str(self.zoo._flat_path(self._strategy_lineage_for(symbol)))
         timeframe = self._effective_timeframe()
 
         def _run(df_part):

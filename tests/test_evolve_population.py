@@ -70,15 +70,21 @@ def engine(tmp_path, monkeypatch):
 
 
 async def test_population_alternates_lineages(engine):
-    """轮次交替：第1轮冠军谱系，第2轮挑战者谱系（各自续训起点不同）。"""
+    """轮次交替：第1轮冠军谱系，第2轮挑战者谱系（各自续训起点不同）。
+
+    2026-10 谱系隔离：槽位名 = DRL_<品种>_<周期>_<指纹>（挑战者 + _alt）——
+    断言改用 eng._strategy_lineage_for 推导（与训练写入端同源），语义不变。
+    """
     eng, registered, holder = engine
+    champ = eng._strategy_lineage_for("BTC/USDT")
+    alt = champ + "_alt"
     holder["result"] = _result(best_ret=0.30, oos_ret=0.05)
 
     await eng._train_strategy_drl_once()
     assert eng._strategy_drl_status["lineage"] == "main"
     assert eng._strategy_drl_status["_pop_round"] == 1
-    # 第 1 轮（冠军轮）：部署端 best 建立 + 注册
-    assert eng.zoo.best_fitness("strategy_drl") == 0.30
+    # 第 1 轮（冠军轮）：部署端 best 建立 + 注册（写入当前配置谱系）
+    assert eng.zoo.best_fitness(champ) == 0.30
     n_reg_after_champion = len(registered)
 
     # 第 2 轮：挑战者轮——只应更新挑战者槽位，冠军不动、不新增注册
@@ -86,14 +92,15 @@ async def test_population_alternates_lineages(engine):
     await eng._train_strategy_drl_once()
     assert eng._strategy_drl_status["lineage"] == "challenger"
     assert eng._strategy_drl_status["_pop_round"] == 2
-    assert eng.zoo.best_fitness("strategy_drl_alt") == 0.31
-    assert eng.zoo.best_fitness("strategy_drl") == 0.30, "挑战者未晋升不得动冠军"
+    assert eng.zoo.best_fitness(alt) == 0.31
+    assert eng.zoo.best_fitness(champ) == 0.30, "挑战者未晋升不得动冠军"
     assert len(registered) == n_reg_after_champion, "挑战者未晋升不得注册新策略"
 
 
 async def test_challenger_promoted_when_significantly_better(engine):
     """挑战者显著优于冠军（OOS > 冠军×1/threshold）→ 晋升接管冠军槽位并注册。"""
     eng, registered, holder = engine
+    champ = eng._strategy_lineage_for("BTC/USDT")
     holder["result"] = _result(best_ret=0.30, oos_ret=0.05)
     await eng._train_strategy_drl_once()  # 冠军轮建立基线
     n_reg_after_champion = len(registered)
@@ -102,13 +109,15 @@ async def test_challenger_promoted_when_significantly_better(engine):
     holder["result"] = _result(best_ret=0.32, oos_ret=0.07)
     await eng._train_strategy_drl_once()
     assert eng._strategy_drl_status["lineage"] == "challenger"
-    assert eng.zoo.best_fitness("strategy_drl") == 0.32, "晋升后冠军槽位应被挑战者接管"
+    assert eng.zoo.best_fitness(champ) == 0.32, "晋升后冠军槽位应被挑战者接管"
     assert len(registered) > n_reg_after_champion, "晋升必须注册新策略"
 
 
 async def test_challenger_kept_when_only_slightly_better(engine):
     """挑战者仅略优于冠军（未达 1/threshold 显著门槛）→ 不晋升，防噪音替换。"""
     eng, registered, holder = engine
+    champ = eng._strategy_lineage_for("BTC/USDT")
+    alt = champ + "_alt"
     holder["result"] = _result(best_ret=0.30, oos_ret=0.05)
     await eng._train_strategy_drl_once()
     n_reg_after_champion = len(registered)
@@ -116,14 +125,15 @@ async def test_challenger_kept_when_only_slightly_better(engine):
     # 0.052 < 0.0526：略好但不到显著门槛 → 不晋升
     holder["result"] = _result(best_ret=0.31, oos_ret=0.052)
     await eng._train_strategy_drl_once()
-    assert eng.zoo.best_fitness("strategy_drl") == 0.30, "略优不得晋升"
-    assert eng.zoo.best_fitness("strategy_drl_alt") == 0.31
+    assert eng.zoo.best_fitness(champ) == 0.30, "略优不得晋升"
+    assert eng.zoo.best_fitness(alt) == 0.31
     assert len(registered) == n_reg_after_champion
 
 
 async def test_force_always_trains_main_lineage(engine):
     """force=True（手动触发）恒走冠军谱系，不受交替节奏影响。"""
     eng, registered, holder = engine
+    champ = eng._strategy_lineage_for("BTC/USDT")
     holder["result"] = _result(best_ret=0.30, oos_ret=0.05)
 
     # 直接两次 force 触发：都应是冠军轮
@@ -131,7 +141,7 @@ async def test_force_always_trains_main_lineage(engine):
     assert eng._strategy_drl_status["lineage"] == "main"
     await eng._train_strategy_drl_once(force=True)
     assert eng._strategy_drl_status["lineage"] == "main"
-    assert eng.zoo.best_fitness("strategy_drl") == 0.30
+    assert eng.zoo.best_fitness(champ) == 0.30
 
 
 async def test_promotion_swaps_old_champion_into_challenger(engine):
@@ -141,14 +151,16 @@ async def test_promotion_swaps_old_champion_into_challenger(engine):
     都保持"曾当过冠军"的强度，多样性不减、信息不丢。
     """
     eng, registered, holder = engine
+    champ = eng._strategy_lineage_for("BTC/USDT")
+    alt = champ + "_alt"
     holder["result"] = _result(best_ret=0.30, oos_ret=0.05)
     await eng._train_strategy_drl_once()  # 冠军轮建立基线 fitness=0.30
 
     # 挑战者显著优于冠军（0.07 > 0.05×1/0.95）→ 晋升
     holder["result"] = _result(best_ret=0.32, oos_ret=0.07)
     await eng._train_strategy_drl_once()
-    assert eng.zoo.best_fitness("strategy_drl") == 0.32, "晋升后冠军槽位被挑战者接管"
+    assert eng.zoo.best_fitness(champ) == 0.32, "晋升后冠军槽位被挑战者接管"
     # 角色互换：旧冠军（fitness=0.30）应转入挑战者槽位，而非被丢弃
-    alt_anchor = eng.zoo.best_info("strategy_drl_alt")
+    alt_anchor = eng.zoo.best_info(alt)
     assert alt_anchor.get("fitness") == 0.30, "旧冠军应转入挑战者槽位"
     assert alt_anchor.get("swapped_from_champion") is True

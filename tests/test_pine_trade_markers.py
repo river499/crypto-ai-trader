@@ -227,10 +227,12 @@ async def test_register_rl_evolve_attaches_real_pine(tmp_path):
     eng = EvolveEngine(_MetaDB(), EventBus(), tmp_path / "models")
     w = 4
     agent = _agent(13 * w + 2, state_window=w)
-    eng.zoo.save_agent_best(agent, "strategy_drl", meta={"fitness": 0.1})
+    # 2026-10 谱系隔离：模型/策略名 = 当前配置谱系（DRL_<品种>_<周期>_<指纹>）
+    _lineage = eng._strategy_lineage_for(eng._next_symbol())
+    eng.zoo.save_agent_best(agent, _lineage, meta={"fitness": 0.1})
     await eng._register_rl_evolve()
-    spec = strategies.get_dynamic("rl_evolve")
-    assert spec.get("pine_code"), "rl_evolve 必须带 pine_code"
+    spec = strategies.get_dynamic(_lineage)
+    assert spec.get("pine_code"), "谱系策略必须带 pine_code"
     buy, sell = _markers(spec["pine_code"])
     assert buy and sell
     assert "rl_adaptive" in spec["pine_code"] or "DRL" in spec["pine_code"]
@@ -246,9 +248,11 @@ async def test_register_rl_evolve_records_note_when_not_exportable(tmp_path):
 
     eng = EvolveEngine(_MetaDB(), EventBus(), tmp_path / "models")
     agent = _agent(13 * 20 + 2, hidden=(64, 64), state_window=20)
-    eng.zoo.save_agent_best(agent, "strategy_drl", meta={"fitness": 0.1})
+    # 2026-10 谱系隔离：模型/策略名 = 当前配置谱系（DRL_...）
+    _lineage = eng._strategy_lineage_for(eng._next_symbol())
+    eng.zoo.save_agent_best(agent, _lineage, meta={"fitness": 0.1})
     await eng._register_rl_evolve()
-    spec = strategies.get_dynamic("rl_evolve")
+    spec = strategies.get_dynamic(_lineage)
     assert not spec.get("pine_code")
     assert spec.get("pine_note")
 

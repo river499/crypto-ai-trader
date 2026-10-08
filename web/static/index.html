@@ -4475,6 +4475,66 @@ function popPos(elem, r) {
   return { left: Math.round(left) + 'px', top: Math.round(top) + 'px', zIndex: 95, ...extra };
 }
 
+/* ── 二级浮层统一治理（2026-10 用户反馈：几乎所有的二级选项都悬空叠在页面上）──────
+   两个系统性缺陷：
+   ① 互斥缺失：导航菜单/表单下拉/持续进化浮层/mac-select 各管各的 open 状态，
+      连点几个就把面板全留在屏幕上，叠成一片"悬空"的面板墙；
+   ② 不跟随：面板是 Teleport 到 body 的 position:fixed，坐标只在打开那一刻按
+      getBoundingClientRect 算一次——页面一滚动或窗口一变化，面板就钉在旧坐标上，
+      与触发按钮脱节（看起来"浮"在无关内容上）。
+   治理方式：广播式互斥（任一浮层打开 → 其余全部自关）+ 跟随（scroll/resize 重算，
+   触发按钮滚出视口则直接关闭，绝不留下无主面板）。 */
+const POPUP_EVT = 'dsh:popup-open';
+let _popupSeq = 0;
+function popupId() { return 'pp' + (++_popupSeq); }
+/* 广播"我打开了"：其余浮层收到即自关（detail.id 是自己的 id，用于跳过自己）。
+   nested=true 表示这是**父浮层内部**的子浮层（如持续进化浮层里的下拉/标的池）——
+   app 级浮层收到嵌套广播不关（否则点开子菜单=父面板消失）；
+   mac-select 之间仍互斥（同级选择器只应有一个展开）。 */
+function popupOpen(id, nested) {
+  document.dispatchEvent(new CustomEvent(POPUP_EVT, {
+    detail: { id: id, nested: !!nested },
+  }));
+}
+/* 绑定互斥监听 + 跟随。getTrigger 返回触发按钮（元素或取值函数）；
+   reposition(r) 收到最新视口矩形后重算面板坐标；close() 关掉本浮层。
+   opts.ignoreNested=true：忽略"父浮层内部的子浮层"广播（app 级父浮层用；否则
+   点开浮层内部的下拉/子菜单会把父浮层自己关掉）。组件型子浮层（mac-select）
+   不传该选项——同级选择器之间仍要互斥（同时只应展开一个）。
+   跟随用 rAF 逐帧核对按钮几何：只监听 scroll/resize 是不够的——**布局位移**
+   （异步数据到达后卡片被撑高、图表尺寸变化、折叠展开…）不触发这两个事件，
+   面板会留在旧坐标上"悬空"（用户验收截图正是这种情况）。
+   几何没变就不写 style（避免每帧无谓重排）。
+   返回解绑函数（关闭时必须调用，否则 rAF 与监听泄漏）。 */
+function popupBind(id, getTrigger, reposition, close, opts) {
+  const ignoreNested = !!(opts && opts.ignoreNested);
+  const onOther = (e) => {
+    if (!e.detail || e.detail.id === id) return;
+    if (ignoreNested && e.detail.nested) return;   // 子浮层打开：父浮层不关
+    close();
+  };
+  document.addEventListener(POPUP_EVT, onOther);
+  let raf = 0, lastKey = '';
+  const tick = () => {
+    const el = typeof getTrigger === 'function' ? getTrigger() : getTrigger;
+    if (!el || !el.isConnected) { close(); return; }
+    const r = el.getBoundingClientRect();
+    // 触发按钮滚出视口/被移出：面板跟着关（否则就是无主面板贴在无关内容上）
+    if (r.bottom < 0 || r.top > innerHeight || r.right < 0 || r.left > innerWidth) {
+      close(); return;
+    }
+    const key = [Math.round(r.left), Math.round(r.top), Math.round(r.bottom),
+                 Math.round(r.width), innerWidth, innerHeight].join(':');
+    if (key !== lastKey) { lastKey = key; reposition(r); }
+    raf = requestAnimationFrame(tick);
+  };
+  raf = requestAnimationFrame(tick);
+  return () => {
+    document.removeEventListener(POPUP_EVT, onOther);
+    if (raf) cancelAnimationFrame(raf);
+  };
+}
+
 const VIEW_KEY = 'cat_view';
 const app = createApp({
   setup() {
@@ -4621,11 +4681,14 @@ const app = createApp({
     // 下拉 fixed 坐标（Teleport 到 body 后按父按钮实际位置定位）
     const menuDropStyle = ref({});
     function toggleMenu(v) {
-      if (openMenu.value === v.key) { openMenu.value = ''; return; }
-      openMenu.value = v.key;
-      // 同步定位（同 toggleFormDrop：消除 nextTick 时序依赖）
+      if (openMenu.value === v.key) { closeAppPopups(''); return; }
       const btn = document.querySelector('[data-menu-key="' + v.key + '"]');
       if (!btn) return;
+      // 互斥 + 跟随：开本菜单前先关掉其它浮层，并绑定滚动跟随（触发按钮出视口即关）
+      appPopupOpen('menu', () => document.querySelector('[data-menu-key="' + v.key + '"]'),
+                   (r) => { menuDropStyle.value = { left: Math.round(r.left) + 'px', top: Math.round(r.bottom + 6) + 'px', zIndex: 90 }; });
+      openMenu.value = v.key;
+      // 同步定位（同 toggleFormDrop：消除 nextTick 时序依赖）
       const r = btn.getBoundingClientRect();
       menuDropStyle.value = { left: Math.round(r.left) + 'px', top: Math.round(r.bottom + 6) + 'px', zIndex: 90 };
     }
@@ -4634,13 +4697,58 @@ const app = createApp({
     const formDrop = ref('');          // '' | 'evolveSymbols' | 'livePool' | 'liveStrategy'
     const formDropStyle = ref({});
     const formDropMenu = ref(null);   // 5 个表单下拉共用：同一时刻只渲染一个
+    /* ── app 内二级浮层的互斥 + 跟随（2026-10 悬空修复）────────────────────────
+       导航菜单 / 表单下拉 / 持续进化浮层 / 曲线谱系菜单四者共用一个"组"：
+       组内互斥由 closeAppPopups 负责；与组件型浮层（mac-select）的互斥由
+       popupOpen 广播负责（对方开了 → 本组全关；本组开了 → 对方自关）。
+       跟随统一交给 popupBind（scroll capture + resize 重算，触发按钮滚出视口即关）；
+       持续进化浮层已有自带的 _evolvePanelAttachSync，不重复绑定。 */
+    const APP_POPUP_ID = popupId();
+    let _appFollow = null;
+    function _appFollowStop() { if (_appFollow) { _appFollow(); _appFollow = null; } }
+    function closeAppPopups(except) {
+      if (except !== 'menu') openMenu.value = '';
+      if (except !== 'form') formDrop.value = '';
+      if (except !== 'lineage') evolveLineageOpen.value = false;
+      // 注意：toggleEvolvePanel(false) 内部会顺带清 formDrop —— 因此它必须在
+      // 打开新浮层之前调用（各 opener 先 appPopupOpen、后置自己的 open 标志）
+      if (except !== 'evolve') toggleEvolvePanel(false);
+      _appFollowStop();
+    }
+    /* 打开本组某个浮层前调用：关掉组内其它 + 广播（组件型浮层据此自关）+ 绑跟随 */
+    function appPopupOpen(except, getTrigger, reposition) {
+      closeAppPopups(except);
+      popupOpen(APP_POPUP_ID, false);
+      if (getTrigger && reposition) {
+        _appFollow = popupBind(APP_POPUP_ID, getTrigger, reposition,
+                               () => closeAppPopups(''),
+                               { ignoreNested: true });   // 子浮层打开不关父浮层
+      }
+    }
+    // 组件型浮层（mac-select）打开时，本组浮层全部自关；但**嵌套**（组件本身就在
+    // 本组浮层内部，如持续进化浮层里的时间周期下拉）不关，否则点开下拉=父面板消失
+    const _onOtherPopup = (e) => {
+      if (!e.detail || e.detail.nested) return;      // 嵌套子浮层：不关父浮层
+      if (e.detail.id === APP_POPUP_ID) return;      // 本组自己的广播（组内互斥由 closeAppPopups 处理）
+      closeAppPopups('');
+    };
+    document.addEventListener(POPUP_EVT, _onOtherPopup);
+    onUnmounted(() => { document.removeEventListener(POPUP_EVT, _onOtherPopup); _appFollowStop(); });
     function toggleFormDrop(key, ev) {
-      if (formDrop.value === key) { formDrop.value = ''; return; }
+      if (formDrop.value === key) { closeAppPopups(''); return; }
+      const btn = (ev && ev.currentTarget) || document.querySelector('[data-form-key="' + key + '"]');
+      if (!btn) return;
+      // 持续进化浮层**内部**的二级菜单（标的池等 .evolve-symbols-pop）：不能把父浮层
+      // 一起关掉（否则点开子菜单=父面板消失）。except 传 'evolve' 保留父浮层。
+      const insideEvolvePanel = !!(btn.closest && btn.closest('.evolve-panel-pop'));
+      appPopupOpen(insideEvolvePanel ? 'evolve' : 'form',
+                   () => (ev && ev.currentTarget && ev.currentTarget.isConnected)
+                         ? ev.currentTarget
+                         : document.querySelector('[data-form-key="' + key + '"]'),
+                   (r) => { formDropStyle.value = popPos(formDropMenu.value, r); });
       formDrop.value = key;
       // 同步定位（事件处理内 currentTarget 有效，不依赖 nextTick 时序）：
       // 若面板 v-if 先渲染而坐标后到，会以空坐标出现在视口左上角，表现为"打不开"
-      const btn = (ev && ev.currentTarget) || document.querySelector('[data-form-key="' + key + '"]');
-      if (!btn) return;
       const r = btn.getBoundingClientRect();
       formDropStyle.value = popPos(null, r);
       // 渲染后才量得到面板真实高度：据此决定是否向上翻，避免贴底时整段甩出屏幕外
@@ -5416,6 +5524,13 @@ const app = createApp({
       const next = force === undefined ? !evolvePanelOpen.value : !!force;
       // 开/关状态转换都清空标的池二级菜单（formDrop），避免浮层关闭后残留旧坐标
       formDrop.value = '';
+      if (next) {
+        // 互斥（2026-10 悬空修复）：打开前先关掉其它二级浮层并广播，
+        // 否则连点几个下拉会把面板全留在屏幕上（叠成"悬空面板墙"）。
+        // 跟随由本浮层自带的 _evolvePanelAttachSync 负责，不重复绑定。
+        closeAppPopups('evolve');
+        popupOpen(APP_POPUP_ID);
+      }
       evolvePanelOpen.value = next;
       if (!next) { _evolvePanelOffEsc(); _evolvePanelDetachSync(); return; }
       _evolvePanelOnEsc();
@@ -5624,25 +5739,27 @@ const app = createApp({
     }
     function setEvolveLineage(name) {
       evolveLineageOpen.value = false;
+      _appFollowStop();
       if (evolveCurveModel.value === name) return;
       setEvolveCurveModel(name);
     }
     function toggleEvolveLineageMenu(ev) {
       ev.stopPropagation();
-      if (!evolveLineageOpen.value) {
-        fetchEvolveLineages();
-        // 定位：按钮下方 6px（与 popPos 同语义），右对齐不越视口
-        const btn = ev.currentTarget;
-        if (btn && btn.getBoundingClientRect) {
-          const r = btn.getBoundingClientRect();
-          const w = Math.min(420, innerWidth * 0.92);
-          const left = Math.round(Math.max(8, Math.min(r.right - w, innerWidth - 8 - w)));
-          const top = (r.bottom + 6 + 300 > innerHeight - 8)
-            ? Math.max(8, r.top - 6 - 300) : Math.round(r.bottom + 6);
-          evolveLineageStyle.value = { zIndex: 96, left: left + 'px', top: top + 'px', width: w + 'px' };
-        }
-      }
-      evolveLineageOpen.value = !evolveLineageOpen.value;
+      if (evolveLineageOpen.value) { closeAppPopups(''); return; }
+      const btn = ev.currentTarget;
+      // 定位：按钮下方 6px（与 popPos 同语义），右对齐不越视口
+      const place = (r) => {
+        const w = Math.min(420, innerWidth * 0.92);
+        const left = Math.round(Math.max(8, Math.min(r.right - w, innerWidth - 8 - w)));
+        const top = (r.bottom + 6 + 300 > innerHeight - 8)
+          ? Math.max(8, r.top - 6 - 300) : Math.round(r.bottom + 6);
+        evolveLineageStyle.value = { zIndex: 96, left: left + 'px', top: top + 'px', width: w + 'px' };
+      };
+      // 互斥 + 跟随（2026-10 悬空修复）：先关其它二级浮层并绑滚动跟随
+      appPopupOpen('lineage', () => (btn && btn.isConnected) ? btn : null, place);
+      evolveLineageOpen.value = true;
+      fetchEvolveLineages();
+      if (btn && btn.getBoundingClientRect) place(btn.getBoundingClientRect());
     }
     function renderEvolveCurve(force) {
       nextTick(()=>{
@@ -8448,6 +8565,8 @@ const app = createApp({
         // 2026-10 谱系切换菜单：点外部收起（触发按钮/弹层都带 .evolve-panel 豁免）
         if (evolveLineageOpen.value && e.target.closest &&
             !e.target.closest('.evolve-panel, .evolve-panel-pop')) evolveLineageOpen.value = false;
+        // 浮层跟随监听随关闭一起解绑（否则关闭后仍在监听滚动/尺寸，且可能误关后续浮层）
+        if (!openMenu.value && !formDrop.value && !evolvePanelOpen.value && !evolveLineageOpen.value) _appFollowStop();
       };
       document.addEventListener('keydown', onKeyEsc);
       document.addEventListener('click', onDocClick);
@@ -8554,7 +8673,7 @@ app.component('MacSelect', {
     disabled: { type: Boolean, default: false }
   },
   emits: ['update:modelValue', 'change'],
-  data() { return { open: false, style: {} }; },
+  data() { return { open: false, style: {}, _unbind: null, _id: '' }; },
   computed: {
     norm() { return (this.options || []).map(o => (typeof o === 'object' && o !== null) ? o : { v: o, l: String(o) }); },
     label() {
@@ -8565,20 +8684,41 @@ app.component('MacSelect', {
   methods: {
     toggle(e) {
       if (this.disabled) return;
-      this.open = !this.open;
-      if (!this.open) return;
-      const r = e.currentTarget.getBoundingClientRect();
+      if (this.open) { this.closeMenu(); return; }
+      const btn = e.currentTarget;
+      const r = btn.getBoundingClientRect();
+      this._id = popupId();
+      this.open = true;
       this.style = popPos(null, r);
+      // ① 互斥：广播自己已打开，其它浮层（含别的 mac-select、导航/表单/进化浮层）自关。
+      //    nested：本下拉本身就在某个浮层内部（如持续进化浮层里的时间周期）——
+      //    此时不关父浮层，只关同级的其它选择器。
+      const nested = !!(btn.closest && btn.closest('.evolve-panel-pop, .macsel-menu, .ui-modal'));
+      popupOpen(this._id, nested);
+      // ② 跟随：滚动/尺寸变化重算坐标，触发按钮滚出视口即关闭（修"悬空"）
+      this._unbind = popupBind(
+        this._id,
+        () => this.$el && this.$el.querySelector('.macsel-btn'),
+        (rr) => { this.style = popPos(this.$refs.menu, rr); },
+        () => this.closeMenu());
       // 第二次带真实元素复钳：面板高度只有渲染出来才知道（现由 --panel-max-h 限制上界）
       this.$nextTick(() => { if (this.open) this.style = popPos(this.$refs.menu, r); });
     },
-    pick(o) { this.$emit('update:modelValue', o.v); this.$emit('change', o.v); this.open = false; }
+    closeMenu() {
+      this.open = false;
+      if (this._unbind) { this._unbind(); this._unbind = null; }
+    },
+    pick(o) {
+      this.$emit('update:modelValue', o.v);
+      this.$emit('change', o.v);
+      this.closeMenu();
+    }
   },
   mounted() {
-    this._doc = (e) => { if (this.open && e.target && e.target.closest && !e.target.closest('.menu-drop') && !e.target.closest('.macsel-menu')) this.open = false; };
+    this._doc = (e) => { if (this.open && e.target && e.target.closest && !e.target.closest('.menu-drop') && !e.target.closest('.macsel-menu')) this.closeMenu(); };
     document.addEventListener('click', this._doc);
   },
-  beforeUnmount() { document.removeEventListener('click', this._doc); },
+  beforeUnmount() { document.removeEventListener('click', this._doc); this.closeMenu(); },
   template: `
     <div class="menu-drop" :class="{open: open}" style="position:relative;width:100%;min-width:0">
       <button type="button" class="mac-input macsel-btn" :disabled="disabled" :aria-expanded="open?'true':'false'" aria-haspopup="true" @click.stop="toggle($event)">
