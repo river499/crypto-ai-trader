@@ -699,7 +699,11 @@ class EvolveEngine(EvolveObservationsMixin):
         # 循环体之外逸出，那条 asyncio 任务会直接结束，而 _running/_enabled 仍是
         # True——引擎对外依然显示"运行中"，实际已永久停训，只能重启进程或手动
         # 关开一次开关。下面这组状态供 _supervise_loop 周期巡检并重建死循环。
-        self._loop_names = ("evolve_factor_miner", "evolve_strategy_drl")
+        # 2026-10 配置关闭：_loop_names 与 _loop_factories 同源（按
+        # evolve_strategy_drl_enabled 过滤）——保活监督/恢复不会对已关闭的
+        # 循环重建（否则 factories[name] KeyError → 引擎启动失败）。
+        _active_loops = list(self._loop_factories())
+        self._loop_names = tuple(_active_loops) if _active_loops else ("evolve_factor_miner",)
         self._restarts: dict[str, int] = {n: 0 for n in self._loop_names}
         self._last_restart: dict[str, float] = {n: 0.0 for n in self._loop_names}
         self._supervise_interval = 30.0
