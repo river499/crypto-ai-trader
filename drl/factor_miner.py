@@ -259,7 +259,11 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
         ic = env._ics.iloc[env._t, env.cols.index(i)]
         ic = 0.0 if ic != ic else ic
         weights[i] = ic if abs(ic) > 1e-6 else 0.01
-    combo = composite_factor(mat, weights, method="ic", z_mode="expanding")
+    # 2026-10 限本标挖掘：weights 键是 env 过滤后的裸因子名（adx_14），
+    # 外部 mat 仍是多标矩阵（列名带前缀）→ composite_factor 找不到列 → 报
+    # "没有可用于合成的因子"。合成必须用 env 内部过滤后的 mat（env.mat，
+    # 行数不变、列已对齐裸名），OOS 切片语义不变。
+    combo = composite_factor(env.mat, weights, method="ic", z_mode="expanding")
 
     # ---- OOS 段安检（agent 从未见过，只报告） ----
     report: dict[str, Any] = {"enabled": False}
