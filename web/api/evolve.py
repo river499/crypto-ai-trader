@@ -13,6 +13,8 @@ _CONFIG_KEYS = {
     "rolling_window", "rollback_threshold", "factor_miner_episodes",
     "strategy_drl_episodes", "vol_penalty", "oos_min_bars",
     "cross_symbol_oos", "min_new_bars",
+    # 降池保护确认位（操作位，非配置项）：主动保存带 true 放行收缩标的池
+    "confirm_shrink",
     # 因子训练目标口径（net=扣成本净收益 / ic=抽象评分；2026-09-29 成本对齐修复）
     "factor_miner_fitness_mode", "factor_miner_cost_per_turn",
     "factor_miner_net_fitness_scale",
@@ -180,12 +182,21 @@ async def rounds(model: str = "strategy_drl",
     抛出为 500（此前全部吞掉返回 200 空列表，前端无法区分"无数据"与"出错"）；
     total 返回真实计数（此前是 limit 截断后的行数，分页语义错误）。
     P2：limit 用 FastAPI Query 校验（此前裸 int() 对非法输入抛 ValueError → 500）。
+    2026-10 谱系隔离（用户验收）：strategy_drl 轮次按**谱系名**（DRL_<品种>_<周期>_<指纹>）
+    记 model 键——传 "strategy_drl" 自动解析为**当前配置谱系**；直接传谱系名按该
+    谱系查询（曲线切换历史谱系）。factor_miner 语义不变。
     """
     from sqlalchemy import select, func
     from core.database import EvolveRound
     if model not in ("factor_miner", "strategy_drl"):
-        raise HTTPException(status_code=400, detail=f"未知模型 {model}，可选：factor_miner / strategy_drl")
+        # 谱系名（DRL_ 前缀）也放行——按谱系查历史曲线
+        if not (model.startswith("DRL_") and _MODEL_NAME_RE.fullmatch(model)):
+            raise HTTPException(status_code=400,
+                                detail=f"未知模型 {model}，可选：factor_miner / strategy_drl / DRL_ 谱系名")
     evolve = _get_evolve(request)
+    if model == "strategy_drl":
+        # 当前配置谱系（DRL_<品种>_<周期>_<指纹>）
+        model = evolve._strategy_lineage_for(evolve._next_symbol())
     out: list = []
     total = 0
     try:
@@ -228,11 +239,61 @@ async def rounds(model: str = "strategy_drl",
     return {"model": model, "rounds": out, "total": total}
 
 
+@router.get("/lineages")
+async def lineages(request: Request = None):
+    """列出全部策略 DRL 谱系（2026-10 谱系隔离，用户验收）。
+
+    返回每个谱系的：谱系名、品种/周期、配置指纹、best 版本/fitness、轮次数——
+    前端曲线谱系切换器与「策略工坊」版本显示共用本接口。
+    """
+    from sqlalchemy import select, func
+    from core.database import EvolveRound
+    evolve = _get_evolve(request)
+    out: list = []
+    async with evolve.db.session() as s:
+        rows = (await s.execute(
+            select(EvolveRound.model, func.count(), func.max(EvolveRound.round_no),
+                   func.max(EvolveRound.fitness))
+            .where(EvolveRound.model.like("DRL_%"))
+            .group_by(EvolveRound.model))).all()
+    for name, n_rounds, max_round, max_fit in rows:
+        best = evolve.zoo.best_info(name)
+        # 谱系名解析：DRL_<品种>_<周期>_<指纹8>（品种里的 / 与 : 已规整成 _，
+        # 挑战者谱系另带 _alt 后缀）。注意品种本身可能含下划线（BTC/USDT →
+        # BTC_USDT），因此周期/指纹从**尾部**取，不能按固定下标取 parts[1..3]。
+        core = name[:-4] if name.endswith("_alt") else name
+        is_alt = name.endswith("_alt")
+        parts = core.split("_")[1:]          # 去掉 DRL 前缀
+        sym = tf = fp = ""
+        if len(parts) >= 3:
+            fp = parts[-1]
+            tf = parts[-2]
+            sym = "_".join(parts[:-2]).replace("_", "/")
+        out.append({
+            "name": name, "alt": is_alt, "symbol": sym, "timeframe": tf,
+            "fingerprint": fp,
+            "rounds": int(n_rounds or 0), "round_no_max": int(max_round or 0),
+            "best_version": evolve.zoo.best_version(name) or 0,
+            "best_fitness": evolve.zoo.best_fitness(name),
+            "last_fitness": float(max_fit or 0.0),
+            "deployed_version": best.get("version") or 0,
+            "active": name == evolve._strategy_lineage_for(evolve._next_symbol()),
+        })
+    out.sort(key=lambda x: (not x["active"], -x["rounds"]))
+    return {"lineages": out, "current": evolve._strategy_lineage_for(evolve._next_symbol())}
+
+
 @router.get("/versions")
 async def versions(name: str = "factor_miner", request: Request = None):
-    """列出指定模型的版本（含身份/部署元数据摘要）。"""
+    """列出指定模型的版本（含身份/部署元数据摘要）。
+
+    2026-10 谱系隔离：name=strategy_drl 解析为**当前配置谱系**（DRL_...）；
+    直接传谱系名按该谱系列版本（曲线谱系切换的版本弹层用）。
+    """
     name = _validate_model_name(name)
     evolve = _get_evolve(request)
+    if name == "strategy_drl":
+        name = evolve._strategy_lineage_for(evolve._next_symbol())
     return {"versions": evolve.zoo.list_versions(name),
             "best_version": evolve.zoo.best_version(name),
             "best_fitness": evolve.zoo.best_fitness(name),
@@ -246,9 +307,13 @@ async def rollback(name: str, version: int = Query(..., ge=1), request: Request 
     P4-E1：与训练写路径互斥（_train_lock）——后台 save_agent/save_agent_best
     对同一份 meta.json/best.json.gz 读改写，无锁时 rollback 与训练并发会互相
     覆盖（丢失版本记录/锚点分裂）。手动回退落 manual_rollback 审计轮次。
+    2026-10 谱系隔离：name=strategy_drl 解析为当前配置谱系；直接传谱系名按该
+    谱系回退（版本弹层随谱系切换）。
     """
     name = _validate_model_name(name)
     evolve = _get_evolve(request)
+    if name == "strategy_drl":
+        name = evolve._strategy_lineage_for(evolve._next_symbol())
     async with evolve._train_lock:
         result = await evolve.deploy_model(
             name, version, outcome="manual_rollback", reason="UI 手动回退")

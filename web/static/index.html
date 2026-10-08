@@ -1415,7 +1415,10 @@
   .evolve-legend-dot.orange{background:var(--orange)}
   .evolve-legend-dot.blue{background:var(--accent)}
   .evolve-legend-dash{display:inline-block;width:12px;height:0;border-top:1.5px dashed var(--orange);opacity:.75}
-  .evolve-model-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+  .evolve-model-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;align-items:start}
+  /* align-items:start：卡片高度贴内容，不拉伸等高 —— 等高会把内容少的卡下半截拉出大片空白
+     （用户验收"排版突兀"）。2026-09-28 元策略管线移除后模型只剩 2 个 ⇒ 列模板由 3 改 2，
+     原先第三列永远空着一个洞；将来若新增第三个训练模型，把本行改回 repeat(3,...) 即可。 */
   .evolve-model-card{min-width:0;margin:0!important;padding:12px;display:flex;flex-direction:column;gap:6px;background:color-mix(in srgb,var(--bg-2) 35%,transparent)}
   /* 分区标签（模型状态 · 部署与成果）：计划原漏了 .lab 规则，本任务补录
      （Task 4 执行期发现类已插入模板但无样式）。限定 .evolve-page 作用域。 */
@@ -1458,7 +1461,7 @@
   .evolve-lab table{min-width:560px}
   @media (max-width:1100px){
     .evolve-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
-    .evolve-model-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+    /* 模型卡主断点已是 2 列（元策略移除后），此档无需再降 */
   }
   @media (max-width:700px){
     .evolve-kpis{grid-template-columns:1fr}
@@ -2595,6 +2598,8 @@
                 <tr v-for="s in filteredAllStrategies" :key="s.key">
                   <td class="font-medium">
                     <span class="font-mono">{{s.name}}</span>
+                    <!-- 2026-10 谱系隔离：训练版本跟随谱系显示（持续进化策略原无版本列） -->
+                    <span v-if="s.version" class="pill" style="margin-left:4px" title="该策略当前训练版本（回退/查看版本见持续进化面板）">{{s.version}}</span>
                     <span v-if="s.based_on" class="text-[length:var(--tbl-fs)] text-slate-500">基于 {{s.based_on}}</span>
                     <!-- L2：草稿（未证明）= 过拟合未过 / 样本外证据不足。仍可手动启用，
                          但系统不把它当可用策略：不当迭代父代、AI 不接管调参 -->
@@ -2711,6 +2716,8 @@
                   <tbody>
                     <tr v-for="s in filteredUnifiedStrategies" :key="s.key || s.name">
                       <td class="font-medium"><span class="font-mono">{{s.name}}</span>
+                        <!-- 2026-10 谱系隔离：训练版本跟随谱系显示 -->
+                        <span v-if="s.version" class="pill" style="margin-left:4px" title="该策略当前训练版本（回退/查看版本见持续进化面板）">{{s.version}}</span>
                         <span v-if="s.is_meta" class="pill" style="background:rgba(191,90,242,.2);color:#d6a4f5;margin-left:4px">元</span>
                         <span v-if="s.is_evolve" class="pill" style="background:rgba(13,204,130,.15);color:#0DCC82;margin-left:4px">进化</span>
                         <span v-if="s.internal_only" class="pill" style="background:rgba(245,158,10,.15);color:#F59E0A;margin-left:4px" title="该策略仅能在本软件内运行，无 TradingView Pine 代码">仅软件内运行</span>
@@ -3626,6 +3633,38 @@
                 <button class="mac-seg-btn" :class="evolveCurveModel==='factor_miner'?'active':''" @click="setEvolveCurveModel('factor_miner')">因子挖掘</button>
                 <button class="mac-seg-btn" :class="evolveCurveModel==='strategy_drl'?'active':''" @click="setEvolveCurveModel('strategy_drl')">策略 DRL</button>
               </div>
+              <!-- 2026-10 谱系隔离（用户验收）：DRL 训练文件按谱系隔离（DRL_<品种>_<周期>_<指纹>），
+                   版本/曲线显示跟随到谱系。此处切换查看任意谱系（含被删除后重建/历史配置）；
+                   「当前谱系」回到实时跟随。下拉与页头浮层同款定位/关闭语义（点外部收起由
+                   onDocClick 统一处理——菜单项带 .evolve-panel 类名豁免）。 -->
+              <div class="mac-seg evolve-panel" style="position:relative">
+                <button class="mac-seg-btn" :class="String(evolveCurveModel).startsWith('DRL_')?'active':''"
+                        @click="toggleEvolveLineageMenu($event)" aria-haspopup="true" :aria-expanded="evolveLineageOpen?'true':'false'">
+                  谱系{{ String(evolveCurveModel).startsWith('DRL_') ? '·已切换' : '' }}<svg width="10" height="10" style="margin-left:4px;vertical-align:-1px"><use href="#i-list"/></svg>
+                </button>
+                <div v-if="evolveLineageOpen" class="menu-sub evolve-panel-pop" style="position:fixed;z-index:96"
+                     :style="evolveLineageStyle" @click.stop>
+                  <div class="evolve-pop-head"><span>训练谱系（DRL_<品种>_<周期>_<指纹>）</span><span style="flex:1"></span>
+                    <button class="mac-btn btn-sm" style="padding:2px 9px" @click="evolveLineageOpen=false">收起</button></div>
+                  <div class="evolve-pop-group">
+                    <button class="mac-btn" style="width:100%;text-align:left;padding:6px 10px"
+                            :class="evolveCurveModel==='strategy_drl'?'evolve-accent':''"
+                            @click="setEvolveLineage('strategy_drl')">
+                      当前配置谱系（实时跟随）
+                    </button>
+                    <div v-for="L in evolveLineages" :key="L.name"
+                         class="flex items-center gap-2" style="padding:6px 10px;cursor:pointer;border-top:1px solid var(--border)"
+                         @click="setEvolveLineage(L.name)">
+                      <span class="font-mono text-[length:var(--fs-caption)]" :style="{color:L.active?'var(--accent)':'inherit'}">{{L.name}}</span>
+                      <span v-if="L.alt" class="pill" style="background:rgba(245,158,10,.15);color:#F59E0A">挑战者</span>
+                      <span class="ml-auto text-[length:var(--fs-caption)] text-slate-500">v{{L.best_version}} · {{L.rounds}}轮</span>
+                    </div>
+                    <div v-if="!evolveLineages.length" class="text-[length:var(--fs-caption)] text-slate-500" style="padding:6px 10px">
+                      暂无历史谱系——切换品种/周期/训练配置后自动创建新谱系文件
+                    </div>
+                  </div>
+                </div>
+              </div>
               <!-- 快捷范围：默认已是全量，这里给"快速回到最近一段"的入口 -->
               <div class="mac-seg">
                 <button class="mac-seg-btn" @click="setEvolveRange(null)">全部</button>
@@ -3668,6 +3707,9 @@
             <div class="flex items-center gap-2 mb-2 evolve-model-head">
               <span class="text-[length:var(--fs-footnote)] font-semibold"><svg width="14" height="14" :style="{color:m.color,verticalAlign:'-2px',marginRight:'3px'}"><use :href="m.icon"/></svg>{{m.name}} <span class="pill" :style="{background:m.pillBg,color:m.pillColor,marginLeft:'2px'}">PPO</span></span>
               <span v-if="evolveModel(m.key).symbol" class="text-[length:var(--fs-caption)] px-2 py-0.5 rounded" :style="{background:m.chipBg,color:m.chipColor}">{{evolveModel(m.key).symbol}}</span>
+              <!-- 2026-10 谱系隔离：显示当前训练谱系（统一命名 DRL_品种_周期_指纹）——
+                   用户据此确认"当前在用哪份训练文件"，与策略列表里的策略名一致 -->
+              <span v-if="m.key==='strategy_drl' && evolveModel(m.key).lineage_name" class="text-[length:var(--fs-caption)] font-mono text-slate-500" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" :title="'当前训练谱系（训练文件名）：'+evolveModel(m.key).lineage_name">{{evolveModel(m.key).lineage_name}}</span>
               <span class="text-[length:var(--fs-caption)] text-slate-500">上次训练：{{evolveModel(m.key).last_run ? fmtTs(evolveModel(m.key).last_run * 1000) : '尚未运行'}}</span>
               <span class="ml-auto text-[length:var(--fs-caption)] font-mono">{{evolveModel(m.key).episode||0}} 轮</span>
             </div>
@@ -5022,13 +5064,18 @@ const app = createApp({
     }
     async function showEvolveVersions(name) {
       const requestId = ++evolveVersionRequest;
-      evolveVersionName.value = name;
+      // 2026-10 谱系隔离：策略 DRL 的版本弹层按**当前曲线所选谱系**查（DRL_... 或
+      // 当前配置谱系由后端解析）；factor_miner 语义不变。标题显示谱系名。
+      const queryName = (name === 'strategy_drl')
+        ? (String(evolveCurveModel.value).startsWith('DRL_') ? evolveCurveModel.value : 'strategy_drl')
+        : name;
+      evolveVersionName.value = queryName;
       evolveVersions.value = [];
       evolveBestVersion.value = 0;
       evolveVersionsOpen.value = true;
       try {
-        const d = await api('/evolve/versions?name='+name);
-        if (requestId !== evolveVersionRequest || evolveVersionName.value !== name) return;
+        const d = await api('/evolve/versions?name='+encodeURIComponent(queryName));
+        if (requestId !== evolveVersionRequest || evolveVersionName.value !== queryName) return;
         evolveVersions.value = d.versions || [];
         evolveBestVersion.value = d.best_version || 0;
       } catch(e) {
@@ -5120,6 +5167,10 @@ const app = createApp({
       const changes = {
         symbols: _raw.map(s=>String(s).trim().toUpperCase()).filter(Boolean),
         timeframe: evolveConfig.timeframe || null,
+        // 2026-10 降池保护配合：主动点「保存」= 显式确认收缩标的池
+        // （后端对收缩要求 confirm_shrink=true，防隔夜静默回写拆掉多标矩阵；
+        // 用户主动保存总是带确认位，收缩到任意数量（含单标）都放行）
+        confirm_shrink: true,
       };
       try {
         const d = await api('/evolve/config', {method:'POST', body:JSON.stringify(changes)});
@@ -5323,6 +5374,35 @@ const app = createApp({
       const w = Math.min(330, innerWidth * 0.92);
       return Math.round(Math.max(8, Math.min(r.right - w, innerWidth - 8 - w))) + 'px';
     };
+    // 面板是 Teleport 到 body 的 position:fixed 元素，坐标取自「打开那一刻」按钮的矩形；
+    // 打开后页面一滚动，按钮走了、面板钉在原地 —— 表现为"悬空在图上"（用户验收 2026-09-30）。
+    // 修复：打开期间监听 scroll（capture 捕获所有滚动容器）+ resize，用按钮**实时**矩形重算位置。
+    let _evolvePanelSync = null;
+    function _evolvePanelAttachSync() {
+      if (_evolvePanelSync) return;
+      _evolvePanelSync = () => {
+        if (!evolvePanelOpen.value) return;
+        const btn = document.querySelector('[data-form-key="evolvePanel"]');
+        const el = document.querySelector('.evolve-panel-pop');
+        if (!btn || !el) return;
+        const r = btn.getBoundingClientRect();
+        // 按钮滚出视口（页头不可见）时把面板一并带出屏外，避免残影悬在内容上
+        if (r.bottom < 0 || r.top > innerHeight) {
+          evolvePanelStyle.value = Object.assign({}, evolvePanelStyle.value, { top: '-9999px' });
+          return;
+        }
+        evolvePanelStyle.value = Object.assign(popPos(el, r), { left: _evolvePanelLeft(r) });
+      };
+      // capture=true：页面级滚动与内层滚动容器（.mac-body 等）的滚动事件都能收到
+      addEventListener('scroll', _evolvePanelSync, { capture: true, passive: true });
+      addEventListener('resize', _evolvePanelSync);
+    }
+    function _evolvePanelDetachSync() {
+      if (!_evolvePanelSync) return;
+      removeEventListener('scroll', _evolvePanelSync, { capture: true });
+      removeEventListener('resize', _evolvePanelSync);
+      _evolvePanelSync = null;
+    }
     let _evolveEscHandler = null;
     function _evolvePanelOffEsc() {
       if (_evolveEscHandler) { document.removeEventListener('keydown', _evolveEscHandler); _evolveEscHandler = null; }
@@ -5337,8 +5417,9 @@ const app = createApp({
       // 开/关状态转换都清空标的池二级菜单（formDrop），避免浮层关闭后残留旧坐标
       formDrop.value = '';
       evolvePanelOpen.value = next;
-      if (!next) { _evolvePanelOffEsc(); return; }
+      if (!next) { _evolvePanelOffEsc(); _evolvePanelDetachSync(); return; }
       _evolvePanelOnEsc();
+      _evolvePanelAttachSync();
       const btn = document.querySelector('[data-form-key="evolvePanel"]');
       if (!btn) return;
       const r = btn.getBoundingClientRect();
@@ -5495,10 +5576,19 @@ const app = createApp({
       try {
         // limit=1000（接口上限）：库里每个模型已有 501 轮，原先只取 120 ⇒ 看不到完整走势。
         // 单次响应约 130KB / 250ms 实测，10s 轮询完全可接受；未变化时由数据指纹门控跳过重绘。
-        const d = await api('/evolve/rounds?model='+model+'&limit=1000');
+        // 2026-10 谱系隔离：model=strategy_drl 时后端自动解析为**当前配置谱系**（DRL_...），
+        // 直接传 DRL_ 谱系名则查该谱系的历史曲线（谱系切换器用）。
+        const d = await api('/evolve/rounds?model='+encodeURIComponent(model)+'&limit=1000');
         evolveRoundsErr.value = false;
         if (d && d.rounds) {
           evolveRounds[model] = d.rounds || [];
+          // 后端把 strategy_drl 解析成谱系名返回（d.model）——按**谱系名**缓存，
+          // 谱系切换/轮询都命中同一份缓存，避免同一谱系两份键。
+          const cacheKey = (model === 'strategy_drl' && d.model && d.model !== model) ? d.model : model;
+          if (cacheKey !== model) {
+            evolveRounds[cacheKey] = d.rounds || [];
+            evolveRoundsTotal[cacheKey] = d.total || (d.rounds || []).length;
+          }
           evolveRoundsTotal[model] = d.total || (d.rounds || []).length;
         }
         // 数据异步到达后必须重绘（否则 renderEvolveCurve 在数据前执行会因 rows 空直接返回，曲线永远空白）。
@@ -5518,6 +5608,41 @@ const app = createApp({
       fetchEvolveRounds(m);
       // 已缓存的数据立即重绘（fetch 完成后也会再绘一次，保证无数据时清掉旧曲线）
       renderEvolveCurve();
+    }
+    // 2026-10 谱系隔离（用户验收）：策略 DRL 曲线按**谱系**查看——
+    // lineageList 来自 /evolve/lineages（谱系名/品种/周期/指纹/轮次数/active），
+    // 切换即按谱系名拉 /rounds?model=DRL_...（后端按谱系键返回）。
+    // 选「当前谱系」回到实时跟随（model=strategy_drl，后端解析当前谱系）。
+    const evolveLineages = ref([]);
+    const evolveLineageOpen = ref(false);
+    const evolveLineageStyle = ref({ zIndex: 96 });
+    async function fetchEvolveLineages() {
+      try {
+        const d = await api('/evolve/lineages');
+        evolveLineages.value = d.lineages || [];
+      } catch(e) { console.warn('[evolve] 谱系列表加载失败', e); }
+    }
+    function setEvolveLineage(name) {
+      evolveLineageOpen.value = false;
+      if (evolveCurveModel.value === name) return;
+      setEvolveCurveModel(name);
+    }
+    function toggleEvolveLineageMenu(ev) {
+      ev.stopPropagation();
+      if (!evolveLineageOpen.value) {
+        fetchEvolveLineages();
+        // 定位：按钮下方 6px（与 popPos 同语义），右对齐不越视口
+        const btn = ev.currentTarget;
+        if (btn && btn.getBoundingClientRect) {
+          const r = btn.getBoundingClientRect();
+          const w = Math.min(420, innerWidth * 0.92);
+          const left = Math.round(Math.max(8, Math.min(r.right - w, innerWidth - 8 - w)));
+          const top = (r.bottom + 6 + 300 > innerHeight - 8)
+            ? Math.max(8, r.top - 6 - 300) : Math.round(r.bottom + 6);
+          evolveLineageStyle.value = { zIndex: 96, left: left + 'px', top: top + 'px', width: w + 'px' };
+        }
+      }
+      evolveLineageOpen.value = !evolveLineageOpen.value;
     }
     function renderEvolveCurve(force) {
       nextTick(()=>{
@@ -5588,15 +5713,36 @@ const app = createApp({
         let yMin = null, yMax = null, yInterval = null;
         if (fin.length) {
           const rawLo = Math.min.apply(null, fin), rawHi = Math.max.apply(null, fin);
-          const rawSpan = rawHi - rawLo;
+          // ── 量程鲁棒化（2026-09-30 用户验收）：孤立离群值不得主导刻度 ──────────
+          // 实测 strategy_drl：268 个主谱系点里 118 个恰为 0、其余 ≈[-0.013,0.017]，
+          // 而末两轮 oos_rejected 却带 0.0997/0.1405 ⇒ 量程被撑到 [-0.05,0.2]，
+          // 其余 95% 的点全被压成贴 0 的直线。规则：取 P2/P98 分位带 band=q98-q02，
+          // 越过「分位 ± 1×band」围栏的**极少数**点判为离群 —— 量程只按其余点计算，
+          // 离群点显示时钳制到量程边缘（pinY，不静默裁剪），tooltip 仍披露真实值。
+          // 常态（无越围栏点）与旧路径逐字节一致；样本 <20 或带宽退化时也走旧路径。
+          let lo = rawLo, hi = rawHi;
+          if (fin.length >= 20) {
+            const s = fin.slice().sort((a, b) => a - b);
+            const q = p => {
+              const pos = (s.length - 1) * p, i = Math.floor(pos), f = pos - i;
+              return i + 1 >= s.length ? s[i] : s[i] + f * (s[i + 1] - s[i]);
+            };
+            const q02 = q(0.02), q98 = q(0.98), band = q98 - q02;
+            if (band > 1e-12) {
+              const fenceHi = q98 + band, fenceLo = q02 - band;
+              if (rawHi > fenceHi) hi = Math.max.apply(null, fin.filter(v => v <= fenceHi));
+              if (rawLo < fenceLo) lo = Math.min.apply(null, fin.filter(v => v >= fenceLo));
+            }
+          }
           // 退化量程（所有值相同，含全为 0）时给一个可读的基准跨度，避免 min===max
-          const base = rawSpan > 1e-12 ? rawSpan : Math.max(Math.abs(rawHi) * 0.2, 0.01);
+          const span = hi - lo;
+          const base = span > 1e-12 ? span : Math.max(Math.abs(hi) * 0.2, 0.01);
           const pad = base * 0.12;
           // ⚠️ 顺序很重要：**先按数据实际范围 pad 12%**（保证曲线不贴上下框），**再向 0 扩**。
           // 反过来（先锚 0 再 pad）会让「数据全正」的模型被 pad 到负侧 —— factor_miner 实测
           // 因此白占 0.1/0.5 = 20% 的绘图区高度，而它的 fitness 恒为正、负侧永远没有数据。
-          const lo0 = Math.min(rawLo - pad, 0);
-          const hi0 = Math.max(rawHi + pad, 0);
+          const lo0 = Math.min(lo - pad, 0);
+          const hi0 = Math.max(hi + pad, 0);
           const step = niceStep(Math.max(hi0 - lo0, 1e-9));
           const nd = Math.max(0, Math.min(8, -Math.floor(Math.log10(step)) + 1));
           const R = v => +v.toFixed(nd);
@@ -5608,6 +5754,15 @@ const app = createApp({
           if (yMax < 0) yMax = 0;
           if (!(yMax > yMin)) { yMin = R(-step); yMax = R(step); }
         }
+        // 离群点显示钳制：只改画出来的 y，tooltip 仍读真实 fitness 并披露。
+        // 非离群点必然落在 [yMin,yMax] 内（量程正是按它们算的），此映射对它们是恒等。
+        const pinY = v => {
+          if (v == null || !isFinite(v) || yMax == null) return v;
+          if (v > yMax + 1e-12) return yMax;
+          if (v < yMin - 1e-12) return yMin;
+          return v;
+        };
+        const ptsShow = pts.map(pinY);
         const yAxisNum = {type:'value', scale:false, gridIndex:0,
           splitLine:{lineStyle:{color:ct.split}}, axisLabel:{color:ct.axis, fontSize:10}};
         if (yMin != null && yMax != null) { yAxisNum.min = yMin; yAxisNum.max = yMax; yAxisNum.interval = yInterval; }
@@ -5667,7 +5822,9 @@ const app = createApp({
         }
         // 主折线：connectNulls 跨接挑战者轮（末 50 窗实测有 17 个挑战者轮，不跨接会碎成十几段，
         // 读不出走势）。跨接不引入虚假数据——被跨过的轮由橙线 / 橙点单独表达。
-        series.push({type:'line', name:'fitness', data:pts, showSymbol:false, symbol:'circle', symbolSize:5,
+        // data 用 ptsShow（离群钳制显示版）：非离群点恒等，离群点画在量程边缘；
+        // tooltip 仍读 rows 里的真实 fitness（见 formatter），曲线形状不失真也不丢点。
+        series.push({type:'line', name:'fitness', data:ptsShow, showSymbol:false, symbol:'circle', symbolSize:5,
           connectNulls:true, smooth:false, z:3,
           lineStyle:{color:ct.accent, width:1.9}, itemStyle:{color:ct.accent},
           // 零基线：即使 0 已是刻度线，仍用虚线强调一次，让"达标 / 未达标"一眼可辨
@@ -5787,8 +5944,15 @@ const app = createApp({
                                : r.lineage === 'challenger_promoted' ? '挑战者晋升成冠军'
                                : r.lineage === 'main' ? '冠军'
                                : '未记录（早期轮次）';
-                     return `${r.symbol||''} ${r.timeframe||''} 轮${r.round_no||r.id}<br/>` +
-                            `fitness=${num(r.fitness)}<br/>` +
+                      // 离群披露：该点 fitness 超出主量程（显示时被钳制到量程边缘）时，
+                      // 在 tooltip 里如实标注，避免“顶在天花板上的点”被误读为真实等值。
+                      const fitnessNum = num(r.fitness);
+                      const pinned = r.fitness != null && isFinite(r.fitness) && yMax != null &&
+                                     (r.fitness > yMax + 1e-12 || r.fitness < yMin - 1e-12);
+                      const fitLine = pinned ? `fitness=${fitnessNum}（超量程，显示于量程边缘）`
+                                             : `fitness=${fitnessNum}`;
+                      return `${r.symbol||''} ${r.timeframe||''} 轮${r.round_no||r.id}<br/>` +
+                             `${fitLine}<br/>` +
                             `OOS=${num(r.oos_ret)} 衰减=${num(r.decay)} 仓位=${num(r.position_ratio)}<br/>` +
                             `状态:${st} (${r.data_source})` +
                             `<br/>谱系:${lin}`;
@@ -6617,7 +6781,13 @@ const app = createApp({
       } catch(e){ toast(String(e.message||e),'error'); }
     }
     async function deleteStrategy(s) {
-      if (!await uiConfirm('确认删除策略「'+s.name+'」？此操作不可恢复。', '删除策略')) return;
+      // 2026-10 谱系隔离：持续进化训练策略（DRL_...）删除会连训练文件一起删，
+      // 下一轮同配置训练按同名谱系重建（版本从 v1 起）——文案必须说清楚
+      const isLineage = String(s.name||'').startsWith('DRL_');
+      const msg = isLineage
+        ? '确认删除训练策略「'+s.name+'」？该谱系的训练文件（最佳模型/版本/训练基线）将一并删除，不可恢复；下次相同训练配置会重新创建训练文件（从 v1 开始）。'
+        : '确认删除策略「'+s.name+'」？此操作不可恢复。';
+      if (!await uiConfirm(msg, isLineage ? '删除训练策略' : '删除策略')) return;
       try {
         await api('/strategy-repo/delete', {method:'POST', body:JSON.stringify({name:s.name})});
         toast('已删除策略: '+s.name,'ok'); loadAllStrategies(); loadStrategy();
@@ -8189,6 +8359,7 @@ const app = createApp({
       if (onResize) window.removeEventListener('resize', onResize);
       if (onDocClick) document.removeEventListener('click', onDocClick);
       if (onKeyEsc) document.removeEventListener('keydown', onKeyEsc);
+      _evolvePanelOffEsc(); _evolvePanelDetachSync();   // 配置/触发浮层的 Esc 与跟随监听
     });
     onMounted(async ()=>{
       tick(); clockTimer = setInterval(tick, 1000);
@@ -8274,6 +8445,9 @@ const app = createApp({
         // 配置/触发页头浮层：点外部收起（浮层本体与内部标的池二级菜单都算"内部"）
         if (evolvePanelOpen.value && e.target.closest &&
             !e.target.closest('.evolve-panel, .evolve-panel-pop, .evolve-symbols-pop')) toggleEvolvePanel(false);
+        // 2026-10 谱系切换菜单：点外部收起（触发按钮/弹层都带 .evolve-panel 豁免）
+        if (evolveLineageOpen.value && e.target.closest &&
+            !e.target.closest('.evolve-panel, .evolve-panel-pop')) evolveLineageOpen.value = false;
       };
       document.addEventListener('keydown', onKeyEsc);
       document.addEventListener('click', onDocClick);
@@ -8345,6 +8519,8 @@ const app = createApp({
       evolveConfig, fetchEvolveConfig, saveEvolveConfig,
       evolveFailStreak, evolveRoundsErr,
       evolveRounds, evolveCurveModel, evolveCurveHasData, evolveCurveStat, fetchEvolveRounds, renderEvolveCurve, setEvolveCurveModel, setEvolveRange, evolveCurveNote, evolveExtra,
+      // 2026-10 谱系隔离：曲线谱系切换（/evolve/lineages）
+      evolveLineages, evolveLineageOpen, fetchEvolveLineages, setEvolveLineage, toggleEvolveLineageMenu,
       evolvePanelOpen, evolvePanelStyle, toggleEvolvePanel, kpiTileClick, evolveKpiTiles, evolveAccentModel,
       formDrop, formDropStyle, formDropMenu, toggleFormDrop, normSymbols,
       evolveSymbolOptions, evolveSymbolManual, evolveSymbolsLabel, toggleEvolveSymbol, addEvolveSymbolManual,
