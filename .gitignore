@@ -31,6 +31,8 @@ data/backups/
 # 运行时产物
 data/models/
 data/*.png
+# 根目录临时调试截图（popup_fix_*.png 等，不入库）
+/*.png
 data/shots/
 data/*.csv
 data/*.json

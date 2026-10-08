@@ -133,3 +133,31 @@ def test_trigger_not_running_uses_reason_in_api():
     response = TestClient(app).post("/api/evolve/trigger/factor-miner")
     assert response.status_code == 400
     assert response.json()["detail"] == "持续进化引擎未运行"
+
+
+def test_strategy_drl_enabled_switch_via_config(tmp_path):
+    """2026-10 架构决策：strategy_drl_enabled 可热更、持久化、非布尔拒绝。"""
+    from drl.evolve_engine import EvolveEngine
+    from tests.test_drl_optimizations import _MetaDB
+    from core.bus import EventBus
+    from config.settings import settings
+
+    eng = EvolveEngine(_MetaDB(), EventBus(), tmp_path / "models")
+    # 非布尔 → 拒绝
+    r0 = asyncio.run(eng.apply_config({"strategy_drl_enabled": "yes"}))
+    assert r0["ok"] is False and "布尔" in r0["error"]
+    # 关闭 → 生效并出现在 applied（持久化键）
+    r1 = asyncio.run(eng.apply_config({"strategy_drl_enabled": False}))
+    assert r1["ok"] is True
+    assert r1["applied"].get("evolve_strategy_drl_enabled") is False
+    assert getattr(settings, "evolve_strategy_drl_enabled") is False
+    # config_keys 暴露（面板可见）
+    assert "strategy_drl_enabled" in eng.config_keys
+    # 循环工厂不再注册 strategy_drl（配置关闭的核心效果）
+    factories = eng._loop_factories()
+    assert "evolve_strategy_drl" not in factories
+    assert "evolve_factor_miner" in factories
+    # 重新打开 → 恢复注册（可逆）
+    r2 = asyncio.run(eng.apply_config({"strategy_drl_enabled": True}))
+    assert r2["ok"] is True
+    assert "evolve_strategy_drl" in eng._loop_factories()

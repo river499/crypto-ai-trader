@@ -59,6 +59,9 @@ class FactorSignalStrategy(Strategy):
         "min_hold_bars": {"type": "int", "min": 0, "max": 1000, "label": "最短持仓K线数(压换手)"},
         "expression": {"type": "str", "label": "自定义因子表达式（factor=custom 时生效）"},
         "combo_spec": {"type": "str", "label": "RL组合因子 JSON（factor=combo 时生效，如 {\"vol_ratio\":-0.04}）"},
+        # 2026-10 多标挖因子直通修复：部署主标（combo_spec 键带标前缀时按它剥前缀，
+        # 只取本标的列；不参与 UI 编辑（部署时由 spec 注入，回填展示））
+        "base_symbol": {"type": "str", "label": "部署主标（组合因子按此标的剥前缀）"},
     }
 
     def reset(self) -> None:
@@ -109,9 +112,17 @@ class FactorSignalStrategy(Strategy):
     def _combo_factor_value(self) -> Optional[float]:
         """计算 RL 挖掘的组合因子（combo_spec：{因子key: 权重}）。
 
-        与训练时的 composite_factor（全量 z-score）同构，但基于策略滚动缓冲：
-        逐因子用因子库 compute 计算序列（library.py 纯 pandas），缓冲内 z-score 后
-        按权重加权求和（负权重=反向暴露）。
+        2026-10 修复（多标挖因子直通链路）：combo_spec 权重键来自多标矩阵，
+        带标前缀（"BTC/USDT/mom_accel"）+ 跨标相对列（"rel_mom10"）。原实现
+        直接 get_factor(整键) → 必然 None → 组合因子恒 None → combo 策略
+        永不交易（trades=0，因子端 IC 5/5 过门却从未转化为收益的根因）。
+
+        本实现与部署主标对齐（与 multi_asset._build_composite_factor 同语义）：
+        - 键含 "/" → 只保留本标的（base_symbol 前缀）的列，剥前缀取裸因子名；
+        - 其它标的列 / rel_* 跨标列在单标滚动缓冲上无法重建 → 跳过并记录；
+        - 裸因子键（单标时代配方）原样保留。
+        再复用 CompositeFactorEvaluator（expanding z 无前视，与训练端
+        composite_factor(z_mode="expanding") 同式）计算最新组合因子值。
         """
         spec = str(self.params.get("combo_spec", "")).strip()
         if not spec:
@@ -120,43 +131,56 @@ class FactorSignalStrategy(Strategy):
             return None
         try:
             import json
-            weights = json.loads(spec)
+            raw = json.loads(spec)
         except Exception:  # noqa: BLE001
             return None
-        if not isinstance(weights, dict) or not weights:
+        if not isinstance(raw, dict) or not raw:
             return None
+        _base = str(self.params.get("base_symbol", "") or "").strip().upper()
+        w: dict = {}
+        _skipped: list[str] = []
+        _base_pref = f"{_base}/" if _base else ""
+        for k, v in raw.items():
+            ks = str(k)
+            if "/" not in ks:
+                # 裸键：单标配方原样；rel_* 等跨标聚合列在单标缓冲上无市场
+                # 参照，get_factor 找不到 → 提前跳过（避免每次 compute_factor_matrix
+                # 重复报"未知因子"刷屏）
+                from factors.library import get_factor
+                if get_factor(ks) is None:
+                    _skipped.append(ks)
+                    continue
+            elif _base_pref and ks.startswith(_base_pref):
+                # 键格式 {标}/因子，标自身含 '/'（BTC/USDT/mom_accel 有两层 /）：
+                # 整前缀剥除取裸因子名（mom_accel）
+                ks = ks[len(_base_pref):]
+            else:
+                # 无 base_symbol（手工配置无法判标）或其它标的的列：
+                # 单标部署无法重建 → 跳过（与 multi_asset._build_composite_factor 同语义）
+                _skipped.append(ks)
+                continue
+            try:
+                w[ks] = float(v)
+            except (TypeError, ValueError):  # noqa: BLE001
+                _skipped.append(ks)
+        if not w:
+            if _skipped:
+                log.warning("[factor_signal] 组合因子 %s 无本标的可用列，跳过信号生成",
+                            _base or "?")
+            return None
+        if _skipped:
+            log.debug("[factor_signal] 组合因子跳过非本标/跨标列 %d 个: %s",
+                      len(_skipped), ",".join(_skipped[:6]))
         import pandas as pd
-        from factors.library import get_factor
+        from factors.mining import CompositeFactorEvaluator
         df = pd.DataFrame({
             "open": self._opens, "high": self._highs, "low": self._lows,
             "close": self._closes, "volume": self._volumes,
         })
-        total = 0.0
-        n_used = 0
-        for key, w in weights.items():
-            f = get_factor(str(key))
-            if f is None:
-                continue
-            # 跳过已下线因子（IC 衰变自动下线）
-            try:
-                from factors.library import factor_is_live
-                if not factor_is_live(str(key)):
-                    log.debug("[factor_signal] 组合因子 %s 已下线，跳过", key)
-                    continue
-            except Exception:
-                pass
-            try:
-                s = f.series(df).astype(float)
-                v = s.iloc[-1]
-                if v is None or v != v:
-                    continue
-                mu = s.mean()
-                sd = s.std()
-                total += float(w) * ((float(v) - mu) / (sd + 1e-12))
-                n_used += 1
-            except Exception:  # noqa: BLE001
-                continue
-        return total if n_used > 0 else None
+        try:
+            return CompositeFactorEvaluator(w).eval(df)
+        except Exception:  # noqa: BLE001
+            return None
 
     def _factor_value(self, ind: dict) -> float:
         """从指标快照计算当前因子值（与 fast_engine 预计算一致）。"""

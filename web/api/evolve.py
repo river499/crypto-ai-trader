@@ -10,6 +10,8 @@ router = APIRouter(prefix="/api/evolve", tags=["evolve"])
 _MODEL_NAME_RE = re.compile(r"[A-Za-z0-9_.-]+$")
 _CONFIG_KEYS = {
     "symbols", "timeframe", "factor_miner_interval", "strategy_drl_interval",
+    # 2026-10 架构决策：策略DRL 配置开关（false=停训练循环/观测/门链）
+    "strategy_drl_enabled",
     "rolling_window", "rollback_threshold", "factor_miner_episodes",
     "strategy_drl_episodes", "vol_penalty", "oos_min_bars",
     "cross_symbol_oos", "min_new_bars",

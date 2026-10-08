@@ -24,6 +24,9 @@ evolve_factor_miner_fitness_mode: net
 evolve_factor_miner_cost_per_turn: 0.002
 evolve_factor_miner_net_fitness_scale: 500.0
 evolve_strategy_drl_episodes: 128
+# 2026-10 架构决策：放弃策略DRL、保留因子DRL→因子信号直通（combo 路径）。
+# false = 策略DRL 训练循环/观测/门链不触发（代码保留，改回 true 即恢复）。
+evolve_strategy_drl_enabled: false
 evolve_strategy_drl_reward_mode: excess
 evolve_strategy_drl_decision_interval: 3
 evolve_strategy_drl_risk_coef: 0.5
@@ -76,9 +79,6 @@ evolve_max_versions: 10
 evolve_symbols:
 - BTC/USDT
 - ETH/USDT
-- SOL/USDT
-- DOGE/USDT
-- XRP/USDT
 evolve_timeframe: 15m
 signal_math_ev_gate: true
 signal_math_ev_min: 0.0

@@ -1022,6 +1022,11 @@ class EvolveEngine(EvolveObservationsMixin):
                 "mode": "trend",
                 "buy_threshold": 0.0,
                 "sell_threshold": 0.0,
+                # 2026-10 多标挖因子直通修复：部署主标注入 params——
+                # factor_signal 按 base_symbol 剥 combo_spec 键前缀（只取本标的列），
+                # 与 multi_asset._build_composite_factor 同语义；此前 combo_spec
+                # 带标前缀键全被 get_factor 跳过 → combo 策略永不交易。
+                "base_symbol": symbol,
             },
             "risk_tips": ["因子IC可能衰减，因子库下线后该因子自动跳过"],
             "created_by": "evolve_engine",
@@ -1876,6 +1881,8 @@ class EvolveEngine(EvolveObservationsMixin):
             "timeframe": getattr(settings, "evolve_timeframe", "") or settings.default_timeframe,
             "factor_miner_interval": int(self._factor_miner_interval),
             "strategy_drl_interval": int(self._strategy_drl_interval),
+            # 2026-10 架构决策：策略DRL 配置开关（false=训练循环/观测/门链不触发）
+            "strategy_drl_enabled": bool(getattr(settings, "evolve_strategy_drl_enabled", True)),
             "rolling_window": int(self._rolling_window),
             "rollback_threshold": float(self._rollback_threshold),
             "factor_miner_episodes": int(getattr(settings, "evolve_factor_miner_episodes", 8)),
@@ -2041,6 +2048,11 @@ class EvolveEngine(EvolveObservationsMixin):
                    conv=float, min_v=0.0, max_v=0.1)
             _check("factor_miner_net_fitness_scale", "evolve_factor_miner_net_fitness_scale",
                    conv=float, min_v=1.0, max_v=100000.0)
+            if "strategy_drl_enabled" in changes and changes["strategy_drl_enabled"] is not None:
+                if not isinstance(changes["strategy_drl_enabled"], bool):
+                    raise ValueError("strategy_drl_enabled 必须是布尔值")
+                pending.append(("evolve_strategy_drl_enabled",
+                                changes["strategy_drl_enabled"], None))
             _check("strategy_drl_interval", "evolve_strategy_drl_interval", "_strategy_drl_interval",
                    conv=int, min_v=1)
             _check("rolling_window", "evolve_rolling_window", "_rolling_window",
@@ -2412,11 +2424,19 @@ class EvolveEngine(EvolveObservationsMixin):
     # 但全仓无人消费它（只读诊断），也没有任何重建逻辑，只能重启进程恢复。
 
     def _loop_factories(self) -> dict:
-        """训练循环名 → 协程工厂。清单单一来源，避免多处硬编码走偏。"""
-        return {
+        """训练循环名 → 协程工厂。清单单一来源，避免多处硬编码走偏。
+
+        2026-10 架构决策（用户拍板）：放弃策略DRL、保留因子DRL→因子信号直通
+        （combo 路径）。evolve_strategy_drl_enabled=false 时即"配置关闭"——
+        本清单是启动/恢复/保活监督共用的唯一来源，不注册即整条链（训练循环、
+        观测、门链）都不再触发；代码保留完整（可逆，改回 true 即恢复）。
+        """
+        out = {
             "evolve_factor_miner": self._factor_miner_loop,
-            "evolve_strategy_drl": self._strategy_drl_loop,
         }
+        if getattr(settings, "evolve_strategy_drl_enabled", True):
+            out["evolve_strategy_drl"] = self._strategy_drl_loop
+        return out
 
     def _status_for(self, name: str) -> Optional[dict]:
         """训练循环名 → 对应管线的状态字典。"""

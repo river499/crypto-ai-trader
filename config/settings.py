@@ -173,6 +173,9 @@ class Settings(BaseSettings):
     # 持续进化引擎（默认开启，间隔秒）
     evolve_enabled: bool = True
     evolve_factor_miner_interval: int = 60     # 因子挖掘训练间隔：60s（连续训练）
+    # 2026-10 架构决策：策略DRL 配置关闭（false）——保留因子DRL→因子信号直通
+    # （combo 路径）。关闭 = 训练循环/观测/门链不触发，代码保留可逆。
+    evolve_strategy_drl_enabled: bool = True
     evolve_strategy_drl_interval: int = 60      # 策略 DRL 训练间隔：60s（连续训练）
     evolve_rolling_window: int = 5000             # 滚动窗口K线数
     evolve_factor_miner_episodes: int = 8         # 每轮因子挖掘训练轮数（连续训练取小值）
