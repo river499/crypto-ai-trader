@@ -52,7 +52,6 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
     on_progress(info): 每轮回调
     返回 {agent, history, selected_factors, weights, composite, report, meta}
     """
-    from factors.engine import compute_factor_matrix
 
     t0 = time.time()
     cfg = cfg or {}
@@ -99,43 +98,12 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
         symbol=str(cfg.get("symbol", "") or ""),
     )
 
-    # 因子矩阵（若未传入则从 OHLCV 计算全部内置因子）
-    if mat is None:
-        mat = compute_factor_matrix(df)
-    close = df["close"]
-
-    # 时间切分（与 TradingEnv 的 train/val/OOS 同构）
-    n = len(df)
-    n_train = max(200, int(n * train_ratio))
-    n_val = max(n_train + 100, int(n * (train_ratio + val_ratio)))
-    n_val = min(n_val, n - 30)
-    oos_df = df.iloc[n_val:]
-    oos_mat = mat.iloc[n_val:] if len(oos_df) >= 60 else None
-
-    # 并行收集：预计算一次 IC/ICIR 矩阵（避免每个 worker 重复 84ms 的 _rolling_ic）。
-    # P2：提前到共享 env 构造之前——共享 env 此前漏传 precomputed_*，_greedy_fitness
-    # /_greedy_select 每轮会重算 0.27s 的全列 IC 矩阵；传入后与 worker 同源同值。
-    #
-    # 2026-10 双重滞后修复：env 的契约是「precomputed_ics = 原始 _rolling_ic 输出」，
-    # 它自己会 `.shift(h).ffill()` 对齐到 t-h（factor_env.py:114，与 precomputed_ics=None
-    # 的自建路径逐位一致）。此处此前也先 shift(h).ffill() 一次再传入 → 生产路径
-    # 实际 shift 两次：状态特征 ic/|ic|/icir 与组合权重比自建路径晚 1 根
-    # （非泄漏，方向保守，但与文档不变式不符；实测 186/21049 个元素不同且
-    # c[t]==a[t-1]，见 .optim/bughunt/r2_drl_probe_double_shift.py）。
-    # 现只算原始 IC 传下去；_icir 仍基于已对齐序列（env 自建路径同式：先 shift 再算 ICIR）。
-    from factors.analysis import _rolling_ic
-    _ics_raw = pd.DataFrame({c: _rolling_ic(mat[c], close, h=h, method="rank", window=ic_window)
-                             for c in mat.columns}, index=mat.index)
-    _ics = _ics_raw.shift(h).ffill()
-    _icir = _ics.rolling(ic_window * 5, min_periods=ic_window * 2).mean() / (
-        _ics.rolling(ic_window * 5, min_periods=ic_window * 2).std() + 1e-12)
-
-    # run5 E3：组合因子 expanding z 只预计算一次，全部 env 共享（此前每个
-    # worker env 构造时重算 26 列 expanding mean/std——profile 中 expanding.std
-    # 1692 次 cumtime 1.9s；同公式同输入，结果逐位一致）。
-    _z_exp = {c: ((mat[c] - mat[c].expanding().mean())
-                  / (mat[c].expanding().std() + 1e-12)).fillna(0.0)
-              for c in mat.columns}
+    # 因子矩阵（未传则从 OHLCV 计算全部内置因子）与时间切分、IC/ICIR/z 预计算
+    prep = _fm_prepare_data(df, mat, h, ic_window, train_ratio, val_ratio)
+    mat, close = prep["mat"], prep["close"]
+    n, n_train, n_val = prep["n"], prep["n_train"], prep["n_val"]
+    oos_mat = prep["oos_mat"]
+    _ics_raw, _icir, _z_exp = prep["ics_raw"], prep["icir"], prep["z_exp"]
 
     env = FactorMiningEnv(mat, close, seed=seed, precomputed_ics=_ics_raw,
                           precomputed_icir=_icir, precomputed_z=_z_exp,
@@ -256,23 +224,8 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
     if not history:
         raise ValueError("RL 挖掘未产出任何训练轮次（history 为空），无法生成因子组合")
 
-    # ---- 最终决策：greedy 跑一个完整 episode ----
-    decision = _greedy_select(final_agent, env, action_masking)
-    selected = decision["selected"]
-    if not selected:
-        raise ValueError("RL 未选出任何因子（奖励未学出来），请调整参数或检查数据")
-
-    # 组合权重：决策时点已实现的滚动 IC 方向（负 IC 反向暴露）
-    weights: dict[str, float] = {}
-    for i in selected:
-        ic = env._ics.iloc[env._t, env.cols.index(i)]
-        ic = 0.0 if ic != ic else ic
-        weights[i] = ic if abs(ic) > 1e-6 else 0.01
-    # 2026-10 限本标挖掘：weights 键是 env 过滤后的裸因子名（adx_14），
-    # 外部 mat 仍是多标矩阵（列名带前缀）→ composite_factor 找不到列 → 报
-    # "没有可用于合成的因子"。合成必须用 env 内部过滤后的 mat（env.mat，
-    # 行数不变、列已对齐裸名），OOS 切片语义不变。
-    combo = composite_factor(env.mat, weights, method="ic", z_mode="expanding")
+    # 最终决策：greedy 跑一个完整 episode，选因子 + 组合权重 + 组合合成
+    selected, weights, combo = _fm_finalize(final_agent, env, action_masking)
 
     # ---- OOS 段安检（agent 从未见过，只报告） ----
     report: dict[str, Any] = {"enabled": False}
@@ -335,3 +288,81 @@ def _greedy_select(agent: ACAgent, env: FactorMiningEnv,
         if done:
             return info
     return {"selected": []}
+
+
+def _fm_prepare_data(df: pd.DataFrame, mat, h: int, ic_window: int,
+                    train_ratio: float, val_ratio: float) -> dict:
+    """因子矩阵/时间切分/IC·ICIR·z 预计算——只算一次，全部 worker env 共享。
+
+    拆分自 train_factor_miner()（原样搬移，含双重滞后修复契约注释）：
+    预计算 IC 必须传「原始 _rolling_ic 输出」（env 自己会 shift(h).ffill() 对齐）；
+    这里若再 shift 一次，状态特征/组合权重会比自建路径晚 1 根。返回 dict 含 n，
+    调用方 meta 里 `oos_bars: n - n_val` 要用。
+    """
+    from factors.engine import compute_factor_matrix
+    # 因子矩阵（若未传入则从 OHLCV 计算全部内置因子）
+    if mat is None:
+        mat = compute_factor_matrix(df)
+    close = df["close"]
+
+    # 时间切分（与 TradingEnv 的 train/val/OOS 同构）
+    n = len(df)
+    n_train = max(200, int(n * train_ratio))
+    n_val = max(n_train + 100, int(n * (train_ratio + val_ratio)))
+    n_val = min(n_val, n - 30)
+    oos_df = df.iloc[n_val:]
+    oos_mat = mat.iloc[n_val:] if len(oos_df) >= 60 else None
+
+    # 并行收集：预计算一次 IC/ICIR 矩阵（避免每个 worker 重复 84ms 的 _rolling_ic）。
+    # P2：提前到共享 env 构造之前——共享 env 此前漏传 precomputed_*，_greedy_fitness
+    # /_greedy_select 每轮会重算 0.27s 的全列 IC 矩阵；传入后与 worker 同源同值。
+    #
+    # 2026-10 双重滞后修复：env 的契约是「precomputed_ics = 原始 _rolling_ic 输出」，
+    # 它自己会 `.shift(h).ffill()` 对齐到 t-h（factor_env.py:114，与 precomputed_ics=None
+    # 的自建路径逐位一致）。此处此前也先 shift(h).ffill() 一次再传入 → 生产路径
+    # 实际 shift 两次：状态特征 ic/|ic|/icir 与组合权重比自建路径晚 1 根
+    # （非泄漏，方向保守，但与文档不变式不符；实测 186/21049 个元素不同且
+    # c[t]==a[t-1]，见 .optim/bughunt/r2_drl_probe_double_shift.py）。
+    # 现只算原始 IC 传下去；_icir 仍基于已对齐序列（env 自建路径同式：先 shift 再算 ICIR）。
+    from factors.analysis import _rolling_ic
+    _ics_raw = pd.DataFrame({c: _rolling_ic(mat[c], close, h=h, method="rank", window=ic_window)
+                             for c in mat.columns}, index=mat.index)
+    _ics = _ics_raw.shift(h).ffill()
+    _icir = _ics.rolling(ic_window * 5, min_periods=ic_window * 2).mean() / (
+        _ics.rolling(ic_window * 5, min_periods=ic_window * 2).std() + 1e-12)
+
+    # run5 E3：组合因子 expanding z 只预计算一次，全部 env 共享（此前每个
+    # worker env 构造时重算 26 列 expanding mean/std——profile 中 expanding.std
+    # 1692 次 cumtime 1.9s；同公式同输入，结果逐位一致）。
+    _z_exp = {c: ((mat[c] - mat[c].expanding().mean())
+                  / (mat[c].expanding().std() + 1e-12)).fillna(0.0)
+              for c in mat.columns}
+    return {"mat": mat, "close": close, "n": n,
+            "n_train": n_train, "n_val": n_val, "oos_df": oos_df, "oos_mat": oos_mat,
+            "ics_raw": _ics_raw, "icir": _icir, "z_exp": _z_exp}
+
+
+def _fm_finalize(final_agent, env, action_masking: bool):
+    """最终决策：greedy 完整 episode 选因子 + 滚动 IC 方向权重（负 IC 反向暴露）+ 组合合成。
+
+    2026-10 限本标挖掘：weights 键是 env 过滤后的裸因子名，合成必须用 env.mat
+    （行数不变、列已对齐裸名）——外部多标矩阵列名带前缀会找不到列（曾 combo 大亏）。
+    """
+    # ---- 最终决策：greedy 跑一个完整 episode ----
+    decision = _greedy_select(final_agent, env, action_masking)
+    selected = decision["selected"]
+    if not selected:
+        raise ValueError("RL 未选出任何因子（奖励未学出来），请调整参数或检查数据")
+
+    # 组合权重：决策时点已实现的滚动 IC 方向（负 IC 反向暴露）
+    weights: dict[str, float] = {}
+    for i in selected:
+        ic = env._ics.iloc[env._t, env.cols.index(i)]
+        ic = 0.0 if ic != ic else ic
+        weights[i] = ic if abs(ic) > 1e-6 else 0.01
+    # 2026-10 限本标挖掘：weights 键是 env 过滤后的裸因子名（adx_14），
+    # 外部 mat 仍是多标矩阵（列名带前缀）→ composite_factor 找不到列 → 报
+    # "没有可用于合成的因子"。合成必须用 env 内部过滤后的 mat（env.mat，
+    # 行数不变、列已对齐裸名），OOS 切片语义不变。
+    combo = composite_factor(env.mat, weights, method="ic", z_mode="expanding")
+    return selected, weights, combo
