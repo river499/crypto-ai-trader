@@ -599,10 +599,13 @@ class TradingEngine:
             position = float(bal.get(base, {}).get("total", 0.0) or 0.0)
             cash_now = float(bal.get(quote, {}).get("free", 0.0) or 0.0)
             pos_value = position * price
-        # 策略入口价属性名不统一：price_action/rl_adaptive 用 _entry，dual_ma 用 _entry_price，两者都兼容
-        entry_price = getattr(self.strategy, "_entry", None)
+        # 策略入口价属性名不统一：price_action/rl_adaptive 用 _entry，dual_ma 用 _entry_price，两者都兼容。
+        # GAP-06 多标的：取该 symbol 自己的策略实例（曾取主标的的入场价，
+        # 副标的风控"止损预估亏损"用错成本基）
+        st = self._strategy_for(symbol)
+        entry_price = getattr(st, "_entry", None)
         if entry_price is None:
-            entry_price = getattr(self.strategy, "_entry_price", None)
+            entry_price = getattr(st, "_entry_price", None)
         return position, cash_now, pos_value, entry_price
 
     async def _restore_live_position_state(self) -> None:
@@ -611,24 +614,34 @@ class TradingEngine:
         两者都只在内存里，重启即丢：入口价丢失后 price_action/dual_ma 的
         止损判据 `position > 0 and self._entry` 恒不成立，交易所里的真实持仓
         再无止损；FIFO 队列丢失后卖出成本走兜底、Trade.pnl 失真。
+
+        GAP-06 多标的：逐个 symbol 回放——曾只回放/只回填主标的，副标的
+        真实持仓重启后 _entry 恒为 None（止损判据失效、仓位裸奔）。
         """
+        for symbol in list(self.symbols or [self.symbol]):
+            await self._restore_symbol_position_state(symbol)
+
+    async def _restore_symbol_position_state(self, symbol: str) -> None:
+        """单个 symbol 的实盘重启回放（见 _restore_live_position_state）。"""
         try:
-            state = await self.order_manager.restore_live_state(self.symbol)
+            state = await self.order_manager.restore_live_state(symbol)
         except Exception as e:  # noqa: BLE001
-            log.warning("[engine] 实盘持仓状态回放失败（止损/成本将走兜底）: %s", e)
+            log.warning("[engine] 实盘持仓状态回放失败 %s（止损/成本将走兜底）: %s", symbol, e)
             return
         qty = float(state.get("qty") or 0.0)
         entry = float(state.get("entry") or 0.0)
         if qty <= 0 or entry <= 0:
             return
-        # 策略入口价属性名不统一（price_action/rl_adaptive 用 _entry，dual_ma 用 _entry_price）
+        # 策略入口价属性名不统一（price_action/rl_adaptive 用 _entry，dual_ma 用 _entry_price）；
+        # 取该 symbol 自己的策略实例（曾恒写主策略，副标的入场价无处落地）
+        st = self._strategy_for(symbol)
         for attr in ("_entry", "_entry_price"):
-            if hasattr(self.strategy, attr):
-                setattr(self.strategy, attr, entry)
+            if hasattr(st, attr):
+                setattr(st, attr, entry)
         log.warning("[engine] 重启回填实盘持仓: %s qty=%s entry=%s（止损/止盈恢复生效）",
-                    self.symbol, qty, entry)
+                    symbol, qty, entry)
         await self.bus.publish(Event(EventType.SYSTEM, {
-            "kind": "position_state_restored", "symbol": self.symbol, "qty": qty, "entry": entry,
+            "kind": "position_state_restored", "symbol": symbol, "qty": qty, "entry": entry,
             "ts": time.strftime("%Y-%m-%d %H:%M:%S")}, source="engine"))
 
     async def _execute_signal(self, signal, exec_price: float, vol_ratio: float,
@@ -705,10 +718,13 @@ class TradingEngine:
         p = event.payload
         async with self._strategy_lock:
             # 策略入口价属性名不统一（price_action/rl_adaptive 用 _entry，
-            # dual_ma 用 _entry_price，两者都兼容）——与即时路径同口径
-            entry_price = getattr(self.strategy, "_entry", None)
+            # dual_ma 用 _entry_price，两者都兼容）——与即时路径同口径；
+            # GAP-06 多标的：取该 symbol 自己的策略实例（曾取主标的，回灌的
+            # 副标的卖出会用主标的成本基算 PnL 并写进 Trade/每日盈亏）
+            st = self._strategy_for(p.get("symbol", ""))
+            entry_price = getattr(st, "_entry", None)
             if entry_price is None:
-                entry_price = getattr(self.strategy, "_entry_price", None)
+                entry_price = getattr(st, "_entry_price", None)
             await self._record_fill(
                 p.get("symbol", ""), p.get("side", ""),
                 {"price": p.get("price", 0.0), "qty": p.get("qty", 0.0),
@@ -733,7 +749,12 @@ class TradingEngine:
         self._trade_times.append(_now)
         while self._trade_times and self._trade_times[0] < _now - 3600:
             self._trade_times.popleft()
-        self.strategy.on_fill(symbol, side, fill["price"])
+        # GAP-06 多标的：成交回报必须投递到**该标的自己的策略实例**。
+        # 曾恒用 self.strategy（主标的实例）：副标的成交价直接覆盖主标的
+        # _entry/_entry_price → 主标的持仓的止损止盈判据 (price-_entry)/_entry
+        # 用错成本基，下一根 K 线就被误判成"止盈/止损"错误清仓；
+        # 同时副标的自己的 _entry 永远为 None（它的止损也就不存在）。
+        self._strategy_for(symbol).on_fill(symbol, side, fill["price"])
         if side == "sell":
             # M1：成本基准与回测引擎对齐——FIFO 逐笔记账（_place_paper 从
             # PaperAccount 的 lots 队列摊销，_place_live 从 _live_lots 队列

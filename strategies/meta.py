@@ -438,11 +438,14 @@ class MetaController(Strategy):
         # 止损止盈
         if position > 0 and self._entry:
             chg = (price - self._entry) / self._entry
+            # 此处**不得**提前清 _entry：信号发出不等于成交（实盘粉尘仓/网络异常/
+            # 轮询失败、纸面余额不足都会让 place() 返回 None）。曾在这里清空，
+            # 卖单没成交时止损判据 `position > 0 and self._entry` 从此恒不成立，
+            # 持仓裸奔到某个子策略恰好给出卖出信号为止。清空统一由 on_fill
+            # （卖出成交）负责——与 price_action/dual_ma/factor_signal 同口径。
             if chg <= -self.params["stop_loss_pct"]:
-                self._entry = None
                 return Signal(symbol, "sell", 1.0, strategy=self.name, reason=f"元策略止损 {chg:.2%}")
             if chg >= self.params["take_profit_pct"]:
-                self._entry = None
                 return Signal(symbol, "sell", 1.0, strategy=self.name, reason=f"元策略止盈 {chg:.2%}")
 
         # 收集子策略信号

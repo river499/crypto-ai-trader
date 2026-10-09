@@ -563,6 +563,22 @@ class OrderManager:
                             signal.side, signal.symbol)
                 return None
             client_oid = self._new_client_oid()
+            # 本地撮合交易所（simulated 模式）需要引擎侧的**市场参考价**：它的
+            # 市价单按"最近价 ± 滑点"成交，而 _last_price 只由 set_last_price()
+            # 赋值——生产路径从不喂价（只有测试调），于是恒回落到硬编码 50000，
+            # 真实价 60000 也按 50000 成交：成交价/现金/持仓/PnL 全与行情脱节，
+            # 策略 on_fill 的 _entry 也记错 → 立刻误判为止盈/止损。
+            # 只喂市场参考价 last_price（不喂限价单的限价——那会把限价当最新价，
+            # 让后续市价单按一个并不存在的价格成交）；仅本地撮合生效，
+            # 真实交易所（无 is_local_matching）行为完全不变。
+            if last_price and last_price > 0 and getattr(self.exchange, "is_local_matching", False):
+                set_feeder = getattr(self.exchange, "set_last_price", None)
+                if set_feeder is not None:
+                    try:
+                        set_feeder(float(last_price))
+                    except Exception as e:  # noqa: BLE001  # 喂价失败不阻断下单（最坏退回旧行为）
+                        log.warning("[order] 本地撮合交易所喂价失败（继续下单）%s: %s",
+                                    signal.symbol, e)
             order = None
             for attempt in range(_CREATE_RETRIES + 1):
                 try:
@@ -630,6 +646,13 @@ class OrderManager:
             if status == "closed" and filled <= 0:
                 filled = float(order.get("amount") or 0.0)
             price = float(order.get("average") or order.get("price") or 0.0)
+            if price <= 0:
+                # P2-7 同款兜底（对账回灌路径 _backfill_fill 已有）：部分交易所/
+                # 部分时刻市价单不回传 average/price（ccxt 统一结构里为 None），
+                # 曾直接按 0 落库——Trade.price/value=0、ORDER_FILL 事件 price=0，
+                # 卖出 PnL 被算成 -(成本×数量)，污染每日盈亏与连亏冷却。
+                # 限价单用限价、市价单用引擎参考价兜底。
+                price = float(limit_price or last_price or 0.0)
             fee_info = order.get("fee") or {}
             fee = float(fee_info.get("cost") or 0.0)
             # 部分成交且仍挂单：剩余部分交易所继续撮合——落库成功后再登记

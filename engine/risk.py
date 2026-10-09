@@ -85,6 +85,13 @@ class RiskManager:
     _rules_updated_at: float = 0.0     # 规则最后更新（DB/内存）时间戳，供健康信号展示
     # 熔断人工确认恢复（T3）
     _manual_recovery: bool = False
+    # 已经触发过连亏冷却的连亏笔数（同一段连亏只触发一次）。
+    # 曾每次 check 都重新武装冷却：冷却到期后 losses 仍 >= 阈值
+    # （_recent_pnls 只有 20 条条数上限、没有时间窗，连亏计数不会自然过期），
+    # 于是注释声明的"自动恢复"永远走不到——默认配置（risk_manual_recovery=0）
+    # 下连亏冷却被无限续期；空仓时又产生不了新的平仓记录去打破连亏，
+    # 引擎从此再也开不了新仓（风控永久停机）。
+    _armed_streak: int = 0
     # 冷却状态是否已从 KV 恢复（restore_state 幂等）
     _state_restored: bool = False
 
@@ -151,6 +158,10 @@ class RiskManager:
     async def record_trade(self, pnl: float, reason: str = "") -> None:
         """记录一笔平仓盈亏，供连续亏损冷却判断。"""
         self._recent_pnls.append({"ts": time.time(), "pnl": pnl, "reason": reason})
+        if pnl >= 0:
+            # 非亏损平仓即打破连亏（_consecutive_losses 遇 pnl>=0 即停）：
+            # 清掉"本连亏已触发过冷却"标记，下一段连亏仍能正常触发冷却
+            self._armed_streak = 0
         if len(self._recent_pnls) > 20:
             self._recent_pnls = self._recent_pnls[-20:]
         # 每日盈亏累计（含盈利与亏损，跨重启持久化）——曾只累计亏损，
@@ -170,6 +181,7 @@ class RiskManager:
                 "cooldown_until": self._cooldown_until,
                 "flash_cooldown_until": self._flash_cooldown_until,
                 "manual_recovery": self._manual_recovery,
+                "armed_streak": self._armed_streak,
             })
         except Exception as e:  # noqa: BLE001  # 落库失败只降级为"重启丢状态"，不得影响风控判定
             log.warning("[risk] 冷却状态落库失败: %s", e)
@@ -202,6 +214,10 @@ class RiskManager:
         except (TypeError, ValueError):
             pass
         self._manual_recovery = bool(raw.get("manual_recovery"))
+        try:
+            self._armed_streak = int(raw.get("armed_streak") or 0)
+        except (TypeError, ValueError):
+            self._armed_streak = 0
         if self._recent_pnls or self._cooldown_until > time.time():
             log.info("[risk] 恢复风控状态: 最近平仓 %d 笔，连亏冷却剩余 %.0fs",
                      len(self._recent_pnls), max(0.0, self._cooldown_until - time.time()))
@@ -312,6 +328,7 @@ class RiskManager:
         self._cooldown_until = 0.0
         self._manual_recovery = False
         self._recent_pnls = []
+        self._armed_streak = 0
         log.info("[risk] 冷却已人工解除（连亏计数已重置）")
 
     def _add_price_sample(self, price: float) -> None:
@@ -508,7 +525,15 @@ class RiskManager:
                 return False, "连续亏损冷却已到期，等待人工确认解除（暂停新开仓）"
             self._manual_recovery = False
         losses = self._consecutive_losses()
-        if losses >= int(rules.get("max_consecutive_losses", 3)) and not closing:
+        # 连亏被打破（出现盈利平仓/人工解除）→ 清掉"本连亏已触发过冷却"标记，
+        # 下一次连亏达标时仍能正常触发冷却
+        if losses < self._armed_streak:
+            self._armed_streak = 0
+        # losses > _armed_streak：同一段连亏只触发一次冷却——否则冷却一到期
+        # 就被下一根 K 线的 check 立刻重新武装（见 _armed_streak 注释）
+        if (losses >= int(rules.get("max_consecutive_losses", 3)) and not closing
+                and losses > self._armed_streak):
+            self._armed_streak = losses
             # P1-BUGFIX：同上——int() 会把 <1 分钟的冷却截断为 0 秒（风控静默失效），
             # 且日志仍按原始值打印"触发冷却 0.5 分钟"，与实际生效区间矛盾。
             self._cooldown_until = time.time() + float(rules.get("cooldown_minutes", 15)) * 60

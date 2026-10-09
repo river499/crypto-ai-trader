@@ -83,7 +83,12 @@ async def test_combo_deployed_strategy_end_to_end():
                                        {"symbol": eng.symbol, "snapshot": _snap(i, 50000.0)},
                                        source="test"))
         # 2) 推送上涨 K 线（放量+涨幅）→ 组合因子显著转正 → 买入信号
-        for i in range(56, 63):
+        #    注（2026-10）：simulated 撮合现在按**引擎当根参考价**成交
+        #    （此前 _last_price 从不被引擎喂价，恒按 set_last_price 的旧值 50000
+        #    成交——见 engine/order_manager.py 本地撮合喂价修复）。因此"止盈闭环"
+        #    必须靠真实涨幅满足 (price-entry)/entry >= take_profit_pct(6%)：
+        #    买入发生在上涨段前几根，300/根 × 30 根 ≈ +16.7% 足以在段内触发止盈。
+        for i in range(56, 86):
             price = 52000.0 + (i - 56) * 300.0
             await eng._on_candle(Event(EventType.MARKET_CANDLE,
                                        {"symbol": eng.symbol, "snapshot": _snap(i, price, vol=300.0)},
@@ -98,8 +103,14 @@ async def test_combo_deployed_strategy_end_to_end():
         buy = buys[0]
         assert buy.exchange == "live", "simulated 走 _place_live 口径"
         assert buy.qty > 0
-        # balance 扣减（现金减少）
-        assert eng.exchange._cash < 10000.0, "买入应扣减模拟余额"
+        # balance 账目守恒（逐笔核对现金）：cash = 初始 - Σ(买入 value+fee) + Σ(卖出 value-fee)。
+        # 2026-10：simulated 成交价修复为真实参考价后，单边上涨段会完成多次
+        # "买入→止盈卖出"并留下正收益，故不再断言"期末现金一定小于初始"。
+        expected_cash = 10000.0
+        for t in trades:
+            expected_cash += -(t.value + t.fee) if t.side == "buy" else (t.value - t.fee)
+        assert eng.exchange._cash == pytest.approx(expected_cash, abs=1e-6), \
+            f"模拟余额与成交台账不一致: {eng.exchange._cash} != {expected_cash}"
         # 完整闭环证据：成交序列出现"买入→卖出"（组合因子回落触发 trend 离场
         # 或止盈；on_fill 被 _record_fill 无条件调用维护策略入场价）
         side_seq = [t.side for t in trades]
