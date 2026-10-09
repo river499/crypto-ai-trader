@@ -62,6 +62,10 @@ class BacktestConfig:
     intrabar_stops: bool = True
     # P1-9 数据清洗模式："mark"=标记不清洗（默认，保留真实行情）| "replace"=旧行为
     cleaning_mode: str = "mark"
+    # 2026-10 合约/杠杆支持：leverage=1（默认，现货）；>1 时买入名义仓位
+    # 按 cash×size_pct×leverage 计算（研究口径：等比例放大净收益占比，不建模
+    # 保证金追缴/爆仓——实盘合约需在交易内核单独实现，见 engine/ 合约改造）。
+    leverage: float = 1.0
 
 
 @research_scope

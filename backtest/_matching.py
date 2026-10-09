@@ -98,12 +98,21 @@ def _execute_fill(cfg, sig: Signal, fill_price: float, symbol: str,
         if sig.qty:
             qty = sig.qty
         else:
-            qty = cash * sig.size_pct / fill_price
+            # 2026-10 杠杆支持：leverage>1 时按现金×size_pct×leverage 计算名义
+            # 仓位（研究口径，等比例放大持仓与盈亏；liquidation 建模待实盘）。
+            lev = float(getattr(cfg, "leverage", 1.0) or 1.0)
+            qty = cash * sig.size_pct * lev / fill_price
         # 流动性约束：成交量参与率（participation_rate=0 时不限制，保持旧行为）
         participation = getattr(cfg, "participation_rate", 0.0) or 0.0
         if participation > 0 and bar_volume > 0:
             qty = min(qty, bar_volume * participation)
-        qty = min(qty, cash / (fill_price * (1 + fee_rate)))
+        lev = float(getattr(cfg, "leverage", 1.0) or 1.0)
+        if lev <= 1.0:
+            # 现货（无杠杆）：买入量受现金余额约束（全额支付）
+            qty = min(qty, cash / (fill_price * (1 + fee_rate)))
+        # 杠杆（lev>1）：跳过现金上限＝允许现金负债（借入买入，研究口径）。
+        # equity=cash+position×price 恒等于 初始现金+P&L，最终权益仍正确；
+        # 保证金追缴/爆仓建模属实盘核算，见 engine/ 合约改造。
         if qty > 0:
             cost = qty * fill_price
             fee = cost * fee_rate
