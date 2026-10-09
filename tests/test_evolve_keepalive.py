@@ -57,6 +57,21 @@ async def _forever():
     await asyncio.Event().wait()
 
 
+def _pick_live_pipeline(eng) -> str:
+    """取一条**当前确实已注册**的训练管线名（与配置解耦）。
+
+    2026-10 R2：下面两个用例此前硬编码 "evolve_strategy_drl" 作为 victim，
+    而该管线在 `config.yaml: evolve_strategy_drl_enabled=false`（架构决策：
+    放弃策略DRL）后**根本不会注册** ⇒ `_find_task()` 返回 None ⇒
+    `AttributeError: 'NoneType' object has no attribute 'cancel'`。
+    它此前能"通过"纯粹是因为另一个用例污染了全局 settings（把 enabled 留成
+    True）——属"靠污染才绿"的脆弱测试。这里改为动态挑选，配置怎么切都不受影响。
+    """
+    live = [n for n in eng._loop_names if eng._find_task(n) is not None]
+    assert live, f"没有任何已注册的训练循环: {list(eng._loop_names)}"
+    return "evolve_factor_miner" if "evolve_factor_miner" in live else live[0]
+
+
 async def test_supervisor_rebuilds_dead_training_loops(tmp_path):
     """训练循环一启动就崩 → 保活监督必须把它们都重建起来。"""
     eng = _make_engine(tmp_path)
@@ -116,13 +131,14 @@ async def test_status_flags_degraded_when_a_loop_dies(tmp_path):
         assert st["supervisor"]["expected_running"] is True
 
         # 模拟一条循环静默死亡（异常逸出循环体，此前这就是永久停训）
-        victim = eng._find_task("evolve_strategy_drl")
+        victim_name = _pick_live_pipeline(eng)
+        victim = eng._find_task(victim_name)
         victim.cancel()
         await asyncio.sleep(0.02)
 
         st = eng.status()
         assert st["running"] is True, "引擎自身状态不变——这正是旧实现的假象"
-        assert st["supervisor"]["loops_alive"]["evolve_strategy_drl"] is False
+        assert st["supervisor"]["loops_alive"][victim_name] is False
         assert st["supervisor"]["degraded"] is True, "引擎开着但已停训必须判为降级"
     finally:
         await eng.stop()
@@ -137,12 +153,13 @@ async def test_spawn_loops_fills_missing_pipeline_without_duplicating(tmp_path):
         assert eng._spawn_loops() == len(eng._loop_names)
         assert eng._spawn_loops() == 0, "已存活的循环不应被重复创建"
         # 只死掉其中一条时必须只补那一条（缺哪条补哪条）
-        victim = eng._find_task("evolve_strategy_drl")
+        victim_name = _pick_live_pipeline(eng)
+        victim = eng._find_task(victim_name)
         victim.cancel()
         await asyncio.sleep(0.02)
         assert eng._spawn_loops() == 1, "只应补齐缺失的那一条"
         names = [t.get_name() for t in eng._tasks]
-        assert names.count("evolve_strategy_drl") == 1
+        assert names.count(victim_name) == 1
     finally:
         await eng.stop()
 

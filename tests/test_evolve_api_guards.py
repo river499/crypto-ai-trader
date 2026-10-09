@@ -65,13 +65,19 @@ def test_apply_config_rejects_string_symbols_at_engine_boundary(tmp_path):
     assert "列表" in result["error"]
 
 
-def test_apply_config_shrink_guard_rejects_silent_shrink(tmp_path):
+def test_apply_config_shrink_guard_rejects_silent_shrink(tmp_path, monkeypatch):
     """降池保护：多标池（≥2）被静默收缩必须拒绝——生产实录 3 次面板回写单标
-    导致多标挖因子/级联注入链路整体失效。显式 confirm_shrink=true 才放行。"""
+    导致多标挖因子/级联注入链路整体失效。显式 confirm_shrink=true 才放行。
+
+    测试卫生（2026-10 R2）：本用例的"带确认放行"分支会真的持久化——用
+    isolate_config_apply 把写盘重定向到 tmp_path 并还原 settings，避免改写生产配置
+    （与其他 pytest 进程并发时还会造成配置读写争用）。
+    """
     from drl.evolve_engine import EvolveEngine
-    from tests.test_drl_optimizations import _MetaDB
+    from tests.test_drl_optimizations import _MetaDB, isolate_config_apply
     from core.bus import EventBus
 
+    tmp_cfg = isolate_config_apply(monkeypatch, tmp_path, "evolve_symbols")
     eng = EvolveEngine(_MetaDB(), EventBus(), tmp_path / "models")
     eng._symbols = ["BTC/USDT", "ETH/USDT", "SOL/USDT"]
     # 无确认收缩 → 拒绝
@@ -87,6 +93,8 @@ def test_apply_config_shrink_guard_rejects_silent_shrink(tmp_path):
     eng2._symbols = ["BTC/USDT"]
     r3 = asyncio.run(eng2.apply_config({"symbols": ["BTC/USDT", "ETH/USDT"]}))
     assert r3["ok"] is True
+    # 持久化只落在临时配置上（生产 config.yaml 不被改写）
+    assert tmp_cfg.exists()
 
 
 def test_apply_config_rejects_string_false_for_bool(tmp_path):
@@ -135,40 +143,40 @@ def test_trigger_not_running_uses_reason_in_api():
     assert response.json()["detail"] == "持续进化引擎未运行"
 
 
-def test_strategy_drl_enabled_switch_via_config(tmp_path):
+def test_strategy_drl_enabled_switch_via_config(tmp_path, monkeypatch):
     """2026-10 架构决策：strategy_drl_enabled 可热更、持久化、非布尔拒绝。
 
-    注意：apply_config 会把变更持久化回真实 config/config.yaml——测试前后
-    必须备份/恢复该文件（曾污染：测试 r2 把 enabled 写成 true 覆盖生产）。
+    测试卫生（2026-10 R2）：`apply_config` 会 (a) 原地改全局 settings、
+    (b) 把变更写回**真实** config/config.yaml。此前只备份/还原文件、不还原
+    settings，且**并发跑测试时两个进程争用同一 config.yaml**——实测让全量会话里
+    `test_engine_start_fail` 失败、随后整个 `test_evolve_*` 家族连锁报错。
+    现统一用 `isolate_config_apply`：持久化写进 tmp_path，settings 由 monkeypatch 还原。
     """
     from drl.evolve_engine import EvolveEngine
-    from tests.test_drl_optimizations import _MetaDB
+    from tests.test_drl_optimizations import _MetaDB, isolate_config_apply
     from core.bus import EventBus
     from config.settings import settings
-    from config.settings import ROOT as _SETTINGS_ROOT
 
-    yaml_cfg = _SETTINGS_ROOT / "config" / "config.yaml"
-    bak_bytes = yaml_cfg.read_bytes() if yaml_cfg.exists() else None
-    try:
-        eng = EvolveEngine(_MetaDB(), EventBus(), tmp_path / "models")
-        # 非布尔 → 拒绝
-        r0 = asyncio.run(eng.apply_config({"strategy_drl_enabled": "yes"}))
-        assert r0["ok"] is False and "布尔" in r0["error"]
-        # 关闭 → 生效并出现在 applied（持久化键）
-        r1 = asyncio.run(eng.apply_config({"strategy_drl_enabled": False}))
-        assert r1["ok"] is True
-        assert r1["applied"].get("evolve_strategy_drl_enabled") is False
-        assert getattr(settings, "evolve_strategy_drl_enabled") is False
-        # config_keys 暴露（面板可见）
-        assert "strategy_drl_enabled" in eng.config_keys
-        # 循环工厂不再注册 strategy_drl（配置关闭的核心效果）
-        factories = eng._loop_factories()
-        assert "evolve_strategy_drl" not in factories
-        assert "evolve_factor_miner" in factories
-        # 重新打开 → 恢复注册（可逆）
-        r2 = asyncio.run(eng.apply_config({"strategy_drl_enabled": True}))
-        assert r2["ok"] is True
-    finally:
-        if bak_bytes is not None:
-            yaml_cfg.write_bytes(bak_bytes)
+    tmp_cfg = isolate_config_apply(monkeypatch, tmp_path,
+                                   "evolve_strategy_drl_enabled")
+    eng = EvolveEngine(_MetaDB(), EventBus(), tmp_path / "models")
+    # 非布尔 → 拒绝
+    r0 = asyncio.run(eng.apply_config({"strategy_drl_enabled": "yes"}))
+    assert r0["ok"] is False and "布尔" in r0["error"]
+    # 关闭 → 生效并出现在 applied（持久化键）
+    r1 = asyncio.run(eng.apply_config({"strategy_drl_enabled": False}))
+    assert r1["ok"] is True
+    assert r1["applied"].get("evolve_strategy_drl_enabled") is False
+    assert getattr(settings, "evolve_strategy_drl_enabled") is False
+    # config_keys 暴露（面板可见）
+    assert "strategy_drl_enabled" in eng.config_keys
+    # 循环工厂不再注册 strategy_drl（配置关闭的核心效果）
+    factories = eng._loop_factories()
+    assert "evolve_strategy_drl" not in factories
+    assert "evolve_factor_miner" in factories
+    # 重新打开 → 恢复注册（可逆）
+    r2 = asyncio.run(eng.apply_config({"strategy_drl_enabled": True}))
+    assert r2["ok"] is True
     assert "evolve_strategy_drl" in eng._loop_factories()
+    # 持久化写进的是临时配置，生产 config.yaml 未被触碰
+    assert tmp_cfg.exists() and "strategy_drl_enabled" in tmp_cfg.read_text(encoding="utf-8")
