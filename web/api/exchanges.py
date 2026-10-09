@@ -1,4 +1,6 @@
 """交易所密钥管理：读写权限分离配置，Key 加密存储，支持界面修改与连接测试。"""
+from typing import Optional
+
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
@@ -76,5 +78,59 @@ async def test_exchange(body: ExchangeCredIn, db: Database = Depends(get_db)):
                 detail=f"连接失败（网络受限）{hint}。请确认：① FlClash/V2Ray 代理已开启并处于连接状态 ② 代理端口与 .env 的 PROXY_URL 一致 ③ 交易所服务器可达。原始错误: {err}",
             )
         raise HTTPException(status_code=502, detail=f"连接失败: {err}")
+    finally:
+        await mgr.close()
+
+
+class ContractIn(BaseModel):
+    exchange: str = "okx"
+    symbol: str = "BTC/USDT"
+    testnet: bool = True          # 安全默认：只允许 testnet 演练（防误打真单）
+    leverage: Optional[int] = None   # 提供时设置杠杆（cross/isolated）
+
+    class Config:
+        extra = "allow"  # 容忍前端多传字段
+
+
+@router.post("/contract/query")
+async def test_contract_query(body: ContractIn, db: Database = Depends(get_db)):
+    """合约路由只读演练：查询 swap 持仓/设置杠杆（默认 testnet，防误碰真单）。
+
+    安全设计：testnet=False 需显式传（生产 key 场景需用户明确同意）；下单
+    （create_contract_order）不在本 endpoint 暴露——动钱路径留给策略引擎，
+    本层只做基建验收：symbol 换算 + set_leverage + fetch_positions 连通。
+    """
+    from exchange.manager import ExchangeManager
+    api_key = await db.kv_get_secret(f"exchange_{body.exchange}_api_key") or ""
+    secret = await db.kv_get_secret(f"exchange_{body.exchange}_secret") or ""
+    password = await db.kv_get_secret(f"exchange_{body.exchange}_password") or ""
+    if not api_key or not secret:
+        raise HTTPException(status_code=400, detail="缺少 API Key / Secret")
+    mgr = ExchangeManager(body.exchange)
+    try:
+        await mgr.start(api_key, secret, password, testnet=body.testnet)
+        swap_sym = ExchangeManager.to_swap_symbol(body.symbol)
+        out = {"swap_symbol": swap_sym,
+               "market_type": "swap", "testnet": body.testnet}
+        if body.leverage is not None:
+            lev = await mgr.set_leverage(int(body.leverage), body.symbol)
+            out["leverage_set"] = int(body.leverage)
+            out["leverage_raw"] = lev if isinstance(lev, dict) else str(lev)
+        else:
+            out["leverage_set"] = None
+        try:
+            pos = await mgr.fetch_positions([swap_sym])
+            out["positions"] = [
+                {k: p.get(k) for k in ("symbol", "contracts", "side",
+                                       "notional", "unrealizedPnl", "leverage")}
+                for p in pos if p.get("symbol")
+            ] or []
+        except Exception as e:  # noqa: BLE001
+            out["positions_error"] = str(e)[:200]
+        return {"ok": True, **out}
+    except Exception as e:  # noqa: BLE001
+        err = str(e)
+        hint = "（testnet 需 OKX 模拟盘专用 key）" if body.testnet else "（生产 key 需显式 testnet=False）"
+        raise HTTPException(status_code=502, detail=f"合约路由验证失败{hint}: {err}")
     finally:
         await mgr.close()

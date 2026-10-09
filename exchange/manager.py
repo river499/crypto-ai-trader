@@ -112,6 +112,67 @@ class ExchangeManager:
     async def fetch_positions(self, symbols: Optional[list] = None) -> list:
         return await self._require_private().fetch_positions(symbols)
 
+    # ---------- 合约（swap）路由（2026-10：OKX 合约账户支持） ----------
+    @staticmethod
+    def to_swap_symbol(symbol: str) -> str:
+        """现货 symbol (BTC/USDT) → 永续合约 symbol (BTC/USDT:USDT)。
+
+        ccxt 约定：swap 用冒号后缀结算币（USDT-M → :USDT）。
+        """
+        s = symbol.strip()
+        if ":" in s:
+            return s  # 已是合约格式
+        base, _, quote = s.partition("/")
+        if not base or not quote:
+            raise ValueError(f"非法 symbol: {symbol!r}")
+        return f"{base}/{quote}:{quote}"
+
+    @staticmethod
+    def from_swap_symbol(symbol: str) -> str:
+        """永续合约 symbol → 现货 symbol（去 :USDT 后缀）。"""
+        return symbol.split(":")[0] if ":" in symbol else symbol
+
+    async def set_leverage(self, leverage: int, symbol: str,
+                           params: Optional[dict] = None) -> dict:
+        """设置合约杠杆（OKX：tdMode=cross/isolated 通过 params.）
+
+        params 可传 {"tdMode": "cross"} 或 {"tdMode": "isolated"},
+        marginMode 由客户端配置（ccxt okx 也接受 marginMode）。
+        """
+        swap_sym = self.to_swap_symbol(symbol)
+        p = dict(params or {})
+        p.setdefault("tdMode", "isolated")
+        return await self._require_private().set_leverage(leverage, swap_sym, p)
+
+    async def create_contract_order(self, symbol: str, otype: str, side: str,
+                                    amount: float, price: Optional[float] = None,
+                                    reduce_only: bool = False,
+                                    params: Optional[dict] = None) -> dict:
+        """合约下单（swap symbol + tdMode + 可选 reduceOnly 平仓单）。
+
+        - symbol 自动转 swap 格式（BTC/USDT → BTC/USDT:USDT）
+        - params 默认注入 tdMode（isolated）；reduce_only=True 时加 reduceOnly
+        - 与既有 create_order 分离：现货路径不受影响
+        """
+        swap_sym = self.to_swap_symbol(symbol)
+        p = dict(params or {})
+        p.setdefault("tdMode", "isolated")
+        if reduce_only:
+            p.setdefault("reduceOnly", True)
+        return await self._require_private().create_order(
+            swap_sym, otype, side, amount, price, p)
+
+    async def fetch_contract_balance(self, params: Optional[dict] = None) -> dict:
+        """合约账户余额（OKX 需 instType=SWAP 区分现货/合约权益）。"""
+        p = dict(params or {})
+        # OKX：fetch_balance 默认返回现货；合约要传 instType 或通过统一接口
+        if self.exchange_id == "okx":
+            try:
+                return await self._require_private().private_get_account_balance(p)
+            except Exception:  # noqa: BLE001  # 回退统一 fetch_balance
+                pass
+        return await self.fetch_balance()
+
     async def fetch_algo_open_orders(self, symbol: Optional[str] = None) -> list:
         """条件单/算法单（OKX 的 trigger/conditional/oco 等）——ccxt 统一 `fetch_open_orders`
         **不包含**它们（实测：OKX 兜底止损挂单成功但 `fetch_open_orders` 返回 0 条）。
