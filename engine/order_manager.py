@@ -579,65 +579,9 @@ class OrderManager:
                     except Exception as e:  # noqa: BLE001  # 喂价失败不阻断下单（最坏退回旧行为）
                         log.warning("[order] 本地撮合交易所喂价失败（继续下单）%s: %s",
                                     signal.symbol, e)
-            order = None
-            for attempt in range(_CREATE_RETRIES + 1):
-                try:
-                    order = await self.exchange.create_order(
-                        signal.symbol, signal.order_type, signal.side,
-                        qty, limit_price,
-                        params={"clientOrderId": client_oid},
-                    )
-                    break
-                except (ccxt.NetworkError, ccxt.RequestTimeout, asyncio.TimeoutError) as e:
-                    log.warning("[order] create 网络异常（第 %d/%d 次），复用 clientOrderId=%s: %s",
-                                attempt + 1, _CREATE_RETRIES + 1, client_oid, e)
-                    if attempt < _CREATE_RETRIES:
-                        await asyncio.sleep(0.5 * (attempt + 1))
+            order = await self._place_live_settle(signal, qty, limit_price, price, client_oid)
             if order is None:
-                # create 失败（可能已生效但响应丢失）：登记意图，交对账按 clientOrderId 认领，
-                # 不再静默丢单（GAP-03）；交易所侧若已挂出同 clientOrderId 订单会被对账发现。
-                self._register_create_intent(client_oid, signal, qty, price)
                 return None
-            # 简化：市价单直接视为成交；限价单轮询状态（重试 3 次，间隔 1s——
-            # 曾单次 fetch_order，网络抖动时订单已成交却返回 None，
-            # 系统无 Trade 记录/on_fill 不触发，下次同向信号重复下单）
-            status = order.get("status", "closed")
-            if status != "closed":
-                oid = order.get("id")
-                if oid:
-                    for _ in range(3):
-                        try:
-                            order = await self.exchange.fetch_order(oid, signal.symbol)
-                        except Exception as e:  # noqa: BLE001
-                            # 轮询期间网络异常：订单在交易所侧仍挂单/可能已成交，
-                            # 但本地无 Trade 记录、未进注册表——对账循环无从得知它的
-                            # 存在，静默丢失 = 隐性敞口。立即登记注册表交给对账兜底
-                            # （曾异常冒泡到外层宽泛 except 被吞，仅留一行日志）。
-                            log.warning("[order] 轮询订单状态失败，登记对账兜底 oid=%s: %s",
-                                        oid, e)
-                            self._register_open_order(oid, signal, qty, price, client_oid=client_oid)
-                            return None
-                        if order.get("status") == "closed" or float(order.get("filled") or 0.0) > 0:
-                            break
-                        await asyncio.sleep(1.0)
-                    status = order.get("status", "closed")
-                    if status != "closed" and float(order.get("filled") or 0.0) <= 0:
-                        # 轮询超时仍未成交：主动撤单（防限价单滞留交易所产生隐性敞口）
-                        try:
-                            await self.exchange.cancel_order(oid, signal.symbol)
-                        except Exception as e:  # noqa: BLE001
-                            log.warning("[order] 限价单撤单失败（保留注册表对账兜底）: %s %s oid=%s: %s",
-                                        signal.side, signal.symbol, oid, e)
-                        # 撤单竞态：撤销瞬间可能已成交，复核一次再判
-                        try:
-                            order = await self.exchange.fetch_order(oid, signal.symbol)
-                        except (ccxt.NetworkError, asyncio.TimeoutError) as e:  # 撤单后复核：网络错误或超时属于已知异常类型
-                            log.warning("[order] 撤单后复核失败: %s", e)
-                        if order.get("status") != "closed" and float(order.get("filled") or 0.0) <= 0:
-                            # 确认未成交（仍 open）：登记注册表，交给对账循环回灌迟到成交
-                            self._register_open_order(oid, signal, qty, price, client_oid=client_oid)
-                            log.warning("[order] 限价单超时未成交已撤单，登记对账: %s %s oid=%s",
-                                        signal.side, signal.symbol, oid)
             # filled 口径：仅 status=="closed" 允许用 amount 兜底成交数量；
             # open 且 filled 为 None/0 → 保持 0（曾 `filled or amount` 在挂单未
             # 成交时误判全量成交——虚拟持仓/on_fill 假触发/频率计数污染）
@@ -702,3 +646,75 @@ class OrderManager:
     async def cancel(self, order_id: str, symbol: str) -> None:
         if not self.paper and self.exchange:
             await self.exchange.cancel_order(order_id, symbol)
+
+
+    async def _place_live_settle(self, signal: Signal, qty: float, limit_price, price: float,
+                                 client_oid: str) -> Optional[dict]:
+        """实盘下单创建 + 成交确认（拆分自 _place_live_inner）。
+
+        - create 带重试（网络异常复用同一 clientOrderId）；
+        - 创建失败/响应丢失 → 登记 create 意图交对账认领（GAP-03），返回 None；
+        - 市价单视作成交；限价单轮询状态，轮询失败/超时未成交 → 撤单并登记注册表
+          兜底（曾静默丢单=隐性敞口），返回 None。
+        - 返回：settled 后的 order（closed 或部分成交）。
+        """
+        order = None
+        for attempt in range(_CREATE_RETRIES + 1):
+            try:
+                order = await self.exchange.create_order(
+                    signal.symbol, signal.order_type, signal.side,
+                    qty, limit_price,
+                    params={"clientOrderId": client_oid},
+                )
+                break
+            except (ccxt.NetworkError, ccxt.RequestTimeout, asyncio.TimeoutError) as e:
+                log.warning("[order] create 网络异常（第 %d/%d 次），复用 clientOrderId=%s: %s",
+                            attempt + 1, _CREATE_RETRIES + 1, client_oid, e)
+                if attempt < _CREATE_RETRIES:
+                    await asyncio.sleep(0.5 * (attempt + 1))
+        if order is None:
+            # create 失败（可能已生效但响应丢失）：登记意图，交对账按 clientOrderId 认领，
+            # 不再静默丢单（GAP-03）；交易所侧若已挂出同 clientOrderId 订单会被对账发现。
+            self._register_create_intent(client_oid, signal, qty, price)
+            return None
+        # 简化：市价单直接视为成交；限价单轮询状态（重试 3 次，间隔 1s——
+        # 曾单次 fetch_order，网络抖动时订单已成交却返回 None，
+        # 系统无 Trade 记录/on_fill 不触发，下次同向信号重复下单）
+        status = order.get("status", "closed")
+        if status != "closed":
+            oid = order.get("id")
+            if oid:
+                for _ in range(3):
+                    try:
+                        order = await self.exchange.fetch_order(oid, signal.symbol)
+                    except Exception as e:  # noqa: BLE001
+                        # 轮询期间网络异常：订单在交易所侧仍挂单/可能已成交，
+                        # 但本地无 Trade 记录、未进注册表——对账循环无从得知它的
+                        # 存在，静默丢失 = 隐性敞口。立即登记注册表交给对账兜底
+                        # （曾异常冒泡到外层宽泛 except 被吞，仅留一行日志）。
+                        log.warning("[order] 轮询订单状态失败，登记对账兜底 oid=%s: %s",
+                                    oid, e)
+                        self._register_open_order(oid, signal, qty, price, client_oid=client_oid)
+                        return None
+                    if order.get("status") == "closed" or float(order.get("filled") or 0.0) > 0:
+                        break
+                    await asyncio.sleep(1.0)
+                status = order.get("status", "closed")
+                if status != "closed" and float(order.get("filled") or 0.0) <= 0:
+                    # 轮询超时仍未成交：主动撤单（防限价单滞留交易所产生隐性敞口）
+                    try:
+                        await self.exchange.cancel_order(oid, signal.symbol)
+                    except Exception as e:  # noqa: BLE001
+                        log.warning("[order] 限价单撤单失败（保留注册表对账兜底）: %s %s oid=%s: %s",
+                                    signal.side, signal.symbol, oid, e)
+                    # 撤单竞态：撤销瞬间可能已成交，复核一次再判
+                    try:
+                        order = await self.exchange.fetch_order(oid, signal.symbol)
+                    except (ccxt.NetworkError, asyncio.TimeoutError) as e:  # 撤单后复核：网络错误或超时属于已知异常类型
+                        log.warning("[order] 撤单后复核失败: %s", e)
+                    if order.get("status") != "closed" and float(order.get("filled") or 0.0) <= 0:
+                        # 确认未成交（仍 open）：登记注册表，交给对账循环回灌迟到成交
+                        self._register_open_order(oid, signal, qty, price, client_oid=client_oid)
+                        log.warning("[order] 限价单超时未成交已撤单，登记对账: %s %s oid=%s",
+                                    signal.side, signal.symbol, oid)
+        return order
