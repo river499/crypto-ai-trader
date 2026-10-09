@@ -465,6 +465,28 @@ class RiskManager:
         log.info("[risk] 波动率目标仓位：已实现波动 %.1f%% > 目标 %.1f%%，仓位 %.0f%% → %.0f%%",
                  rv * 100, target * 100, old_pct * 100, new_pct * 100)
 
+    async def _notify_safe(self, title: str, message: str) -> None:
+        """风控熔断通知：**通知失败绝不影响风控判定**（吞异常，但留 debug 日志）。
+
+        2026-10 整理：`_check` 内原本 4 处重复的 `try: notify(...) except: pass` 样板，
+        统一到此处；顺带补上失败留痕（原实现静默吞掉，排查时看不到通知没发出去）。
+        """
+        try:
+            from core.notify import notify
+            await notify(self.db, title, message)
+        except Exception as e:  # noqa: BLE001
+            log.debug("[risk] 熔断通知发送失败（不影响风控判定）: %s", e)
+
+    def _arm_flash_cooldown(self, rules: dict) -> float:
+        """武装闪崩冷却，返回生效分钟数。
+
+        必须保留小数：曾用 int() 截断——0.5 分钟被截成 0，冷却区间为空（风控静默
+        失效），而日志仍打印"触发 0.5 分钟冷却"。`_RULE_BOUNDS` 明确放行 (0.0, 1440.0) 小数。
+        """
+        cooldown_min = float(rules.get("flash_cooldown_minutes", 30))
+        self._flash_cooldown_until = time.time() + cooldown_min * 60
+        return cooldown_min
+
     async def _check(self, signal, price: float, cash: float, position_value: float,
                      daily_pnl: float, trade_times: Iterable[float], entry_price: Optional[float],
                      vol_ratio: float = 1.0) -> tuple[bool, str]:
@@ -488,15 +510,10 @@ class RiskManager:
             # P1-BUGFIX：曾用 int() 截断冷却时长——0.5 分钟被截成 0，冷却区间为
             # 空（风控静默失效），而日志仍打印"触发 0.5 分钟冷却"。
             # _RULE_BOUNDS 明确放行 (0.0, 1440.0) 的小数，故此处必须保留小数。
-            cooldown_min = float(rules.get("flash_cooldown_minutes", 30))
-            self._flash_cooldown_until = time.time() + cooldown_min * 60
+            cooldown_min = self._arm_flash_cooldown(rules)
             log.warning("[risk] %s，触发 %g 分钟冷却", flash_reason, cooldown_min)
-            try:
-                from core.notify import notify
-                await notify(self.db, "风控熔断：闪崩保护",
-                             f"{flash_reason}，触发 {cooldown_min} 分钟冷却")
-            except Exception:  # noqa: BLE001
-                pass
+            await self._notify_safe("风控熔断：闪崩保护",
+                                    f"{flash_reason}，触发 {cooldown_min} 分钟冷却")
             return False, flash_reason + f"，触发 {cooldown_min} 分钟冷却"
 
         # 0.2) 成交量异常保护
@@ -541,13 +558,10 @@ class RiskManager:
             log.warning("[risk] 连续 %d 笔亏损，触发 %s 分钟冷却%s",
                         losses, rules.get("cooldown_minutes", 15),
                         "（人工确认模式）" if self._manual_recovery else "")
-            try:
-                from core.notify import notify
-                await notify(self.db, "风控熔断：连续亏损",
-                             f"连续 {losses} 笔亏损，冷却 {rules.get('cooldown_minutes', 15)} 分钟"
-                             + ("（需人工确认解除）" if self._manual_recovery else ""))
-            except Exception:  # noqa: BLE001
-                pass
+            await self._notify_safe(
+                "风控熔断：连续亏损",
+                f"连续 {losses} 笔亏损，冷却 {rules.get('cooldown_minutes', 15)} 分钟"
+                + ("（需人工确认解除）" if self._manual_recovery else ""))
             return False, f"连续 {losses} 笔亏损，触发冷却 {rules.get('cooldown_minutes', 15)} 分钟"
 
         # 3) 最小订单金额（仅限新开仓：小仓位止损单必须能离场）
@@ -556,12 +570,9 @@ class RiskManager:
 
         # 4) 每日最大亏损（仅限新开仓，保证持仓可随时离场）
         if daily_pnl <= -rules["max_daily_loss_usd"] and not closing:
-            try:
-                from core.notify import notify
-                await notify(self.db, "风控熔断：每日亏损上限",
-                             f"今日已亏损 ${-daily_pnl:.2f}，达上限 ${rules['max_daily_loss_usd']}，暂停新开仓")
-            except Exception:  # noqa: BLE001
-                pass
+            await self._notify_safe(
+                "风控熔断：每日亏损上限",
+                f"今日已亏损 ${-daily_pnl:.2f}，达上限 ${rules['max_daily_loss_usd']}，暂停新开仓")
             return False, f"今日已亏损 ${-daily_pnl:.2f}，触发每日最大亏损限制"
 
         # 5) 交易频率限制（每小时；仅限新开仓）
@@ -600,15 +611,11 @@ class RiskManager:
             threshold_24h = rules.get("flash_crash_24h_drop_pct", 0.25)
             if drop_24h >= threshold_24h:
                 # P1-BUGFIX：同闪崩分支，保留小数冷却时长（int() 会把 <1 分钟截成 0）
-                cooldown_min = float(rules.get("flash_cooldown_minutes", 30))
-                self._flash_cooldown_until = time.time() + cooldown_min * 60
+                cooldown_min = self._arm_flash_cooldown(rules)
                 log.warning("[risk] 24小时跌幅 %.1f%% >= %.0f%%，触发冷却", drop_24h * 100, threshold_24h * 100)
-                try:
-                    from core.notify import notify
-                    await notify(self.db, "风控熔断：24小时跌幅",
-                                 f"24h 跌幅 {drop_24h:.1%} ≥ {threshold_24h:.0%}，触发 {cooldown_min} 分钟冷却")
-                except Exception:  # noqa: BLE001
-                    pass
+                await self._notify_safe(
+                    "风控熔断：24小时跌幅",
+                    f"24h 跌幅 {drop_24h:.1%} ≥ {threshold_24h:.0%}，触发 {cooldown_min} 分钟冷却")
                 return False, f"24小时跌幅 {drop_24h:.1%}，触发 {cooldown_min} 分钟冷却"
 
         return True, ""

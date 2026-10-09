@@ -56,6 +56,32 @@ def _require_backtest_data(df, source: str = "exchange"):
         raise ValueError(f"{source_label}数据不足，至少需要 60 根 K 线（当前 {size} 根）")
     return df
 
+
+async def _load_source_df(body, *, symbol: str | None = None, csv_path: str | None = None):
+    """按 `body.data_source` 取 OHLCV（2026-10 整理：原先 5 个端点各抄一份同构分支）。
+
+    - demo 合成 / CSV 解析都是同步 pandas 计算（15MB CSV 实测 ~420ms），统一放
+      `asyncio.to_thread`，避免占住事件循环；exchange 源本身是 async，直接 await。
+    - `symbol` / `csv_path` 供多标的端点逐标的覆盖（默认取 body 上的字段）。
+    - 未知数据源统一 400（与各端点原行为一致）。
+
+    保留两处**特化**调用不并入本函数：`_schedule_backtest` 用线程内私有 loop 的同步版
+    （不能 await），`run_multi_window_api` 需要 `n=max(need, 2000)` 的演示数据量。
+    """
+    from backtest.data_loader import generate_demo, load_klines_cached
+
+    sym = symbol or body.symbol
+    path = csv_path if csv_path is not None else body.csv_path
+    if body.data_source == "demo":
+        return await asyncio.to_thread(generate_demo, timeframe=body.timeframe)
+    if body.data_source == "csv":
+        # CSV 解析（15MB 实测 ~420ms）与 demo 生成同属同步 pandas 计算，放后台线程
+        return await asyncio.to_thread(_load_csv_guarded, path)
+    if body.data_source == "exchange":
+        return await load_klines_cached(body.exchange, sym, body.timeframe,
+                                       limit=body.limit)
+    raise HTTPException(status_code=400, detail="未知数据源")
+
 # 实时进度缓存: {task_id: {i, n, price, equity, cash, position, last_trade, trades, done, elapsed}}
 _PROGRESS: dict[int, dict] = {}
 _PROGRESS_LOCK = threading.Lock()
@@ -281,7 +307,6 @@ def _run_on_loop(engine, coro_factory, timeout=30.0):
 
 
 async def _schedule_backtest(body: BacktestRequest, db: Database, engine) -> int:
-    from backtest.data_loader import generate_demo, load_klines_cached
     from backtest.engine import BacktestConfig
     from backtest.fast_engine import run_backtest_fast
 
@@ -310,6 +335,7 @@ async def _schedule_backtest(body: BacktestRequest, db: Database, engine) -> int
         asyncio.set_event_loop(loop)
         try:
             try:
+                from backtest.data_loader import generate_demo, load_klines_cached
                 if body.data_source == "demo":
                     df = generate_demo(timeframe=body.timeframe)
                 elif body.data_source == "csv":
@@ -500,20 +526,9 @@ async def detect_overfit_api(body: BacktestRequest):
 
     在运行后自动追加到回测结果，或独立调用。
     """
-    from backtest.data_loader import generate_demo, load_klines_cached
     from backtest.overfit import OverfitConfig, detect_overfit
 
-    if body.data_source == "demo":
-        df = await asyncio.to_thread(generate_demo, timeframe=body.timeframe)
-    elif body.data_source == "csv":
-        # CSV 解析（15MB 实测 ~420ms）与 demo 生成同属同步 pandas 计算，放后台线程
-        # （grid-scan/compare/cost-scan/portfolio 同为 to_thread 口径）
-        df = await asyncio.to_thread(_load_csv_guarded, body.csv_path)
-    elif body.data_source == "exchange":
-        df = await load_klines_cached(body.exchange, body.symbol, body.timeframe,
-                                      limit=body.limit)
-    else:
-        raise HTTPException(status_code=400, detail="未知数据源")
+    df = await _load_source_df(body)
 
     try:
         _require_backtest_data(df, body.data_source)
@@ -568,20 +583,11 @@ async def grid_scan(body: GridScanIn):
     用线程池并发加速；结果仅返回指标，不入库。
     """
     import itertools
-    from backtest.data_loader import generate_demo, load_klines_cached
     from backtest.engine import BacktestConfig
     from backtest.fast_engine import run_backtest_fast
 
     # 加载数据（demo/csv 的 pandas 解析放后台线程）
-    if body.data_source == "demo":
-        df = await asyncio.to_thread(generate_demo, timeframe=body.timeframe)
-    elif body.data_source == "csv":
-        df = await asyncio.to_thread(_load_csv_guarded, body.csv_path)
-    elif body.data_source == "exchange":
-        df = await load_klines_cached(body.exchange, body.symbol, body.timeframe,
-                                      limit=body.limit)
-    else:
-        raise HTTPException(status_code=400, detail="未知数据源")
+    df = await _load_source_df(body)
     try:
         _require_backtest_data(df, body.data_source)
     except ValueError as e:
@@ -669,20 +675,11 @@ async def grid_scan(body: GridScanIn):
 @router.post("/compare")
 async def compare_strategies(body: BacktestRequest):
     """策略对比：同一数据上并列跑所有内置策略，输出绩效对比表（辅助选型）。"""
-    from backtest.data_loader import generate_demo, load_klines_cached
     from backtest.engine import BacktestConfig
     from backtest.fast_engine import run_backtest_fast
     from strategies import list_strategies
 
-    if body.data_source == "demo":
-        df = await asyncio.to_thread(generate_demo, timeframe=body.timeframe)
-    elif body.data_source == "csv":
-        df = await asyncio.to_thread(_load_csv_guarded, body.csv_path)
-    elif body.data_source == "exchange":
-        df = await load_klines_cached(body.exchange, body.symbol, body.timeframe,
-                                      limit=body.limit)
-    else:
-        raise HTTPException(status_code=400, detail="未知数据源")
+    df = await _load_source_df(body)
     try:
         _require_backtest_data(df, body.data_source)
     except ValueError as e:
@@ -739,17 +736,8 @@ async def cost_scan_api(body: CostScanRequest):
     返回逐组合的收益/夏普/回撤与基准对照表。
     """
     from backtest.cost_scan import CostScanConfig, run_cost_scan
-    from backtest.data_loader import generate_demo, load_klines_cached
 
-    if body.data_source == "demo":
-        df = await asyncio.to_thread(generate_demo, timeframe=body.timeframe)
-    elif body.data_source == "csv":
-        df = await asyncio.to_thread(_load_csv_guarded, body.csv_path)
-    elif body.data_source == "exchange":
-        df = await load_klines_cached(body.exchange, body.symbol, body.timeframe,
-                                      limit=body.limit)
-    else:
-        raise HTTPException(status_code=400, detail="未知数据源")
+    df = await _load_source_df(body)
     try:
         _require_backtest_data(df, body.data_source)
     except ValueError as e:
@@ -796,7 +784,6 @@ async def portfolio_api(body: PortfolioRequest):
     支持 equal / vol_inv 权重。demo 源对每标的生成相同演示序列
     （相关矩阵≈1 属预期，用于验证口径）；exchange/csv 按标的加载真实数据。
     """
-    from backtest.data_loader import generate_demo, load_klines_cached
     from backtest.portfolio import PortfolioConfig, run_portfolio_backtest
 
     symbols = [s for s in body.symbols if s and s.strip()]
@@ -808,17 +795,10 @@ async def portfolio_api(body: PortfolioRequest):
     # 加载各标的数据
     data = {}
     for s in symbols:
-        if body.data_source == "demo":
-            data[s] = await asyncio.to_thread(generate_demo, timeframe=body.timeframe)
-        elif body.data_source == "csv":
-            csv_path = (body.csv_paths or {}).get(s)
-            if not csv_path:
-                raise HTTPException(status_code=400, detail=f"缺少 {s} 的 csv 路径")
-            data[s] = await asyncio.to_thread(_load_csv_guarded, csv_path)
-        elif body.data_source == "exchange":
-            data[s] = await load_klines_cached(body.exchange, s, body.timeframe, limit=body.limit)
-        else:
-            raise HTTPException(status_code=400, detail="未知数据源")
+        csv_path = (body.csv_paths or {}).get(s)
+        if body.data_source == "csv" and not csv_path:
+            raise HTTPException(status_code=400, detail=f"缺少 {s} 的 csv 路径")
+        data[s] = await _load_source_df(body, symbol=s, csv_path=csv_path)
         try:
             _require_backtest_data(data[s], body.data_source)
         except ValueError as e:
@@ -853,7 +833,6 @@ async def portfolio_api(body: PortfolioRequest):
 @router.post("/multi-window")
 async def run_multi_window_api(body: BacktestRequest, db: Database = Depends(get_db)):
     """F-03: multi-window backtest compare (window sensitivity check)."""
-    from backtest.data_loader import generate_demo, load_klines_cached
     from backtest.engine import BacktestConfig, run_multi_window
 
     # windows 边界校验：`list[list[int]]` 只保证是整数，不保证是 [start, end] 二元组、
@@ -875,6 +854,7 @@ async def run_multi_window_api(body: BacktestRequest, db: Database = Depends(get
                 detail=f"窗口上界 {e} 超出上限（{_MULTI_WINDOW_MAX_BARS} 根K线）")
         wins.append((s, e))
     need = max((e for _, e in wins), default=body.limit)
+    from backtest.data_loader import generate_demo, load_klines_cached
     if body.data_source == "demo":
         df = await asyncio.to_thread(generate_demo, n=max(need, 2000),
                                      timeframe=body.timeframe)

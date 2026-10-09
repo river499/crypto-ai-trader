@@ -3719,110 +3719,101 @@ class EvolveEngine(EvolveObservationsMixin):
             }, source="evolve_engine"))
             return
 
-        if data_source_used == "demo":
+        # 2026-10 代码整理：此处原本是 `if data_source_used == "demo": … else: …`，
+        # 但 demo 轮已在函数早段无条件 `return "demo"`（见上面 demo 短路分支），
+        # 该 if 分支是不可达死代码——删除后把实盘路径提升一级，行为不变。
+        # P0-族群加强：挑战者晋升时角色互换——旧冠军不丢弃，转入挑战者
+        # 槽位继续进化（PBT top-k 保留思想）。A/B 实验（scripts/ab_population3.py）
+        # 显示互换比"晋升即丢弃旧冠军" final 提升约 +92%（0.0161→0.0310）：
+        # 两条谱系都保持"曾当过冠军"的强度，多样性不减、信息不丢。
+        # 必须在本轮覆盖冠军槽位**之前**先读旧冠军权重，否则读到新模型。
+        if is_challenger:
             try:
-                # P4-C2：demo 模型仅存档不占版本名额（合成数据模型非真实改进）
-                await asyncio.to_thread(self.zoo.save_agent_archive, result["agent"], lineage_name,
-                                        meta={"fitness": new_fitness, "timestamp": time.time(),
-                                              "data_source": data_source_used,
-                                              "oos_ret": (result.get("oos_report") or {}).get("oos_ret"),
-                                              "demo_blocked": True, "lineage": ("challenger" if is_challenger else "main")})
+                old_champ = self.zoo.load_agent(champion_name)
+                if old_champ is not None:
+                    await asyncio.to_thread(self.zoo.save_agent, old_champ, alt_name,
+                                            meta={"fitness": anchor.get("fitness"),
+                                                  "timestamp": time.time(),
+                                                  "data_source": anchor.get("data_source") or data_source_used,
+                                                  "oos_ret": anchor.get("oos_ret"),
+                                                  "lineage": "challenger",
+                                                  "swapped_from_champion": True,
+                                                  **_identity})
+                    log.info("[evolve] 策略DRL挑战者晋升：旧冠军已转入挑战者槽位（角色互换）")
             except Exception as e:  # noqa: BLE001
-                log.warning("[evolve] demo 模型存档失败: %s", e)
-            log.warning("[evolve] 策略DRL使用演示数据训练，仅存档不部署（防实盘被未验证模型接管）")
-        else:
-            # P0-族群加强：挑战者晋升时角色互换——旧冠军不丢弃，转入挑战者
-            # 槽位继续进化（PBT top-k 保留思想）。A/B 实验（scripts/ab_population3.py）
-            # 显示互换比"晋升即丢弃旧冠军" final 提升约 +92%（0.0161→0.0310）：
-            # 两条谱系都保持"曾当过冠军"的强度，多样性不减、信息不丢。
-            # 必须在本轮覆盖冠军槽位**之前**先读旧冠军权重，否则读到新模型。
-            if is_challenger:
-                try:
-                    old_champ = self.zoo.load_agent(champion_name)
-                    if old_champ is not None:
-                        await asyncio.to_thread(self.zoo.save_agent, old_champ, alt_name,
-                                                meta={"fitness": anchor.get("fitness"),
-                                                      "timestamp": time.time(),
-                                                      "data_source": anchor.get("data_source") or data_source_used,
-                                                      "oos_ret": anchor.get("oos_ret"),
-                                                      "lineage": "challenger",
-                                                      "swapped_from_champion": True,
-                                                      **_identity})
-                        log.info("[evolve] 策略DRL挑战者晋升：旧冠军已转入挑战者槽位（角色互换）")
-                except Exception as e:  # noqa: BLE001
-                    log.warning("[evolve] 旧冠军转入挑战者槽位失败: %s", e)
-            _accept_meta = {
-                                        "fitness": new_fitness, "timestamp": time.time(),
-                                        "data_source": data_source_used,
-                                        "oos_ret": (result.get("oos_report") or {}).get("oos_ret"),
-                                        # 2026-10 审计修复（HIGH）：回退/晋升必须用**超额**
-                                        # 口径（oos_excess）而非绝对收益——不同滚动窗口的
-                                        # 绝对值不可比（下跌窗口真候选必更低→被误回退；
-                                        # 上涨窗口差候选逃过回退）。fitness 已是 excess 口径，
-                                        # OOS 侧同样存超额供 _should_rollback 比较。
-                                        "oos_excess": (result.get("oos_report") or {}).get("oos_excess"),
-                                        # 2026-10 审计修复（MED-3）：excess 统一为**逐段中位数**
-                                        # 口径。锚点记录 basis——旧锚点（median差/无标记）与新口径
-                                        # 不可比，回退比较会 fallback 到 fitness。
-                                        "oos_excess_basis": (result.get("oos_report") or {}).get(
-                                            "oos_excess_basis", "median_diff"),
-                                        # P2 续训护栏审计：记录起点（旧模型）的 OOS/收益，
-                                        # 让"续训后是否真进步"可追溯。接受路径已保证
-                                        # new_oos ≥ prev_oos×threshold（rollback 守卫），
-                                        # 这里把对比写进 meta 供前端/审计展示。
-                                        "base_oos_ret": anchor.get("oos_ret"),
-                                        "base_fitness": anchor.get("fitness"),
-                                        "base_version": anchor.get("version"),
-                                        "lineage": ("challenger_promoted" if is_challenger else "main"),
-                                        # 级联因子部署元数据随版本持久化（ModelZoo
-                                        # _DEPLOYMENT_META_KEYS 提升到 flat）：
-                                        # 否则 restore_deployment 重建 flat 时因子配方/mu/sd
-                                        # 丢失，rl_adaptive 与评估脚本无法重建 state_dim 状态。
-                                        "factor_composite": (result.get("factor_composite")
-                                                             or None),
-                                        "factor_expression": str(result.get("factor_expression", "") or "").strip() or None,
-                                        "factor_mu": float(result.get("factor_mu", 0.0) or 0.0),
-                                        "factor_sd": float(result.get("factor_sd", 1.0) or 1.0),
-                                        # 2026-10 审计修复（HIGH-1）：决策节奏/死区随版本
-                                        # 载荷持久化（ModelZoo _DEPLOYMENT_META_KEYS 已含
-                                        # 这两键，restore_deployment 重建 flat 时自动提升）。
-                                        # 此前只有 flat 运行时补丁写它们，回退后丢失 →
-                                        # rl_adaptive 按 k=1/zone=0.02 跑 k=8 训练的模型。
-                                        "decision_interval": max(1, int(train_cfg.get("decision_interval", 1) or 1)),
-                                        "min_trade_zone": float(train_cfg.get("min_trade_zone", 0.05)),
-                                        "short_enabled": bool(train_cfg.get("short_enabled", False)),
-                                        # 2026-10（MED-1）：奖励/基准口径随版本持久化，
-                                        # 手动评估（evaluate_agent/_model_eval_cfg）据此重建
-                                        "reward_mode": str(train_cfg.get("reward_mode", "absolute") or "absolute"),
-                                        "benchmark_position": float(train_cfg.get("benchmark_position", 1.0)),
-                                        "risk_coef": float(train_cfg.get("risk_coef", 0.5)),
-                                        "slippage": float(train_cfg.get("slippage", 0.0005)),
-                                        **_identity}
-            # 2026-10 审计修复（LOW）：接受路径 save_agent 加 try——此前异常直接逸出
-            # 本轮（mark_deployment/_log_round 全跳过），ModelZoo 却已先写 meta
-            # （next_version 递增 + versions 追加）→ 版本历史留无文件幽灵条目。
-            try:
-                await asyncio.to_thread(self.zoo.save_agent, result["agent"],
-                                        champion_name, meta=_accept_meta)
-            except Exception as e:  # noqa: BLE001
-                log.exception("[evolve] 策略DRL接受路径存档失败: %s", e)
-                self._strategy_drl_status["last_error"] = f"模型存档失败: {e}"
-                _err_oos = result.get("oos_report") or {}
-                await self._log_round(
-                    "strategy_drl", symbol, self._effective_timeframe(),
-                    data_source_used, new_fitness, status="save_error",
-                      lineage_name=lineage_name,
-                      oos_ret=_err_oos.get("oos_ret", 0.0) or 0.0,
-                    decay=_err_oos.get("decay", 0.0) or 0.0,
-                    position_ratio=_err_oos.get("oos_position_ratio", 0.0) or 0.0,
-                    lineage=("challenger" if is_challenger else "main"))
-                # 2026-10 bug 搜查修复：显式回报"存档失败"——裸 return 会让
-                # _run_loop 记 last_success=True（与刚写入的 last_error 自相矛盾）。
-                # 注：策略 DRL 管线当前由 config（evolve_strategy_drl_enabled=false）
-                # 停用，故本条为"低影响但确定的正确性修复"。
-                return "save_error"
-            self._mark_deployment_status(champion_name, outcome="accepted",
-                                         candidate_fitness=new_fitness)
+                log.warning("[evolve] 旧冠军转入挑战者槽位失败: %s", e)
+        _accept_meta = {
+                                    "fitness": new_fitness, "timestamp": time.time(),
+                                    "data_source": data_source_used,
+                                    "oos_ret": (result.get("oos_report") or {}).get("oos_ret"),
+                                    # 2026-10 审计修复（HIGH）：回退/晋升必须用**超额**
+                                    # 口径（oos_excess）而非绝对收益——不同滚动窗口的
+                                    # 绝对值不可比（下跌窗口真候选必更低→被误回退；
+                                    # 上涨窗口差候选逃过回退）。fitness 已是 excess 口径，
+                                    # OOS 侧同样存超额供 _should_rollback 比较。
+                                    "oos_excess": (result.get("oos_report") or {}).get("oos_excess"),
+                                    # 2026-10 审计修复（MED-3）：excess 统一为**逐段中位数**
+                                    # 口径。锚点记录 basis——旧锚点（median差/无标记）与新口径
+                                    # 不可比，回退比较会 fallback 到 fitness。
+                                    "oos_excess_basis": (result.get("oos_report") or {}).get(
+                                        "oos_excess_basis", "median_diff"),
+                                    # P2 续训护栏审计：记录起点（旧模型）的 OOS/收益，
+                                    # 让"续训后是否真进步"可追溯。接受路径已保证
+                                    # new_oos ≥ prev_oos×threshold（rollback 守卫），
+                                    # 这里把对比写进 meta 供前端/审计展示。
+                                    "base_oos_ret": anchor.get("oos_ret"),
+                                    "base_fitness": anchor.get("fitness"),
+                                    "base_version": anchor.get("version"),
+                                    "lineage": ("challenger_promoted" if is_challenger else "main"),
+                                    # 级联因子部署元数据随版本持久化（ModelZoo
+                                    # _DEPLOYMENT_META_KEYS 提升到 flat）：
+                                    # 否则 restore_deployment 重建 flat 时因子配方/mu/sd
+                                    # 丢失，rl_adaptive 与评估脚本无法重建 state_dim 状态。
+                                    "factor_composite": (result.get("factor_composite")
+                                                         or None),
+                                    "factor_expression": str(result.get("factor_expression", "") or "").strip() or None,
+                                    "factor_mu": float(result.get("factor_mu", 0.0) or 0.0),
+                                    "factor_sd": float(result.get("factor_sd", 1.0) or 1.0),
+                                    # 2026-10 审计修复（HIGH-1）：决策节奏/死区随版本
+                                    # 载荷持久化（ModelZoo _DEPLOYMENT_META_KEYS 已含
+                                    # 这两键，restore_deployment 重建 flat 时自动提升）。
+                                    # 此前只有 flat 运行时补丁写它们，回退后丢失 →
+                                    # rl_adaptive 按 k=1/zone=0.02 跑 k=8 训练的模型。
+                                    "decision_interval": max(1, int(train_cfg.get("decision_interval", 1) or 1)),
+                                    "min_trade_zone": float(train_cfg.get("min_trade_zone", 0.05)),
+                                    "short_enabled": bool(train_cfg.get("short_enabled", False)),
+                                    # 2026-10（MED-1）：奖励/基准口径随版本持久化，
+                                    # 手动评估（evaluate_agent/_model_eval_cfg）据此重建
+                                    "reward_mode": str(train_cfg.get("reward_mode", "absolute") or "absolute"),
+                                    "benchmark_position": float(train_cfg.get("benchmark_position", 1.0)),
+                                    "risk_coef": float(train_cfg.get("risk_coef", 0.5)),
+                                    "slippage": float(train_cfg.get("slippage", 0.0005)),
+                                    **_identity}
+        # 2026-10 审计修复（LOW）：接受路径 save_agent 加 try——此前异常直接逸出
+        # 本轮（mark_deployment/_log_round 全跳过），ModelZoo 却已先写 meta
+        # （next_version 递增 + versions 追加）→ 版本历史留无文件幽灵条目。
+        try:
+            await asyncio.to_thread(self.zoo.save_agent, result["agent"],
+                                    champion_name, meta=_accept_meta)
+        except Exception as e:  # noqa: BLE001
+            log.exception("[evolve] 策略DRL接受路径存档失败: %s", e)
+            self._strategy_drl_status["last_error"] = f"模型存档失败: {e}"
+            _err_oos = result.get("oos_report") or {}
+            await self._log_round(
+                "strategy_drl", symbol, self._effective_timeframe(),
+                data_source_used, new_fitness, status="save_error",
+                  lineage_name=lineage_name,
+                  oos_ret=_err_oos.get("oos_ret", 0.0) or 0.0,
+                decay=_err_oos.get("decay", 0.0) or 0.0,
+                position_ratio=_err_oos.get("oos_position_ratio", 0.0) or 0.0,
+                lineage=("challenger" if is_challenger else "main"))
+            # 2026-10 bug 搜查修复：显式回报"存档失败"——裸 return 会让
+            # _run_loop 记 last_success=True（与刚写入的 last_error 自相矛盾）。
+            # 注：策略 DRL 管线当前由 config（evolve_strategy_drl_enabled=false）
+            # 停用，故本条为"低影响但确定的正确性修复"。
+            return "save_error"
+        self._mark_deployment_status(champion_name, outcome="accepted",
+                                     candidate_fitness=new_fitness)
         try:
             from core.notify import notify
             _oos = (result.get("oos_report") or {}).get("oos_ret")
@@ -3831,76 +3822,62 @@ class EvolveEngine(EvolveObservationsMixin):
                          f"，OOS 收益 {_oos if _oos is not None else '无'}（{data_source_used} 数据）")
         except Exception:  # noqa: BLE001
             pass
-        if data_source_used == "demo":
-            log.warning("[evolve] 策略DRL使用演示数据训练完成（仅供测试，勿用于实盘），收益=%.4f", new_fitness)
-            # P0-2：demo 模型不写兼容格式、不注册，直接结束本轮
-            log.warning("[evolve] 策略DRL使用演示数据训练，跳过元数据写入与策略注册（防止误用实盘）")
-            # P2-13：demo 轮次落库（标记 demo_blocked）
-            _oos_report_d = result.get("oos_report") or {}
-            await self._log_round(
-                "strategy_drl", symbol, self._effective_timeframe(),
-                "demo", new_fitness,
-                lineage_name=lineage_name,
-                status="demo_blocked",
-                oos_ret=_oos_report_d.get("oos_ret", 0.0) or 0.0,
-                decay=_oos_report_d.get("decay", 0.0) or 0.0,
-                position_ratio=_oos_report_d.get("oos_position_ratio", 0.0) or 0.0,
-                lineage=("challenger" if is_challenger else "main"))
-            return
-        else:
-            # 6.1 在兼容格式 JSON 中追加训练元数据（与 web/api/drl.py 同格式）
-            # 2026-10 谱系隔离：flat 元数据同样写谱系文件（rl_adaptive 按
-            # model_path 加载——注册 spec 的 model_path 也已指向谱系 flat）。
-            try:
-                flat_path = self.zoo._flat_path(champion_name)
-                if flat_path.exists():
-                    import json
+        # 2026-10 代码整理：此处原本是 `if data_source_used == "demo": … else: …`，
+        # 但 demo 轮已在函数早段无条件 `return "demo"`（见上面 demo 短路分支），
+        # 该 if 分支是不可达死代码——删除后把实盘路径提升一级，行为不变。
+        # 6.1 在兼容格式 JSON 中追加训练元数据（与 web/api/drl.py 同格式）
+        # 2026-10 谱系隔离：flat 元数据同样写谱系文件（rl_adaptive 按
+        # model_path 加载——注册 spec 的 model_path 也已指向谱系 flat）。
+        try:
+            flat_path = self.zoo._flat_path(champion_name)
+            if flat_path.exists():
+                import json
 
-                    def _write_flat_meta() -> None:
-                        with open(flat_path, "r", encoding="utf-8") as f:
-                            _md = json.load(f)
-                        _md["train_meta"] = {
-                            "data_source": data_source_used,
-                            "symbol": symbol,
-                            "timeframe": self._effective_timeframe(),
-                            # 2026-10 审计修复（LOW）：记录实际训练深度（_keep_bars≈
-                            # history_bars 30000）而非滚动窗（5000）——元数据曾与真实
-                            # 训练窗口口径不符，评估/审计据此误解模型见过的数据量。
-                            "limit": _keep_bars,
-                            "episodes": getattr(settings, "evolve_strategy_drl_episodes", 8),
-                            "best_ret": result.get("best_ret"),
-                            "best_val_ret": result.get("best_val_ret"),
-                            "oos_report": result.get("oos_report"),
-                        }
-                        _md["factor_expression"] = result.get("factor_expression", "")
-                        _md["factor_mu"] = float(result.get("factor_mu", 0.0))
-                        _md["factor_sd"] = float(result.get("factor_sd", 1.0))
-                        if result.get("factor_composite"):
-                            # 级联因子复算配方：实盘 rl_adaptive 据此在滚动缓冲
-                            # 上复算组合因子（曾只读写死数组，实盘因子列恒 None）
-                            _md["factor_composite"] = result["factor_composite"]
-                        _md["min_trade_zone"] = float(train_cfg.get("min_trade_zone", 0.05))
-                        # 决策间隔（2026-10 根本性逻辑错误修复）：部署端 rl_adaptive 必须
-                        # 按同一节奏决策，否则"训练每 k 根决策、实盘每根决策"，
-                        # 换手被放大 k 倍、成本吞掉训练学到的收益。
-                        _md["decision_interval"] = int(train_cfg.get("decision_interval", 1) or 1)
-                        _md["pine_code"] = result.get("pine_code", "")
-                        _md["pine_note"] = result.get("pine_note", "")
-                        # run25 R5 修复：原 open("w")+json.dump 非原子重写，
-                        # 写盘窗口内读取方（rl_adaptive/回测/load_agent flat 回退）
-                        # 可能读到截断 JSON；改走 ModelZoo 原子写（tmp+fsync+replace）
-                        ModelZoo._atomic_write_bytes(flat_path,
-                                                     ModelZoo._json_bytes(_md))
+                def _write_flat_meta() -> None:
+                    with open(flat_path, "r", encoding="utf-8") as f:
+                        _md = json.load(f)
+                    _md["train_meta"] = {
+                        "data_source": data_source_used,
+                        "symbol": symbol,
+                        "timeframe": self._effective_timeframe(),
+                        # 2026-10 审计修复（LOW）：记录实际训练深度（_keep_bars≈
+                        # history_bars 30000）而非滚动窗（5000）——元数据曾与真实
+                        # 训练窗口口径不符，评估/审计据此误解模型见过的数据量。
+                        "limit": _keep_bars,
+                        "episodes": getattr(settings, "evolve_strategy_drl_episodes", 8),
+                        "best_ret": result.get("best_ret"),
+                        "best_val_ret": result.get("best_val_ret"),
+                        "oos_report": result.get("oos_report"),
+                    }
+                    _md["factor_expression"] = result.get("factor_expression", "")
+                    _md["factor_mu"] = float(result.get("factor_mu", 0.0))
+                    _md["factor_sd"] = float(result.get("factor_sd", 1.0))
+                    if result.get("factor_composite"):
+                        # 级联因子复算配方：实盘 rl_adaptive 据此在滚动缓冲
+                        # 上复算组合因子（曾只读写死数组，实盘因子列恒 None）
+                        _md["factor_composite"] = result["factor_composite"]
+                    _md["min_trade_zone"] = float(train_cfg.get("min_trade_zone", 0.05))
+                    # 决策间隔（2026-10 根本性逻辑错误修复）：部署端 rl_adaptive 必须
+                    # 按同一节奏决策，否则"训练每 k 根决策、实盘每根决策"，
+                    # 换手被放大 k 倍、成本吞掉训练学到的收益。
+                    _md["decision_interval"] = int(train_cfg.get("decision_interval", 1) or 1)
+                    _md["pine_code"] = result.get("pine_code", "")
+                    _md["pine_note"] = result.get("pine_note", "")
+                    # run25 R5 修复：原 open("w")+json.dump 非原子重写，
+                    # 写盘窗口内读取方（rl_adaptive/回测/load_agent flat 回退）
+                    # 可能读到截断 JSON；改走 ModelZoo 原子写（tmp+fsync+replace）
+                    ModelZoo._atomic_write_bytes(flat_path,
+                                                 ModelZoo._json_bytes(_md))
 
-                    await asyncio.to_thread(_write_flat_meta)
-            except Exception as e:
-                log.warning("[evolve] 模型元数据写入失败: %s", e)
+                await asyncio.to_thread(_write_flat_meta)
+        except Exception as e:
+            log.warning("[evolve] 模型元数据写入失败: %s", e)
 
-            # 7. 注册为可用策略（演示数据训练的模型不注册，防止误用实盘）
-            try:
-                await self._register_rl_evolve()
-            except Exception as e:
-                log.warning("[evolve] 策略注册失败: %s", e)
+        # 7. 注册为可用策略（演示数据训练的模型不注册，防止误用实盘）
+        try:
+            await self._register_rl_evolve()
+        except Exception as e:
+            log.warning("[evolve] 策略注册失败: %s", e)
 
         log.info("[evolve] 策略DRL训练完成，收益=%.4f，已保存并注册", new_fitness)
 
