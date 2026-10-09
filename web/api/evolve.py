@@ -43,6 +43,10 @@ _CONFIG_KEYS = {
     "strategy_drl_replay_capacity", "strategy_drl_replay_mix_ratio",
     # 第2项完善：连续 OOS 被拒自动降频阈值
     "reject_downshift_after",
+    # 2026-10 交易所费率配置（回测默认值；OKX 用户费率实测）
+    "exchange_spot_maker_fee", "exchange_spot_taker_fee",
+    "exchange_contract_maker_fee", "exchange_contract_taker_fee",
+    "exchange_contract_funding_rate",
 }
 _SYMBOL_RE = re.compile(r"^[A-Z0-9][A-Z0-9._-]*/[A-Z0-9][A-Z0-9._-]*(?::[A-Z0-9][A-Z0-9._-]*)?$")
 

@@ -194,6 +194,15 @@ class Settings(BaseSettings):
     # 注意：改口径会触发锚点不可比 → 自动重建基线（config 指纹含此项）。
     evolve_factor_miner_fitness_mode: str = "net"
     evolve_factor_miner_cost_per_turn: float = 0.002   # 方向翻转双边费率（fee 0.1% ×2）
+    # ---- 2026-10 交易所费率配置（OKX 用户费率，回测默认值引用；web/API 可覆盖） ----
+    # 现货：maker 0.08% / taker 0.1%（用户 OKX 账户实测）
+    exchange_spot_maker_fee: float = 0.0008
+    exchange_spot_taker_fee: float = 0.0010
+    # 合约（USDT-M 永续）：maker 0.02% / taker 0.05%（用户 OKX 账户实测）
+    exchange_contract_maker_fee: float = 0.0002
+    exchange_contract_taker_fee: float = 0.0005
+    # 永续资金费率（0.01%/8h 折算 15m 每根 = 0.01%/(8*60/15) ≈ 0.00000313）
+    exchange_contract_funding_rate: float = 0.00000313
     evolve_factor_miner_net_fitness_scale: float = 500.0
     # 策略 DRL 每轮训练轮数。8 → 32 → 128（2026-10 修复配套 + 成本标定后的训练量）：
     # 实测（.optim/exp_f3_history.py、exp_g_deep_train.py）同一份数据下

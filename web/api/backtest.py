@@ -131,6 +131,11 @@ class BacktestRequest(BaseModel):
     intrabar_stops: bool = True              # intrabar 止损/止盈触价建模
     cleaning_mode: str = "mark"              # 数据清洗：mark（默认标记）| replace
     windows: list[list[int]] = []           # F-03 多历史窗口对比 [[start,end],...]
+    # 2026-10 费率档位（opt-in，默认空=legacy 0.001 不改变行为）：
+    #   ""=沿用 fee_rate/maker/taker 显式值（旧行为）
+    #   "spot"=settings.exchange_spot_*（OKX 现货：mk0.08%/tk0.1%）
+    #   "contract"=settings.exchange_contract_*（OKX 合约：mk0.02%/tk0.05%+资金费）
+    fee_profile: str = ""
 
 
 class GridScanIn(BaseModel):
@@ -193,6 +198,29 @@ class PortfolioRequest(BaseModel):
     intrabar_stops: bool = True
     cleaning_mode: str = "mark"
     limit: int = Field(default=1000, ge=100, le=5000)
+
+
+def _fee_kwargs(body) -> dict:
+    """按 fee_profile 返回费率覆盖 kwargs（opt-in，默认空=legacy 不改变行为）。
+
+    - "spot"：settings.exchange_spot_maker/taker（OKX 现货，面板可改可持久化）
+    - "contract"：settings.exchange_contract_*（OKX 合约）+ 资金费
+    - ""：返回空 dict（沿用 body 显式 fee_rate/maker/taker，旧行为）
+    显式传入的 maker_fee_rate/taker_fee_rate 优先于 profile（UI 精度优先）。
+    """
+    profile = getattr(body, "fee_profile", "") or ""
+    if profile not in ("spot", "contract"):
+        return {}
+    from config.settings import settings
+    if profile == "spot":
+        mk = getattr(settings, "exchange_spot_maker_fee", 0.0008)
+        tk = getattr(settings, "exchange_spot_taker_fee", 0.0010)
+        return {"fee_rate": tk, "maker_fee_rate": mk, "taker_fee_rate": tk}
+    mk = getattr(settings, "exchange_contract_maker_fee", 0.0002)
+    tk = getattr(settings, "exchange_contract_taker_fee", 0.0005)
+    fund = getattr(settings, "exchange_contract_funding_rate", 0.00000313)
+    return {"fee_rate": tk, "maker_fee_rate": mk, "taker_fee_rate": tk,
+            "funding_rate": fund}
 
 
 def _grid_run_one(df, body: GridScanIn, params: dict) -> dict | None:
@@ -357,7 +385,9 @@ async def _schedule_backtest(body: BacktestRequest, db: Database, engine) -> int
                                      funding_rate=body.funding_rate,
                                      participation_rate=body.participation_rate,
                                      intrabar_stops=body.intrabar_stops,
-                                     cleaning_mode=body.cleaning_mode)
+                                     cleaning_mode=body.cleaning_mode,
+                                     # 2026-10 费率档位（opt-in）：fee_profile 覆盖默认费率
+                                     **_fee_kwargs(body))
                 # 选择后端：显式 GPU，但 GPU 真正不可用时自动回退 numpy
                 from indicators.vectorized import gpu_available
                 if body.use_gpu:
