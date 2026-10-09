@@ -50,7 +50,7 @@ class FactorSignalStrategy(Strategy):
     param_schema = {
         "factor": {"type": "str", "choices": ["mom_ma10", "mom_ma30", "macd_hist", "rsi_osc", "vol_break", "bb_pos", "custom", "combo"],
                    "label": "因子"},
-        "mode": {"type": "str", "choices": ["trend", "reversal"], "label": "模式(顺势/反转)"},
+        "mode": {"type": "str", "choices": ["trend", "reversal", "zhold"], "label": "模式(顺势/反转/z符号持续持仓)"},
         "buy_threshold": {"type": "float", "min": -100.0, "max": 100.0, "label": "买入阈值"},
         "sell_threshold": {"type": "float", "min": -100.0, "max": 100.0, "label": "卖出阈值"},
         "stop_loss_pct": {"type": "float", "min": 0.001, "max": 0.2, "label": "止损比例"},
@@ -246,6 +246,12 @@ class FactorSignalStrategy(Strategy):
             # 止损永远放行（资金安全第一，不受最短持仓期约束）
             if chg <= -p["stop_loss_pct"]:
                 return Signal(symbol, "sell", 1.0, strategy=self.name, reason=f"止损 {chg:.2%}")
+            # zhold（z 符号持续持仓）：信号转负即离场（保住弱信号的长期持有，
+            # 只在 z 穿零时换手；无止盈让趋势跑——弱但真的信号需低换手全身而退）。
+            if mode == "zhold":
+                if f <= 0.0 and self._bars_held >= min_hold:
+                    return Signal(symbol, "sell", 1.0, strategy=self.name, reason=f"z符号转负离场(f={f:.2f})")
+                return None
             # 止盈/因子离场受 min_hold_bars 约束（压换手；0=不限，旧行为）
             if chg >= p["take_profit_pct"] and self._bars_held >= min_hold:
                 return Signal(symbol, "sell", 1.0, strategy=self.name, reason=f"止盈 {chg:.2%}")
@@ -260,7 +266,12 @@ class FactorSignalStrategy(Strategy):
             return None
 
         # ---- 空仓入场 ----
-        if mode == "trend":
+        if mode == "zhold":
+            # z 符号持续持仓：信号转正即入场（阈值 0，吃满 z>0 的全部持有期）
+            if f > 0.0:
+                return Signal(symbol, "buy", p["size_pct"], strategy=self.name,
+                              reason=f"z符号转正入场(f={f:.2f})")
+        elif mode == "trend":
             if f > p["buy_threshold"]:
                 return Signal(symbol, "buy", p["size_pct"], strategy=self.name,
                               reason=f"因子转强(f={f:.2f})")

@@ -103,3 +103,32 @@ def test_combo_nan_spec_safe():
     assert st._combo_factor_value() is None
     st.params["combo_spec"] = "42"  # 非 dict
     assert st._combo_factor_value() is None
+
+
+def test_zhold_mode_buy_sell_on_sign():
+    """zhold 模式：空仓时 z>0 买入、持仓中 z≤0 卖出（z 符号持续持仓）。"""
+    from strategies.factor_signal import FactorSignalStrategy
+    st = FactorSignalStrategy()
+    st.params.update({"factor": "custom", "mode": "zhold", "expression": "close / 100 - 1",
+                      "buy_threshold": 0.0, "sell_threshold": 0.0,
+                      "size_pct": 0.5, "stop_loss_pct": 0.1, "take_profit_pct": 0.5,
+                      "min_hold_bars": 0})
+
+    def _ctx(price, position, close=None):
+        c = close if close is not None else price
+        return {"symbol": "BTC/USDT", "price": price, "position": position,
+                "indicators": {"candles_count": 60, "close": c, "open": c * 0.999,
+                               "high": c * 1.001, "low": c * 0.999, "volume": 1000.0}}
+
+    # 喂 5 根暖机（_custom_factor_value 需 len>=5），再测信号
+    for i in range(5):
+        st.on_candle(_ctx(100.0, 0.0))
+    # z>0（close=105 > 缓冲均值~100）→ 空仓买入
+    sig = st.on_candle(_ctx(105.0, 0.0))
+    assert sig is not None and sig.side == "buy", f"{sig}"
+    st.on_fill("BTC/USDT", "buy", 105.0)  # 模拟成交（设 _entry）
+    # 持仓中 z≤0（close=90 显著低于缓冲均值~101）→ 卖出离场
+    sig2 = st.on_candle(_ctx(90.0, 0.5))
+    assert sig2 is not None and sig2.side == "sell", f"{sig2}"
+    # 持仓中 z>0（close=110 高于均值）→ 继续持有（None）
+    assert st.on_candle(_ctx(110.0, 0.5)) is None
