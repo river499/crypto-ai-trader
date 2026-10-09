@@ -434,38 +434,14 @@ class StrategyIteration:
             except Exception:  # noqa: BLE001
                 overfit_report = None
                 log.warning("[ai] 迭代过拟合守卫跳过", exc_info=True)
-            if overfit_report:
-                spec["overfit"] = overfit_report
-            if overfit_report and overfit_report.get("verdict") == "无法判定":
-                # 真实K线上样本外交易不足：回炉一次让 AI 放宽过滤产生足够样本，
-                # 使检测有据可判（与设计侧一致）
-                data_src = str(overfit_report.get("data_source") or "")
-                avg_trades = float(overfit_report.get("avg_oos_trades") or 0)
-                if (data_src == "真实K线" and avg_trades < _OVERFIT_MIN_OOS_TRADES
-                        and inconclusive_retries < _OVERFIT_INCONCLUSIVE_MAX_RETRIES):
-                    inconclusive_retries += 1
-                    feedback_parts.append(_inconclusive_feedback(executor, applied, overfit_report))
-                    log.warning("[ai] 迭代策略 %s 过拟合无法判定（样本外 %s 笔不足），回炉放宽触发门槛（第 %s 次）",
-                                spec["name"], avg_trades, inconclusive_retries)
-                    continue
-                # 仍不足/数据不足（非策略责任）→ 不拦注册，但必须标出"未证明可用"：
-                # 自动接管实盘的通道据此拒绝
-                spec["overfit_inconclusive"] = True
-                log.warning("[ai] 迭代策略 %s 过拟合守卫无法判定，允许注册但禁止自动接管实盘",
-                            spec["name"])
+            decision, inconclusive_retries, overfit_retries = self._iter_overfit_disposition(
+                spec, overfit_report, executor=executor, applied=applied,
+                feedback_parts=feedback_parts, iter_no=iter_no, attempt=attempt,
+                inconclusive_retries=inconclusive_retries, overfit_retries=overfit_retries)
+            if decision in ("inconclusive_retry", "overfit_retry"):
+                continue
+            if decision == "inconclusive_allow":
                 break
-            if overfit_report and overfit_report.get("verdict") == "严重过拟合":
-                if overfit_retries < _OVERFIT_MAX_RETRIES:
-                    overfit_retries += 1
-                    feedback_parts.append(_overfit_feedback(executor, applied, overfit_report))
-                    log.warning("[ai] 迭代策略 %s 过拟合未通过（%s 分），回炉重迭代（第 %s/%s 次）",
-                                spec["name"], overfit_report.get("score"),
-                                overfit_retries, _OVERFIT_MAX_RETRIES)
-                    continue
-                # 重试用尽 → P4-D7 兜底：仍注册但打标（前端警告、自动接管门拦截）
-                log.warning("[ai] 迭代策略 %s 过拟合回炉 %s 次仍未通过（%s 分），注册供人工启用（自动接管被拦）",
-                            spec["name"], _OVERFIT_MAX_RETRIES, overfit_report.get("score"))
-                spec["blocked_by_overfit"] = True
 
             # ---- 回测验证门（先回测后注册）：**留出段判定 + 锚定固定基线** ----
             # 曾对比回测在注册后执行、仅展示——劣质迭代照样入库污染策略库。
@@ -584,6 +560,60 @@ class StrategyIteration:
                     log.warning("[ai] 迭代回测验证失败（降级为直接注册）: %s", exc_info=True)
                     break
 
+        await self._iter_register(
+            strategy=strategy, new_name=new_name, executor=executor,
+            spec=spec, applied=applied, comparison=comparison,
+            base_name=base_name, iter_no=iter_no, overfit_report=overfit_report)
+        return spec
+    def _iter_overfit_disposition(
+            self, spec: dict, overfit_report, *, executor: str, applied: dict,
+            feedback_parts: list, iter_no: int, attempt: int,
+            inconclusive_retries: int, overfit_retries: int) -> tuple:
+        """过拟合守卫处置（P4-D7）：回炉 / 放行 / 打标。
+
+        原 iterate() 主线里这段直接 continue/break 影响循环流向；抽成方法后改为返回
+        (decision, new_inconclusive_retries, new_overfit_retries)：
+          - inconclusive_retry / overfit_retry  -> 调用方 continue（回炉）
+          - inconclusive_allow                  -> 调用方 break（注册但打标"证据不足"）
+          - overfit_blocked / ok                -> 调用方继续走验证门
+        """
+        if overfit_report:
+            spec["overfit"] = overfit_report
+        if overfit_report and overfit_report.get("verdict") == "无法判定":
+            # 真实K线上样本外交易不足：回炉一次让 AI 放宽过滤产生足够样本，使检测有据可判
+            data_src = str(overfit_report.get("data_source") or "")
+            avg_trades = float(overfit_report.get("avg_oos_trades") or 0)
+            if (data_src == "真实K线" and avg_trades < _OVERFIT_MIN_OOS_TRADES
+                    and inconclusive_retries < _OVERFIT_INCONCLUSIVE_MAX_RETRIES):
+                inconclusive_retries += 1
+                feedback_parts.append(_inconclusive_feedback(executor, applied, overfit_report))
+                log.warning("[ai] 迭代策略 %s 过拟合无法判定（样本外 %s 笔不足），回炉放宽触发门槛（第 %s 次）",
+                            spec["name"], avg_trades, inconclusive_retries)
+                return ("inconclusive_retry", inconclusive_retries, overfit_retries)
+            # 仍不足/数据不足（非策略责任）→ 不拦注册，但必须标出"未证明可用"：
+            # 自动接管实盘的通道据此拒绝
+            spec["overfit_inconclusive"] = True
+            log.warning("[ai] 迭代策略 %s 过拟合守卫无法判定，允许注册但禁止自动接管实盘",
+                        spec["name"])
+            return ("inconclusive_allow", inconclusive_retries, overfit_retries)
+        if overfit_report and overfit_report.get("verdict") == "严重过拟合":
+            if overfit_retries < _OVERFIT_MAX_RETRIES:
+                overfit_retries += 1
+                feedback_parts.append(_overfit_feedback(executor, applied, overfit_report))
+                log.warning("[ai] 迭代策略 %s 过拟合未通过（%s 分），回炉重迭代（第 %s/%s 次）",
+                            spec["name"], overfit_report.get("score"),
+                            overfit_retries, _OVERFIT_MAX_RETRIES)
+                return ("overfit_retry", inconclusive_retries, overfit_retries)
+            # 重试用尽 → P4-D7 兜底：仍注册但打标（前端警告、自动接管门拦截）
+            log.warning("[ai] 迭代策略 %s 过拟合回炉 %s 次仍未通过（%s 分），注册供人工启用（自动接管被拦）",
+                        spec["name"], _OVERFIT_MAX_RETRIES, overfit_report.get("score"))
+            spec["blocked_by_overfit"] = True
+            return ("overfit_blocked", inconclusive_retries, overfit_retries)
+        return ("ok", inconclusive_retries, overfit_retries)
+    async def _iter_register(self, *, strategy, new_name: str, executor: str,
+                             spec: dict, applied: dict, comparison,
+                             base_name: str, iter_no: int, overfit_report) -> None:
+        """iterate() 收尾：构建注册 spec、生成 Pine、注册动态策略并持久化。"""
         # 注册为可用策略（新策略名 = 基础名_v序号，如 dual_ma_v1）
         from strategies import register_dynamic
         iter_spec = {
@@ -660,4 +690,3 @@ class StrategyIteration:
         # run26 R3：session 使用经主循环调度（worker 跨 loop 连接池安全）
         await _run_on_main(self._db, _persist_registered)
         log.info("[ai] 策略迭代完成: %s -> %s", strategy.name, new_name)
-        return spec
