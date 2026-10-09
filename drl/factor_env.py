@@ -315,9 +315,19 @@ class FactorMiningEnv:
             info["reason"] = "select"
             info["fitness"] = new_fitness
 
-        # 选满 max_steps 个因子或步数耗尽后 episode 结束（组合大小固定，必终止）
+        # 选满 max_steps 个因子、因子池被选空、或步数耗尽后 episode 结束。
+        # 2026-10 修复（空掩码 → NaN 轨迹 → PPO 权重全变 NaN）：原条件只有
+        # len(_selected) >= max_steps，当因子池比 max_steps 小（如 max_steps=6
+        # 而 mat 只有 3 列 / 传入自定义子集矩阵）时永不满足 → step 返回 done=False
+        # → 调用方（ACAgent.collect_episode）下一步拿到**空掩码** valid_actions()=[]，
+        # agent 的掩码采样进入"无正概率"防御分支 proba /= 0 → proba 全 NaN →
+        # logp=NaN 写进 old_log_probs → PPO 重要性比 exp(new-old)=NaN →
+        # policy_loss=NaN、actor 权重整片变 NaN（.optim/bughunt/r2_drl_probe_empty_mask.py
+        # 实测：3 因子池 + max_steps=6 → 3 条 NaN logp、248 个权重变 NaN）。
+        # n_factors >= max_steps（正常路径）时与旧条件逐位等价。
         self._steps += 1
-        if len(self._selected) >= self.max_steps or self._steps >= self.max_steps * 3:
+        if (len(self._selected) >= min(self.max_steps, self.n_factors)
+                or self._steps >= self.max_steps * 3):
             self._done = True
             info["done"] = True
             info["selected"] = [self.cols[i] for i in self._selected]

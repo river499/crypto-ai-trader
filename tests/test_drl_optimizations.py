@@ -6,6 +6,37 @@ from backtest.engine import BacktestConfig, run_backtest
 from backtest.data_loader import generate_demo
 
 
+def isolate_config_apply(monkeypatch, tmp_path, *settings_attrs: str):
+    """把 `EvolveEngine.apply_config` 的副作用限制在本用例内（测试卫生，2026-10 R2）。
+
+    背景：`apply_config` 会 (a) **原地修改全局 settings 对象**，(b) 把变更
+    yaml-dump 回**真实** `config/config.yaml`（顺带抹掉文件里的注释）。
+    此前部分用例只备份/还原了文件、没有还原 settings；更糟的是**并发跑测试
+    （两个 pytest 进程）时会互相争用同一个 config.yaml**——实测导致全量会话里
+    `test_engine_start_fail` 失败、随后整个 `test_evolve_*` 家族连锁报错。
+
+    本 helper：
+    1. 把 `config.settings.ROOT` 指到 tmp_path ⇒ 持久化写到临时目录，**绝不碰生产配置**；
+    2. 对传入的 settings 属性名做 monkeypatch（用例结束自动还原，避免污染后续用例）。
+
+    返回临时目录里的 config.yaml 路径（供断言"持久化内容正确"）。
+    """
+    import config.settings as _cs
+    from config.settings import settings as _settings
+
+    cfg_dir = tmp_path / "config"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    src = _cs.ROOT / "config" / "config.yaml"
+    tmp_cfg = cfg_dir / "config.yaml"
+    if src.exists():
+        tmp_cfg.write_bytes(src.read_bytes())
+
+    monkeypatch.setattr(_cs, "ROOT", tmp_path, raising=False)
+    for attr in settings_attrs:
+        monkeypatch.setattr(_settings, attr, getattr(_settings, attr), raising=False)
+    return tmp_cfg
+
+
 # ============ T1. Signal 置信度字段 ============
 
 def test_signal_confidence_default():
@@ -203,19 +234,46 @@ def test_tail_risk_penalty_reduces_reward():
 # ============ T6. vol_penalty 口径统一验证 ============
 
 def test_factor_net_fitness_costs_penalize():
-    """net fitness 模式：换手成本正确压制高换手组合（2026-09-29 成本对齐修复）。
+    """net fitness 模式：换手成本被真实扣减，扣减额 = 换手 × 单次成本（受控变量验证）。
 
-    背景：旧 ic 口径 fitness=|rank_ic|×√(1/turnover) 会被低换手奖励虚高，
-    与真实回测收益脱节（5m ETH 300+ 笔 -34.6%）。net 口径 = 验证段方向收益
-    − 换手成本，高换手组合应被显著压制。
+    【2026-10 重写：原断言为何不是产品口径的不变式】
+    原用例断言 `f_net(验证段|IC| top4) >= f_net(验证段|IC| bot4)`，实测失败
+    （top=0.0 bot=0.0022）。逐项拆解后确认是**用例设计问题**，产品行为正确：
+
+    1) 排名量与 env 权重不是同一个量。top/bot 用**验证段 IC** 排名（决策时不可知
+       的未来信息），而 env 的组合权重来自决策时点 t **已实现**的训练段滚动 IC
+       （无前视，见 factor_env._composite_fitness）。因此 env 合成的组合不等于
+       "验证段最赚的组合"，`top >= bot` 不是任何不变式。
+    2) 实测（seed=7 / demo 5m 2000 根 / t=1146）：top4 组合（atr_pct, risk_regime,
+       mom_accel, hl_pos20）验证段方向收益 gross = **-4.6142e-4**（亏损），
+       bot4（trend_regime, obv_slope, bb_width, ma_dist_10）gross = **+2.6513e-4**。
+       net 口径如实报告：top 的 gross−cost = -4.6142e-4 − 0.12782×0.002 < 0
+       → max(0,·) 钳到 0.0；bot 的 = +4.47e-6 → ×500 = 0.0022。断言失败反映的是
+       数据实现，不是 fitness 算错。
+    3) 原用例直接写 `_selected` 而**不调用 reset()**，`_t` 停在 __init__ 的 0：
+       该行滚动 IC 全为 NaN → 权重退化成等权占位 0.01，与 IC 排名彻底脱钩
+       （实测 f_ic 对该组合 = 0.0267，rank_ic 仅 ~0.011，属噪声量级）。
+
+    产品口径（由 test_factor_net_fitness_matches_manual 逐位锁定）：
+        fitness = round(max(0, gross − turnover×cost_per_turn) × net_fitness_scale, 4)
+    本用例改用**受控变量**验证"成本惩罚确实生效"：同一组合、同一决策时点，
+    只改 cost_per_turn，逐档核对该式；并锁定
+      (a) 成本被真实减去（若忽略成本，三档 fitness 会完全相同）；
+      (b) 扣减额与换手率成正比 → 同成本下换手越高扣得越多（"压制高换手"）。
+    为保证 gross 稳定高于成本（否则 max(0,·) 把所有档都钳到 0，用例沦为空转），
+    额外构造一列"完美预测"因子（= 下一根收益本身）作为被选组合。
     """
     from factors.engine import compute_factor_matrix
     from drl.factor_env import FactorMiningEnv
-    from factors.analysis import _rolling_ic, _spearman
+    from factors.analysis import _rolling_ic, factor_turnover, forward_returns
+    from factors.mining import composite_factor
 
     df = generate_demo(timeframe="5m", n=2000, seed=7)
     mat = compute_factor_matrix(df)
     close = df["close"]
+    # 完美预测列：sign(combo)×fwd = |fwd| > 0，使 net 口径不落入 max(0,·) 钳制区
+    mat = mat.copy()
+    mat["perfect_fwd"] = forward_returns(close, 1).to_numpy(float)
     _ics = pd.DataFrame({c: _rolling_ic(mat[c], close, h=1, method="rank", window=120)
                           for c in mat.columns}, index=mat.index).shift(1).ffill()
     _icir = _ics.rolling(600, min_periods=240).mean() / (
@@ -224,37 +282,84 @@ def test_factor_net_fitness_costs_penalize():
                   / (mat[c].expanding().std() + 1e-12)).fillna(0.0)
               for c in mat.columns}
 
-    def _mk(mode, cost):
-        return FactorMiningEnv(mat, close, h=1, ic_window=120, max_steps=4,
-                               train_ratio=0.6, val_ratio=0.2, corr_threshold=0.85,
-                               seed=7, precomputed_ics=_ics, precomputed_icir=_icir,
-                               precomputed_z=_z_exp, use_action_mask=True,
-                               fitness_mode=mode, cost_per_turn=cost)
+    def _mk(cost):
+        e = FactorMiningEnv(mat, close, h=1, ic_window=120, max_steps=4,
+                            train_ratio=0.6, val_ratio=0.2, corr_threshold=0.85,
+                            seed=7, precomputed_ics=_ics, precomputed_icir=_icir,
+                            precomputed_z=_z_exp, use_action_mask=True,
+                            fitness_mode="net", cost_per_turn=cost)
+        e.reset()  # 运行态决策时点：滚动 IC 已实现，不再走 0.01 占位权重
+        e._selected = [mat.columns.get_loc("perfect_fwd")]
+        return e
 
-    e_ic = _mk("ic", 0.0)
-    e_net = _mk("net", 0.002)
+    e_free, e_base, e_heavy = _mk(0.0), _mk(0.002), _mk(0.02)
+    assert e_free._t == e_base._t == e_heavy._t, "同 seed 同基线的决策时点应一致"
 
-    fwd = close.to_numpy(float)[1:] / close.to_numpy(float)[:-1] - 1
-    ics = {c: _spearman(mat[c].to_numpy(float)[e_ic.n_train:e_ic.n_val],
-                        fwd[e_ic.n_train:e_ic.n_val]) for c in mat.columns}
-    ranked = sorted(ics.items(), key=lambda x: -abs(x[1]))
-    top = [mat.columns.get_loc(r[0]) for r in ranked[:4]]
-    bot = [mat.columns.get_loc(r[0]) for r in ranked[-4:]]
+    # 手动重算（与 env 同式同输入），逐档核对成本项
+    i0 = e_free._selected[0]
+    ic0 = e_free._ics_arr[e_free._t, i0]
+    ic0 = 0.0 if ic0 != ic0 else float(ic0)
+    w = {e_free.cols[i0]: ic0 if abs(ic0) > 1e-6 else 0.01}
+    combo = composite_factor(mat, w, method="ic", z_mode="expanding", z_map=_z_exp)
+    vs = combo.iloc[e_free.n_train:e_free.n_val]
+    vc = close.iloc[e_free.n_train:e_free.n_val]
+    fwd = forward_returns(vc, 1).to_numpy(float)
+    gross = float(np.mean(np.nan_to_num(np.sign(vs.to_numpy(float)), nan=0.0)
+                          * np.nan_to_num(fwd, nan=0.0)))
+    turn = factor_turnover(vs)
+    assert gross > 0 and turn > 0, f"受控前提不成立: gross={gross} turnover={turn}"
 
-    # 分别评估两组组合
-    e_ic._selected = top
-    f_ic = e_ic._composite_fitness()
-    e_net._selected = top
-    f_net_top = e_net._composite_fitness()
-    e_net._selected = bot
-    f_net_bot = e_net._composite_fitness()
+    scale = e_free.net_fitness_scale
+    f_free, f_base, f_heavy = (e._composite_fitness() for e in (e_free, e_base, e_heavy))
+    for cost, actual in ((0.0, f_free), (0.002, f_base), (0.02, f_heavy)):
+        expected = round(max(0.0, gross - turn * cost) * scale, 4)
+        assert abs(actual - expected) < 1e-9, (
+            f"cost={cost} 的 fitness 与 (gross−turnover×cost)×scale 不一致："
+            f"env={actual} 手算={expected} (gross={gross:.8f} turnover={turn:.6f})")
 
-    # 无成本时两种组合都应接近（demo 方向收益相近）
-    assert f_ic > 0, "ic 口径应给出正分"
-    # 成本应显著压制净收益：top4 保留（IC 高），bot4 被压得更狠
-    assert f_net_top >= f_net_bot, (
-        "net 口径下高 IC 组合应不低于低 IC 组合；"
-        f"top={f_net_top} bot={f_net_bot}")
+    # (a) 成本被真实减去：严格更低（0.02 档被 max(0,·) 钳到 0）
+    assert f_free > f_base > f_heavy == 0.0, (f_free, f_base, f_heavy)
+    # (b) 扣减额与换手率成正比：penalty = turnover × cost × scale（差别仅来自 round(...,4)）
+    assert abs((f_free - f_base) - turn * 0.002 * scale) < 5e-4, (
+        f"成本扣减额应 = 换手×成本×scale：实际 {f_free - f_base:.6f} "
+        f"期望 {turn * 0.002 * scale:.6f}")
+
+    # 真实因子矩阵（无合成列）上同一不变式同样成立：用旧用例的 top4 选择，
+    # 逐档核对 —— 无论 gross 正负，fitness 必须等于该式（成本被忽略时会全等而失败）
+    mat_real = compute_factor_matrix(df)
+    z_real = {c: ((mat_real[c] - mat_real[c].expanding().mean())
+                  / (mat_real[c].expanding().std() + 1e-12)).fillna(0.0)
+              for c in mat_real.columns}
+
+    def _mk_real(cost):
+        e = FactorMiningEnv(mat_real, close, h=1, ic_window=120, max_steps=4,
+                            train_ratio=0.6, val_ratio=0.2, corr_threshold=0.85,
+                            seed=7, precomputed_ics=_ics[list(mat_real.columns)],
+                            precomputed_icir=_icir[list(mat_real.columns)],
+                            precomputed_z=z_real, use_action_mask=True,
+                            fitness_mode="net", cost_per_turn=cost)
+        e.reset()
+        e._selected = list(range(4))
+        return e
+
+    er_free, er_base = _mk_real(0.0), _mk_real(0.002)
+    w_real = {}
+    for i in er_free._selected:
+        ic = er_free._ics_arr[er_free._t, i]
+        ic = 0.0 if ic != ic else float(ic)
+        w_real[er_free.cols[i]] = ic if abs(ic) > 1e-6 else 0.01
+    combo_r = composite_factor(mat_real, w_real, method="ic", z_mode="expanding",
+                               z_map=z_real)
+    vsr = combo_r.iloc[er_free.n_train:er_free.n_val]
+    fwdr = forward_returns(close.iloc[er_free.n_train:er_free.n_val], 1).to_numpy(float)
+    gross_r = float(np.mean(np.nan_to_num(np.sign(vsr.to_numpy(float)), nan=0.0)
+                            * np.nan_to_num(fwdr, nan=0.0)))
+    turn_r = factor_turnover(vsr)
+    exp_free = round(max(0.0, gross_r) * scale, 4)
+    exp_base = round(max(0.0, gross_r - turn_r * 0.002) * scale, 4)
+    assert abs(er_free._composite_fitness() - exp_free) < 1e-9
+    assert abs(er_base._composite_fitness() - exp_base) < 1e-9
+    assert er_free._composite_fitness() >= er_base._composite_fitness()
 
 
 def test_factor_net_fitness_matches_manual():
@@ -444,62 +549,40 @@ def test_reject_downshift_retry_pure():
 async def test_config_whitelist_accepts_reject_downshift_after(tmp_path, monkeypatch):
     """新配置键 reject_downshift_after 应通过热更新校验并进入 applied。
 
-    注意：apply_config 会把变更持久化回真实 config/config.yaml——测试前后必须
-    备份/恢复该文件（曾污染：测试跑完 config.yaml 里残留 evolve_reject_downshift_after:4）。
+    测试卫生（2026-10 R2）：用 isolate_config_apply 把持久化重定向到 tmp_path，
+    并 monkeypatch 被原地修改的 settings 属性——此前只还原文件、不还原 settings，
+    会污染后续用例（且并发跑测试时与他进程争用生产 config.yaml）。
     """
     from drl.evolve_engine import EvolveEngine
     from core.bus import EventBus
-    from config.settings import ROOT as _SETTINGS_ROOT
 
-    yaml_cfg = _SETTINGS_ROOT / "config" / "config.yaml"
-    bak_bytes = yaml_cfg.read_bytes() if yaml_cfg.exists() else None
-    bak_file = _SETTINGS_ROOT / "config" / "config.yaml.bak"
+    tmp_cfg = isolate_config_apply(monkeypatch, tmp_path,
+                                   "evolve_reject_downshift_after")
     eng = EvolveEngine(_MetaDB(), EventBus(), tmp_path / "models")
-    try:
-        result = await eng.apply_config({"reject_downshift_after": 4})
-        assert result["ok"] is True
-        assert result["applied"].get("evolve_reject_downshift_after") == 4
-    finally:
-        if bak_bytes is not None:
-            yaml_cfg.write_bytes(bak_bytes)
-        elif yaml_cfg.exists():
-            yaml_cfg.unlink()
-        if bak_file.exists():
-            bak_file.unlink()
+    result = await eng.apply_config({"reject_downshift_after": 4})
+    assert result["ok"] is True
+    assert result["applied"].get("evolve_reject_downshift_after") == 4
+    # 持久化确实发生（写在临时配置里），且生产配置未被触碰
+    assert tmp_cfg.exists() and "reject_downshift_after" in tmp_cfg.read_text(encoding="utf-8")
 
 
 async def test_config_whitelist_accepts_replay_keys(tmp_path, monkeypatch):
     """新配置键（经验回放）应通过热更新校验并进入 applied。"""
     from drl.evolve_engine import EvolveEngine
     from core.bus import EventBus
-    from config.settings import ROOT as _SETTINGS_ROOT
-    from config.settings import settings as _settings
 
     # apply_config 会**原地修改全局 settings 对象**（并持久化回 config.yaml）。
-    # 用 monkeypatch 记录原值以便用例结束自动恢复——否则污染后续用例
+    # 用 isolate_config_apply 把两件事都限制在本用例内——否则污染后续用例
     # （曾把默认 capacity 断言污染成 512）。
-    monkeypatch.setattr(_settings, "evolve_strategy_drl_replay_capacity",
-                        int(_settings.evolve_strategy_drl_replay_capacity))
-    monkeypatch.setattr(_settings, "evolve_strategy_drl_replay_mix_ratio",
-                        float(_settings.evolve_strategy_drl_replay_mix_ratio))
-
-    yaml_cfg = _SETTINGS_ROOT / "config" / "config.yaml"
-    bak_bytes = yaml_cfg.read_bytes() if yaml_cfg.exists() else None
-    bak_file = _SETTINGS_ROOT / "config" / "config.yaml.bak"
+    isolate_config_apply(monkeypatch, tmp_path,
+                         "evolve_strategy_drl_replay_capacity",
+                         "evolve_strategy_drl_replay_mix_ratio")
     eng = EvolveEngine(_MetaDB(), EventBus(), tmp_path / "models")
-    try:
-        result = await eng.apply_config({"strategy_drl_replay_capacity": 512,
-                                         "strategy_drl_replay_mix_ratio": 0.25})
-        assert result["ok"] is True
-        assert result["applied"].get("evolve_strategy_drl_replay_capacity") == 512
-        assert result["applied"].get("evolve_strategy_drl_replay_mix_ratio") == 0.25
-    finally:
-        if bak_bytes is not None:
-            yaml_cfg.write_bytes(bak_bytes)
-        elif yaml_cfg.exists():
-            yaml_cfg.unlink()
-        if bak_file.exists():
-            bak_file.unlink()
+    result = await eng.apply_config({"strategy_drl_replay_capacity": 512,
+                                     "strategy_drl_replay_mix_ratio": 0.25})
+    assert result["ok"] is True
+    assert result["applied"].get("evolve_strategy_drl_replay_capacity") == 512
+    assert result["applied"].get("evolve_strategy_drl_replay_mix_ratio") == 0.25
 
 
 def test_evolve_engine_has_replay_slot(tmp_path):

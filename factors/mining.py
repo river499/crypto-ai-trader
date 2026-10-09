@@ -295,10 +295,30 @@ class CompositeFactorEvaluator:
         self.sd = float(sd) if sd else None
 
     def eval(self, df: pd.DataFrame) -> Optional[float]:
-        """在 df（标准 OHLCV，越长的滚动历史越接近训练口径）上复算最新组合因子值。"""
+        """在 df（标准 OHLCV，越长的滚动历史越接近训练口径）上复算最新组合因子值。
+
+        成员上下线隔离（2026-10 回归修复）：库内成员因子因 IC 衰变下线时跳过
+        （全部成员下线 → None，实盘该组合无可用因子）；研究作用域
+        `library.ignoring_factor_liveness()` 内 `factor_is_live` 恒 True，
+        回测/研究口径不受进程运维态影响（结果可复现）。
+
+        背景：初版 factor_signal._combo_factor_value（95cc066）逐成员做
+        `factor_is_live` 检查；7e4cce2 改为复用本类复算组合因子时，检查随旧实现
+        一起被删掉 → 下线成员仍被算进组合因子（tests/test_factor_liveness_scope.py
+        ::test_combo_factor_includes_offline_members_in_research 长期失败）。
+        放在本类而非调用方，是为了让 rl_adaptive / meta / factor_signal 三条
+        部署路径共用同一隔离口径。
+        """
         if not self.weights or df is None or len(df) < 5:
             return None
-        keys = [k for k in self.weights if k]
+        from .library import factor_is_live
+        # 未知 key 在 factor_is_live 中即为 False（不在库内=不可用），
+        # 与 compute_factor_matrix 的"跳过未知因子"语义一致，且省去告警刷屏
+        keys = [k for k in self.weights if k and factor_is_live(k)]
+        if not keys:
+            log.debug("[factor] 组合因子成员全部下线/不可用，跳过复算: %s",
+                      sorted(self.weights))
+            return None
         try:
             mat = compute_factor_matrix(df, keys=keys)
         except (ValueError, TypeError, KeyError):

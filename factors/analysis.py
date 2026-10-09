@@ -240,15 +240,32 @@ def factor_group_returns(mat: pd.DataFrame, close: pd.Series, h: int = 1,
 
 
 def factor_correlation(mat: pd.DataFrame) -> pd.DataFrame:
-    """因子间 Pearson 相关矩阵（去除全 NaN 列）。"""
+    """因子间 Pearson 相关矩阵（去除全 NaN 列）。
+
+    2026-10 修复：常数因子列（方差为 0，如单边趋势行情下的 trend_regime、
+    price_pos_20、rsi_14 等）相关性**无定义**，pandas corr 会给 NaN；该矩阵经
+    /api/factors/compute 直接进 JSON 响应体，而 Starlette 的 JSONResponse 用
+    json.dumps(..., allow_nan=False) → ValueError → 整条请求 500（实测：
+    单调上涨 300 根的价格序列产生 11 个常数因子列，corr 矩阵出现 NaN）。
+    这类无定义相关统一记 0.0（"无可测线性关系"）：
+    find_redundant 用 abs(v) >= threshold 判定，NaN 与 0.0 同样不计入冗余，
+    行为不变，但响应体不再含 NaN。
+    """
     cols = [c for c in mat.columns if mat[c].notna().sum() > 5]
     if len(cols) < 2:
         return pd.DataFrame()
-    return mat[cols].corr()
+    return mat[cols].corr().fillna(0.0)
 
 
 def factor_exposure(weights: dict[str, float], mat: pd.DataFrame) -> dict[str, float]:
-    """组合因子（线性加权）对每个单因子的暴露度 = 组合与单因子的相关。"""
+    """组合因子（线性加权）对每个单因子的暴露度 = 组合与单因子的相关。
+
+    2026-10 修复：常数因子列（方差 0）的 z 恒为 0，`combo.corr(z)` 返回 NaN；
+    该结果经 /api/factors/synthesize 直接进 JSON 响应体 → Starlette
+    json.dumps(allow_nan=False) → 500（实测 weights={"trend_regime":1.0} +
+    单调行情即命中）。零方差列对组合的贡献恒为 0，暴露度记 0.0；
+    其它任何非有限相关值同样兜底为 0.0（避免 NaN 泄漏到响应体）。
+    """
     if not weights or mat.empty:
         return {}
     cols = [c for c in mat.columns if c in weights and mat[c].notna().sum() > 5]
@@ -261,7 +278,16 @@ def factor_exposure(weights: dict[str, float], mat: pd.DataFrame) -> dict[str, f
     out = {}
     for c in cols:
         z = (mat[c] - mat[c].mean()) / (mat[c].std() + 1e-12)
-        out[c] = round(float(combo.corr(z)), 4)
+        # 零方差（常数因子，或该列在组合的有效重叠区里退化）时相关无定义：
+        # pandas 会给 NaN 并抛 "invalid value encountered in divide" 告警。
+        # 这类列对组合的贡献恒为 0，暴露度记 0.0（不得让 NaN 进响应体）。
+        pair = pd.concat([combo, z], axis=1).dropna()
+        if (len(pair) < 2 or float(pair.iloc[:, 0].std()) < 1e-12
+                or float(pair.iloc[:, 1].std()) < 1e-12):
+            out[c] = 0.0
+            continue
+        r = float(combo.corr(z))
+        out[c] = round(r, 4) if math.isfinite(r) else 0.0
     return out
 
 

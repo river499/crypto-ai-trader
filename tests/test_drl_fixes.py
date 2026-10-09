@@ -166,6 +166,91 @@ def test_factor_env_passes_expanding_z_mode(monkeypatch):
     assert called.get("z_map") is not None, "P2-12：奖励路径应复用预计算的 expanding z（z_map）"
 
 
+def test_factor_env_done_when_pool_exhausted():
+    """因子池比 max_steps 小：选空后必须 done=True，否则空掩码 → NaN 轨迹 → PPO 权重全 NaN。
+
+    修复前实测（.optim/bughunt/r2_drl_probe_empty_mask.py）：mat 只有 3 列而
+    max_steps=6 → 选满 3 个后 env.step 仍返回 done=False → ACOAgent.collect_episode
+    下一步拿到 valid_actions()=[]（空数组 ≠ None）→ agent 掩码采样走"掩码后无正概率"
+    防御分支 proba /= valid.sum()(=0) → proba 全 NaN → logp=NaN 写进 old_log_probs →
+    train_batch 的重要性比 exp(new−old)=NaN → policy_loss=NaN、actor 权重整片变 NaN
+    （实测 248 个）。修复：终止条件加 len(_selected) >= min(max_steps, n_factors)。
+    n_factors >= max_steps 时该条件恒不触发，与旧行为逐位等价。
+    """
+    from drl.agent import ACAgent
+    from drl.factor_env import FactorMiningEnv
+    from factors.engine import compute_factor_matrix
+
+    df = generate_demo(timeframe="1h", n=800, seed=42)
+    mat = compute_factor_matrix(df)[["mom_5", "mom_10", "vol_10"]]
+    env = FactorMiningEnv(mat, df["close"], h=1, ic_window=120, max_steps=6,
+                          train_ratio=0.6, val_ratio=0.2, seed=7,
+                          use_action_mask=True)
+    assert env.n_factors == 3 < env.max_steps
+    env.reset()
+    done = False
+    for _ in range(env.n_factors):
+        assert env.valid_actions().size > 0, "未选空时掩码不应为空"
+        _s, _r, done, _info = env.step(int(env.valid_actions()[0]))
+    assert done is True and env._done, (
+        "因子池选空后 episode 必须终止（否则调用方拿到空掩码 → NaN 轨迹）")
+    assert env.valid_actions().size == 0
+
+    # 端到端：轨迹不得出现 NaN logp，PPO 更新不得把权重打成 NaN
+    agent = ACAgent(env.state_dim, env.n_actions, hidden=(8, 8), seed=7)
+    env.reset()
+    traj = agent.collect_episode(env, rng=np.random.default_rng(3))
+    assert np.all(np.isfinite(traj["old_log_probs"])), traj["old_log_probs"]
+    stats = agent.train_batch(traj["states"], traj["actions"], traj["rewards"],
+                              traj["old_log_probs"], ppo_epochs=1, mini_batch_size=4)
+    assert np.isfinite(stats["policy_loss"]), stats
+    assert all(np.all(np.isfinite(w)) for w in agent.actor.W), "actor 权重不得出现 NaN"
+
+
+def test_factor_miner_passes_raw_ics(monkeypatch):
+    """factor_miner 传给 env 的 precomputed_ics 必须是**未 shift** 的原始滚动 IC。
+
+    env 的契约（drl/factor_env.py:114）：`precomputed_ics.shift(h).ffill()`，与自建
+    路径（precomputed_ics=None）逐位一致。caller 若先 shift(h).ffill() 再传入，
+    生产路径即 shift 两次 → 状态特征 ic/|ic|/icir 与组合权重比自建路径晚 1 根
+    （实测 186/21049 个元素不同，且 shift 后序列满足 c[t]==a[t-1]）。
+    """
+    import drl.factor_miner as fm_mod
+    from factors.analysis import _rolling_ic
+    from factors.engine import compute_factor_matrix
+
+    df = generate_demo(timeframe="1h", n=400, seed=42)
+    mat = compute_factor_matrix(df)
+    seen: dict = {}
+    real = fm_mod.FactorMiningEnv
+
+    class _Spy(real):
+        def __init__(self, *a, **kw):
+            seen.setdefault("ics", kw.get("precomputed_ics"))
+            super().__init__(*a, **kw)
+
+    monkeypatch.setattr(fm_mod, "FactorMiningEnv", _Spy)
+    fm_mod.train_factor_miner(
+        df, mat=mat,
+        cfg={"episodes": 1, "n_episodes": 1, "ppo_epochs": 1, "mini_batch_size": 16,
+             "max_steps": 2, "seed": 42})
+    raw = pd.DataFrame({c: _rolling_ic(mat[c], df["close"], h=1, method="rank", window=120)
+                        for c in mat.columns}, index=mat.index)
+    got = seen.get("ics")
+    assert got is not None, "env 必须收到预计算 IC"
+    assert got.equals(raw), (
+        "precomputed_ics 必须是原始滚动 IC（未 shift）——env 内部会统一 "
+        "shift(h).ffill() 对齐 t-h；caller 再 shift 一次即双重滞后")
+
+    # 端到端不变式：预计算路径与自建路径的 env._ics 逐位一致
+    from drl.factor_env import FactorMiningEnv
+    close = df["close"]
+    e_self = FactorMiningEnv(mat, close, h=1, ic_window=120)
+    e_pre = FactorMiningEnv(mat, close, h=1, ic_window=120, precomputed_ics=raw)
+    assert np.array_equal(e_self._ics.to_numpy(float), e_pre._ics.to_numpy(float),
+                          equal_nan=True)
+
+
 def test_factor_miner_passes_expanding_z_mode(monkeypatch):
     """train_factor_miner 最终合成/OOS 安检同口径 expanding。"""
     import drl.factor_miner as fm_mod

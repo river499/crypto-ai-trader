@@ -115,9 +115,18 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
     # 并行收集：预计算一次 IC/ICIR 矩阵（避免每个 worker 重复 84ms 的 _rolling_ic）。
     # P2：提前到共享 env 构造之前——共享 env 此前漏传 precomputed_*，_greedy_fitness
     # /_greedy_select 每轮会重算 0.27s 的全列 IC 矩阵；传入后与 worker 同源同值。
+    #
+    # 2026-10 双重滞后修复：env 的契约是「precomputed_ics = 原始 _rolling_ic 输出」，
+    # 它自己会 `.shift(h).ffill()` 对齐到 t-h（factor_env.py:114，与 precomputed_ics=None
+    # 的自建路径逐位一致）。此处此前也先 shift(h).ffill() 一次再传入 → 生产路径
+    # 实际 shift 两次：状态特征 ic/|ic|/icir 与组合权重比自建路径晚 1 根
+    # （非泄漏，方向保守，但与文档不变式不符；实测 186/21049 个元素不同且
+    # c[t]==a[t-1]，见 .optim/bughunt/r2_drl_probe_double_shift.py）。
+    # 现只算原始 IC 传下去；_icir 仍基于已对齐序列（env 自建路径同式：先 shift 再算 ICIR）。
     from factors.analysis import _rolling_ic
-    _ics = pd.DataFrame({c: _rolling_ic(mat[c], close, h=h, method="rank", window=ic_window)
-                          for c in mat.columns}, index=mat.index).shift(h).ffill()
+    _ics_raw = pd.DataFrame({c: _rolling_ic(mat[c], close, h=h, method="rank", window=ic_window)
+                             for c in mat.columns}, index=mat.index)
+    _ics = _ics_raw.shift(h).ffill()
     _icir = _ics.rolling(ic_window * 5, min_periods=ic_window * 2).mean() / (
         _ics.rolling(ic_window * 5, min_periods=ic_window * 2).std() + 1e-12)
 
@@ -128,7 +137,7 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
                   / (mat[c].expanding().std() + 1e-12)).fillna(0.0)
               for c in mat.columns}
 
-    env = FactorMiningEnv(mat, close, seed=seed, precomputed_ics=_ics,
+    env = FactorMiningEnv(mat, close, seed=seed, precomputed_ics=_ics_raw,
                           precomputed_icir=_icir, precomputed_z=_z_exp,
                           use_action_mask=action_masking, **_env_kwargs)
     agent = ACAgent(env.state_dim, env.n_actions, hidden=hidden,
@@ -169,7 +178,7 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
         ep_i, worker_i = args
         local_env = FactorMiningEnv(mat, close,
                                     seed=seed + ep_i * 1000 + worker_i,
-                                    precomputed_ics=_ics, precomputed_icir=_icir,
+                                    precomputed_ics=_ics_raw, precomputed_icir=_icir,
                                     precomputed_z=_z_exp,  # E3：共享预计算 z
                                     use_action_mask=action_masking,
                                     **_env_kwargs)

@@ -176,7 +176,13 @@ def fit_model_factor(df: pd.DataFrame, h: int = 1,
         "h": h, "hidden": list(hidden), "epochs": best_epoch or epochs,
         "lr": lr, "l2": l2, "patience": patience, "seed": seed,
         "trained_bars": int(mask_tr.sum()),
-        "best_val_loss": round(best_val_loss, 6),
+        # 2026-10 修复：epochs<5 时早停评估分支（ep % 5 == 0）一次都不执行，
+        # best_val_loss 保持初始 inf；若 val 损失恰好为 NaN（模型发散）同理。
+        # inf 会经 /api/factors/model-factor 的响应体与 factor_custom KV 落库，
+        # Starlette JSONResponse 用 json.dumps(allow_nan=False) → 整条请求 500
+        # （实测 epochs=3 → best_val_loss=inf → "Infinity" 非法 JSON）。
+        "best_val_loss": (round(best_val_loss, 6)
+                          if np.isfinite(best_val_loss) else None),
     }
 
     # 8) 跨品种验证：用训练段 mu/sd 标准化后经模型预测，算 rank_ic
