@@ -68,6 +68,10 @@ class AlertMonitor:
         self._max_recent = max_recent
         self._last: dict[tuple[str, str], AlertRecord] = {}
         self._counts: dict[str, int] = {}
+        # 2026-10 bug 搜查：告警发布是 fire-and-forget，必须保存 task 强引用，
+        # 否则可能被 GC 回收（asyncio 文档 "task disappearing mid-execution"）
+        # ⇒ Web UI 的告警静默丢失。集合存挂起任务，完成即移除（不泄漏）。
+        self._pending_tasks: set = set()
         # P1-ops：alerts.log 按大小轮转（默认 5MB × 5 份），防长期运行无限增长
         self._max_bytes = int(max_bytes)
         self._backup_count = int(backup_count)
@@ -153,13 +157,30 @@ class AlertMonitor:
         except RuntimeError:
             return
         try:
-            loop.create_task(self._bus.publish(Event(EventType.SYSTEM, {
+            # 2026-10 bug 搜查修复：保存任务强引用（见 __init__ 注释），
+            # 并在收尾回调里移除引用 + 记录异常（原来异常无人取回、静默丢弃）。
+            task = loop.create_task(self._bus.publish(Event(EventType.SYSTEM, {
                 "kind": "alert", "level": rec.level, "alert_kind": rec.kind,
                 "message": rec.message, "detail": rec.detail,
                 "ts": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(rec.ts)),
             }, source="monitor")))
+            self._pending_tasks.add(task)
+            task.add_done_callback(self._on_publish_done)
         except Exception as e:  # noqa: BLE001
             log.debug("[monitor] 告警发布失败: %s", e)
+
+    def _on_publish_done(self, task) -> None:
+        """发布任务收尾：移除强引用并记录异常（不让失败无声无息）。"""
+        self._pending_tasks.discard(task)
+        if task.cancelled():
+            return
+        try:
+            exc = task.exception()
+        except Exception as e:  # noqa: BLE001
+            log.debug("[monitor] 取发布任务异常失败: %s", e)
+            return
+        if exc is not None:
+            log.debug("[monitor] 告警发布异常: %s", exc)
 
     # ---------------- 查询 ----------------
     def summary(self) -> dict:

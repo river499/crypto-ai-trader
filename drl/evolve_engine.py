@@ -2311,6 +2311,13 @@ class EvolveEngine(EvolveObservationsMixin):
                         if _res == "demo":
                             status["last_success"] = False
                             log.warning("[evolve] %s：交易所故障，本轮为演示数据训练（不记成功）", name)
+                        elif _res == "save_error":
+                            # 2026-10 bug 搜查修复：模型存档失败轮不得记成功。
+                            # 该分支已置 last_error（"模型存档失败: …"），若同时置
+                            # last_success=True，前端"上次成功训练"会显示一个模型
+                            # 实际没落盘的时刻——正是本函数注释里警告的"自相矛盾"。
+                            status["last_success"] = False
+                            log.warning("[evolve] %s：本轮模型存档失败（不记成功）", name)
                         else:
                             status["last_success"] = True
                         # 真实训练尝试完成 → 标记当前标的该管线已训练（P4-A1）
@@ -3809,7 +3816,11 @@ class EvolveEngine(EvolveObservationsMixin):
                     decay=_err_oos.get("decay", 0.0) or 0.0,
                     position_ratio=_err_oos.get("oos_position_ratio", 0.0) or 0.0,
                     lineage=("challenger" if is_challenger else "main"))
-                return
+                # 2026-10 bug 搜查修复：显式回报"存档失败"——裸 return 会让
+                # _run_loop 记 last_success=True（与刚写入的 last_error 自相矛盾）。
+                # 注：策略 DRL 管线当前由 config（evolve_strategy_drl_enabled=false）
+                # 停用，故本条为"低影响但确定的正确性修复"。
+                return "save_error"
             self._mark_deployment_status(champion_name, outcome="accepted",
                                          candidate_fitness=new_fitness)
         try:

@@ -48,7 +48,31 @@ async def notify(db, title: str, message: str, force: bool = False) -> None:
     except RuntimeError:
         log.debug("[notify] 无事件循环，丢弃通知: %s", title)
         return
-    loop.create_task(_send_all(db, title, message))
+    # 2026-10 bug 搜查修复：必须保存 create_task 的强引用。
+    # asyncio 文档明确要求如此，否则任务可能在执行途中被 GC 回收
+    # （"task disappearing mid-execution"）——通知静默丢失，且异常无人取回
+    # 会打出 "Task exception was never retrieved"。任务结束即从集合移除，不泄漏。
+    task = loop.create_task(_send_all(db, title, message))
+    _PENDING.add(task)
+    task.add_done_callback(_on_notify_done)
+
+
+# 挂起通知任务强引用（见 notify 内注释）；用集合避免任务被 GC
+_PENDING: set = set()
+
+
+def _on_notify_done(task: "asyncio.Task") -> None:
+    """任务收尾：移除引用并记录异常（不让失败无声无息）。"""
+    _PENDING.discard(task)
+    if task.cancelled():
+        return
+    try:
+        exc = task.exception()
+    except Exception as e:  # noqa: BLE001 —— 取异常本身失败也不该影响主流程
+        log.debug("[notify] 取任务异常失败: %s", e)
+        return
+    if exc is not None:
+        log.warning("[notify] 通知发送任务异常: %s", exc)
 
 
 async def _send_all(db, title: str, message: str) -> None:
