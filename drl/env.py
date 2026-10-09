@@ -246,7 +246,10 @@ class TradingEnv:
                 raise ValueError(f"extra_factors 长度 {len(self._extra)} 与K线数 {self.n} 不一致")
         else:
             self._extra = None
-        self._state_dim = (self._features.shape[1] * self.state_window
+        # 状态里"特征段"的宽度（不含账户 2 维与外部因子列）：_build_state 用它做
+        # 一次 np.empty + 切片赋值（性能专项），值与原表达式逐位相同。
+        self._feat_dim = self._features.shape[1] * self.state_window
+        self._state_dim = (self._feat_dim
                            + 2 + (self._extra.shape[1] if self._extra is not None else 0))
         # 账户状态
         self._t = 0
@@ -317,13 +320,46 @@ class TradingEnv:
             seg = np.concatenate([pad, seg], axis=0)
         return seg.reshape(-1)
 
-    def _build_state(self) -> np.ndarray:
-        st = np.concatenate([
-            self._state_feats(),
-            [float(self._pos_ratio()), float(self._pnl_ratio())],
-        ])
+    def _build_state(self, pos: Optional[float] = None) -> np.ndarray:
+        """当前状态：特征（state_window>1 时为堆叠窗口）+ [仓位比例, 浮动盈亏] + 外部因子。
+
+        性能（2026-10 占用优化专项，数值逐位不变）：
+        - 原实现 `np.concatenate([feats, [pos, pnl]])`（有 extra 时再套一层
+          concatenate）每次调用都要新建 Python 列表、让小列表走 numpy 的
+          dtype 推断与拷贝（实测 0.79µs/次），而 step 每步调用一次（一轮 197 万次）。
+          改为一次 `np.empty` + 切片赋值（0.44µs）。仍是**独立的新数组**——
+          collect_episode 把返回的状态存进轨迹缓冲，绝不能复用同一块内存。
+        - `_state_feats()`/`_pnl_ratio()` 内联（同式），消去每步两次方法调用；
+          两个方法本身保留（外部仍可调用，语义不变）。
+
+        pos：可选，由 step 传入本步已算出的仓位比例。同一 (_t, _qty, _prev_equity)
+        下与 _pos_ratio() 逐位相同，避免同一步内重复计算（曾 info 与 state 各算一次）。
+        """
+        t = self._t
+        if self.state_window > 1:
+            _stack = self._state_stack
+            if _stack is None:      # 兜底（理论不可达）：与 _state_feats 的兜底同路
+                feats = self._state_feats()
+            else:
+                feats = _stack[t]
+        else:
+            feats = self._features[t]
+        if pos is None:
+            pos = self._pos_ratio()
+        _d = self._feat_dim
+        st = np.empty(self._state_dim)
+        st[:_d] = feats
+        st[_d] = pos
+        # 浮动盈亏（原 _pnl_ratio()，内联同式；做空时符号相反）
+        _entry = self._entry_price
+        if not _entry or _entry <= 0:
+            st[_d + 1] = 0.0
+        elif self._qty < 0:
+            st[_d + 1] = (_entry - self._closes[t]) / _entry
+        else:
+            st[_d + 1] = (self._closes[t] - _entry) / _entry
         if self._extra is not None:
-            st = np.concatenate([st, self._extra[self._t]])
+            st[_d + 2:] = self._extra[t]
         return st
 
     def _pos_ratio(self) -> float:
@@ -361,21 +397,34 @@ class TradingEnv:
 
         action: 动作索引（目标仓位档位，见 self.action_buckets / 模块 ACTION_BUCKETS）。
         返回 (next_state, reward, done, info)。
+
+        性能（2026-10 占用优化专项——策略 DRL 一轮 197 万次 step，本函数 tottime 19.6s）：
+        所有改动均为**同式同序**的纯计算消除，数值逐位不变（见
+        .optim/verify_env_perf_identical.py 的逐位对比）：
+        - 循环内不变的属性（closes / n / decision_interval / funding_rate /
+          short_enabled）本地化，省掉每根K线重复的属性查找；
+        - _equity() 内联为 `cash + qty*price`（同式同序，每步 1+k 次调用）；
+        - 删去循环前那次从未被使用的 price_next 计算（死代码：循环内必然重算）；
+        - 调仓分支里 abs(diff)/abs(qty_delta) 只算一次复用（abs 逐位精确）；
+        - _final_equity/_final_position_ratio 从"循环内每根都写"改为循环后写一次
+          （循环结束时局部变量仍是最后一根的取值 ⇒ 与原先逐位相同）；
+        - state 与 info 共用同一次 _pos_ratio() 结果（原先同一步算两次，值相同）。
         """
         assert not self._done, "环境已终止，请先 reset"
         assert 0 <= action < self.n_actions, f"非法动作 {action}"
 
-        price_now = self._closes[self._t]
-        price_next = self._closes[self._t + 1] if self._t + 1 < self.n else price_now
+        closes = self._closes      # 本地化（step 内不会被改写）
+        price_now = closes[self._t]
 
         # ---- 1. 按目标仓位在【当前收盘】调仓（下一根K线才产生收益，无前视） ----
         target_ratio = float(self.action_buckets[action])
-        equity = self._equity(price_now)
         cur_value = self._qty * price_now
+        equity = self._cash + cur_value          # 同 self._equity(price_now)
         cur_ratio = cur_value / max(equity, 1e-9)
         diff = target_ratio - cur_ratio
+        _adiff = abs(diff)
         # 调仓死区：与目标仓位差异过小则不交易，减少摩擦损耗
-        if abs(diff) > self.min_trade_zone and equity > 0:
+        if _adiff > self.min_trade_zone and equity > 0:
             qty_delta = (diff * equity) / price_now
             # P2-12：成交量参与率约束——调仓数量不得超过成交量×参与率
             # （流动性限制，与回测 P0-2 participation_rate 同口径；0=不限，向后兼容）。
@@ -388,7 +437,7 @@ class TradingEnv:
                 _k_start = max(0, self._t - self.decision_interval)
                 vol_cap = float(np.sum(self._volumes[_k_start:self._t])) * self.participation_rate
                 if vol_cap > 0:
-                    max_delta = (abs(diff) * equity) / price_now
+                    max_delta = (_adiff * equity) / price_now
                     if qty_delta > 0:
                         qty_delta = min(qty_delta, max_delta, vol_cap)
                     else:
@@ -411,22 +460,23 @@ class TradingEnv:
                 # 残仓——那才是真正的失真。
                 max_affordable = self._cash / (price_now * (1.0 + unit_cost))
                 qty_delta = min(qty_delta, max(0.0, max_affordable))
-            if abs(qty_delta) > 1e-12:
-                cost = abs(qty_delta) * price_now * unit_cost
+            _aqd = abs(qty_delta)       # 本分支内 qty_delta 不再被改写，只算一次
+            if _aqd > 1e-12:
+                cost = _aqd * price_now * unit_cost
                 self._cash -= cost
                 # 成本口径可观测性（2026-10 成本标定）：累计"实际成交的名义/权益"，
                 # 即成本基数。被收的现金 = 该值 × unit_cost × equity（严格恒等）。
                 # 为什么必须由环境自己记：外部用"相邻仓位差"求和会把**价格漂移**
                 # 造成的被动仓位变化也算成换手——实测 1h k=4 用外部口径得 159.6，
                 # 而真实被收费的换手只有约 1/3，breakeven 与 margin 全部失真。
-                _traded = abs(qty_delta) * price_now / max(equity, 1e-9)
+                _traded = _aqd * price_now / max(equity, 1e-9)
                 self._turnover_units += _traded
                 self._cost_paid += cost
                 if diff > 0:  # 买入
                     self._cash -= qty_delta * price_now
                     self._qty += qty_delta
                 else:         # 卖出
-                    self._cash += abs(qty_delta) * price_now
+                    self._cash += _aqd * price_now
                     self._qty += qty_delta
                 # 2026-10 审计修复（LOW）：持仓均价按部分平/加仓重加权——
                 # 曾只在首次建仓记价，部分平仓后 _pnl_ratio（浮动盈亏特征）仍按原始
@@ -437,7 +487,7 @@ class TradingEnv:
                     self._entry_price = None
                 elif abs(_old_qty) < 1e-12 or self._entry_price is None:
                     self._entry_price = price_now
-                elif abs(qty_delta) > 1e-12:
+                elif _aqd > 1e-12:
                     self._entry_price = (
                         _old_qty * self._entry_price + qty_delta * price_now
                     ) / self._qty
@@ -463,33 +513,34 @@ class TradingEnv:
         # 严重低报（实测 k=4 时把它当总收益会得到 2.79% 而真实是 8.60%），
         # 进而污染 best_train_ret / val 选模 / OOS 判据。
         _entry_equity = self._prev_equity
-        for _ in range(self.decision_interval):
-            p_cur = self._closes[self._t]
-            price_next = self._closes[self._t + 1] if self._t + 1 < self.n else p_cur
-            self._t += 1
-            if self._t >= self.n - 1:
-                self._t = self.n - 2
+        _interval = self.decision_interval      # 本地化（循环边界，不变）
+        _n = self.n
+        _funding_rate = self.funding_rate
+        _short = self.short_enabled
+        for _ in range(_interval):
+            _t = self._t
+            p_cur = closes[_t]
+            _t_next = _t + 1
+            price_next = closes[_t_next] if _t_next < _n else p_cur
+            if _t_next >= _n - 1:
+                _t_next = _n - 2
                 self._done = True
+            self._t = _t_next
             # P2-12：资金费率（永续合约持仓成本，可选）——按穿过的下一根K线持仓价值收取。
             # 与回测 P0-3 funding_rate 同口径（每根K线按持仓价值×费率），0=关闭。
             # 2026-10 做空支持：改用**带符号**持仓（qty 而非 abs(qty)）——正费率下
             # 多头付费、空头收钱，这是永续合约的定义。对纯多头（qty>0）逐位等价。
-            if self.funding_rate != 0.0 and abs(self._qty) > 1e-12:
-                self._cash -= self._qty * price_next * self.funding_rate
-            equity_next = self._equity(price_next)
+            if _funding_rate != 0.0 and abs(self._qty) > 1e-12:
+                self._cash -= self._qty * price_next * _funding_rate
+            equity_next = self._cash + self._qty * price_next   # 同 self._equity(price_next)
             ret = (equity_next / max(self._prev_equity, 1e-9)) - 1.0
             # 标的本身这根K线的收益（未乘仓位）——excess 模式算"相对基准的超额"要用
             asset_ret = (price_next / p_cur - 1.0) if p_cur > 0 else 0.0
             reward += self._bar_reward(ret, asset_ret, equity_next)
             self._prev_equity = equity_next
-            # P4-E1：记录最终权益/仓位快照（step 用 price_next=最后一根K线收盘价，
-            # 而 _t 在 done 分支被钳回 n-2——若 run_episode 事后读 _closes[_t] 会
-            # 漏掉最后一根K线的 PnL）。由 run_episode/collect_episode 直接取快照。
-            self._final_equity = equity_next
-            self._final_position_ratio = (self._qty * price_next) / max(equity_next, 1e-9)
             # 爆仓守卫（仅做空模式）：空头在上涨中亏损无上限，权益击穿 0 即强平终止。
             # 多仓模式权益理论上界为 0（价格跌到 0），不加该守卫以保持逐位兼容。
-            if self.short_enabled and equity_next <= 0.0:
+            if _short and equity_next <= 0.0:
                 self._bankrupt = True
                 self._done = True
                 # 2026-10 做空奖惩设计：爆仓当根追加惩罚（bp 量级）——逼空行情中
@@ -500,14 +551,25 @@ class TradingEnv:
             if self._done:
                 break
 
+        # P4-E1：记录最终权益/仓位快照（step 用 price_next=最后一根K线收盘价，
+        # 而 _t 在 done 分支被钳回 n-2——若 run_episode 事后读 _closes[_t] 会
+        # 漏掉最后一根K线的 PnL）。由 run_episode/collect_episode 直接取快照。
+        # 等价于原先"循环内每根都写"：循环结束后 equity_next/price_next 仍是最后
+        # 一根的取值，且 _qty 在循环内不变 ⇒ 写入值逐位相同。
+        self._final_equity = equity_next
+        self._final_position_ratio = (self._qty * price_next) / max(equity_next, 1e-9)
+
+        # 仓位比例：同一步内 info 与 state 共用一次计算（原先各算一次，值相同）
+        _pos_final = self._pos_ratio()
+        next_state = self._build_state(_pos_final)
         info = {
             "equity": equity_next,
             "ret_pct": (equity_next / max(_entry_equity, 1e-9) - 1.0) * 100.0,
-            "position_ratio": self._pos_ratio(), "vol": self._recent_vol_5(),
+            "position_ratio": _pos_final, "vol": self._recent_vol_5(),
             "price": price_next, "action": self.action_names[action],
             "bankrupt": bool(getattr(self, "_bankrupt", False)),
         }
-        return self._build_state(), reward, self._done, info
+        return next_state, reward, self._done, info
 
     def _bar_reward(self, ret: float, asset_ret: float, equity_next: float) -> float:
         """单根K线的奖励（F1 口径分离）。
@@ -521,15 +583,25 @@ class TradingEnv:
         - excess 把基准（默认买入持有）作为零点：空仓在上涨行情里要付机会成本，
           惩罚只作用于"偏离基准"的部分，量级也以 bp 标定（risk_coef），
           于是最优解从"别动"变成"择时"。
+
+        性能（2026-10 占用优化专项，逐位不变）：本函数每步被调用 k 次
+        （k=decision_interval，实盘口径 k=3 ⇒ 一轮 592 万次），原实现每次都要发
+        两次方法调用（_recent_vol_5 + _pos_ratio，实测约占本函数 tottime 三成），
+        下面把两者的函数体内联（**同式同序**，含 n==0 / prev_equity<=0 守卫），
+        两个方法本身保留不动供外部调用；reward_scale_bp 也只读一次后复用。
         """
-        vol = self._recent_vol_5()
+        # vol = self._recent_vol_5()（内联同式）
+        vol = float(self._vol5_series[self._t]) if self.n else 0.0
+        # pos = self._pos_ratio()（内联同式）
+        pos = (0.0 if self._prev_equity <= 0
+               else (self._qty * self._closes[self._t]) / self._prev_equity)
         vol_ref = 1.0  # 正常波动率基准（%）
-        pos = self._pos_ratio()
         # P0-3 优化：奖励软裁剪（原为 clip ±150 硬截断）。tanh 压缩保留极端行情的
         # 方向梯度（硬截断在边界饱和，智能体学不到"越极端越该调整"），
         # 且 |tanh|<=1 天然有界（无需 clip，数值更稳）。
         # 标定：ret*10000=±150bp 时 tanh(±1)=±0.7619，即软裁剪略缩中间值，
         # 但尾部仍保留 0.76~1.0 的梯度信号（原实现尾部直接饱和为 1）。
+        _scale = self.reward_scale_bp
         if self.reward_mode == "excess":
             # 2026-10 做空奖惩设计（核心）：**基准分离**——做空模型的价值是下行 alpha/
             # 保护，不是"永远跑赢买入持有"。用多头基准（1.0）衡量做空模型时，上涨窗口
@@ -538,11 +610,11 @@ class TradingEnv:
             # 只奖励做空产生的绝对超额，空仓即零贡献。多头模型保持 1.0 不变。
             bench = 0.0 if self.short_enabled else self.benchmark_position
             excess_bp = (ret - bench * asset_ret) * 10000.0
-            reward_bp = float(self.reward_scale_bp * np.tanh(excess_bp / self.reward_scale_bp))
+            reward_bp = float(_scale * np.tanh(excess_bp / _scale))
             active = pos - bench
             risk_penalty = self.risk_coef * ((active * vol / vol_ref) ** 2)
         else:
-            reward_bp = float(self.reward_scale_bp * np.tanh(ret * 10000.0 / self.reward_scale_bp))
+            reward_bp = float(_scale * np.tanh(ret * 10000.0 / _scale))
             risk_penalty = self.vol_penalty * ((pos * vol / vol_ref) ** 2)
         reward = reward_bp - risk_penalty
 

@@ -18,6 +18,15 @@ router = APIRouter(prefix="/api/portfolio", tags=["portfolio"])
 _live_cache: dict = {"ts": 0.0, "data": None}
 _live_cache_lock = asyncio.Lock()
 
+# 2026-10 占用优化专项：**失败也要负缓存**。
+# 原实现只缓存成功结果，前端仪表盘每 5s 轮询 /portfolio/summary，交易所不可达
+# （无代理/被墙/节点抖动）时每次都要重做 socket 探测（~1s）+ 瞬时错误退避重试
+# （0.6s）——实测单次 1.6~4.3s，等于持续 5s 一次的无效网络与 CPU 开销、日志刷屏。
+# 负缓存 15s：把探测频率从 12 次/分降到 4 次/分；同时不至于长期掩盖网络恢复
+# （错误横幅本就在展示，恢复后 ≤15s 自动转正常）。成功仍沿用 5s（原行为）。
+_LIVE_OK_TTL = 5.0
+_LIVE_ERR_TTL = 15.0
+
 # 瞬时网络错误的重试退避（秒）。测试置 0；实测节点首连偶发 Host unreachable。
 _RETRY_BACKOFF = 0.6
 
@@ -50,12 +59,15 @@ async def summary(db=Depends(get_db), engine=Depends(get_engine)):
                 # 未配置密钥但实盘模式：给出提示
                 return {"equity": None, "cash": None, "positions_value": None,
                         "positions": [], "error": f"实盘模式需要配置 {exchange_id} 的 API Key/Secret"}
-            # 5 秒缓存：避免前端轮询反复连交易所
+            # 5 秒缓存（成功）+ 15 秒负缓存（失败）：避免前端轮询反复连交易所
             import time
             now = time.time()
             async with _live_cache_lock:
-                if _live_cache["data"] and now - _live_cache["ts"] < 5:
-                    return _live_cache["data"]
+                cached = _live_cache["data"]
+                if cached is not None:
+                    ttl = _LIVE_ERR_TTL if cached.get("error") else _LIVE_OK_TTL
+                    if now - _live_cache["ts"] < ttl:
+                        return cached
                 result = await _fetch_live_balance(exchange_id, api_key, secret, password)
                 _live_cache.update({"ts": now, "data": result})
                 return result

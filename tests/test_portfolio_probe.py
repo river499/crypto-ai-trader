@@ -183,3 +183,77 @@ async def test_live_balance_does_not_retry_permanent_error(monkeypatch):
     res = await pf._fetch_live_balance("okx", "k", "s", "")
     assert calls["n"] == 1, "认证类错误不应重试"
     assert "拉取失败" in res["error"]
+
+# ---------------- 2026-10 占用优化专项：失败结果负缓存 ----------------
+
+class _FakeLiveDB:
+    """仅覆盖 /portfolio/summary 实盘分支需要的 KV 读取。"""
+
+    def __init__(self, exchange="okx"):
+        self._exchange = exchange
+
+    async def kv_get(self, key, default=None):
+        return "live" if key == "trading_mode" else default
+
+    async def kv_json_get(self, key):
+        return {"exchange": self._exchange}
+
+    async def kv_get_secret(self, key):
+        return "k" if key.endswith("api_key") else "s"
+
+
+@pytest.mark.asyncio
+async def test_summary_negative_cache_skips_repeated_probe(monkeypatch):
+    """实盘拉取失败要**负缓存**：5s 轮询下不再每次重做探测+退避（占用优化）。
+
+    现场：交易所不可达时每次 /portfolio/summary 都要 socket 探测(~1s)+退避(0.6s)，
+    前端每 5s 轮询一次 ⇒ 持续无效网络/CPU 开销。负缓存 15s 把频率降到 4 次/分。
+    """
+    pf._live_cache.update({"ts": 0.0, "data": None})
+    calls = {"n": 0}
+
+    async def _fail(*a, **k):
+        calls["n"] += 1
+        return {"equity": None, "cash": None, "positions_value": None,
+                "positions": [], "error": "okx 直连不可达"}
+
+    monkeypatch.setattr(pf, "_fetch_live_balance", _fail)
+    db = _FakeLiveDB()
+
+    r1 = await pf.summary(db=db, engine=None)
+    r2 = await pf.summary(db=db, engine=None)
+    r3 = await pf.summary(db=db, engine=None)
+    assert r1.get("error") and r2.get("error") and r3.get("error")
+    assert calls["n"] == 1, f"失败结果应在负缓存窗口内直接返回，实际探测 {calls['n']} 次"
+
+
+@pytest.mark.asyncio
+async def test_summary_negative_cache_expires_and_success_ttl_unchanged(monkeypatch):
+    """负缓存过期后重新探测；成功结果仍是 5s TTL（原行为不回归）。"""
+    import time as _t
+
+    pf._live_cache.update({"ts": 0.0, "data": None})
+    state = {"fail": True, "n": 0}
+
+    async def _fetch(*a, **k):
+        state["n"] += 1
+        if state["fail"]:
+            return {"equity": None, "positions": [], "error": "网络受限"}
+        return {"equity": 100.0, "positions": [], "error": None}
+
+    monkeypatch.setattr(pf, "_fetch_live_balance", _fetch)
+    db = _FakeLiveDB()
+
+    await pf.summary(db=db, engine=None)                 # 失败 → 负缓存
+    assert state["n"] == 1
+    # 负缓存未过期：仍不探测
+    await pf.summary(db=db, engine=None)
+    assert state["n"] == 1
+    # 过期（把时间戳往前拨）→ 重新探测，且这次成功
+    pf._live_cache["ts"] = _t.time() - (pf._LIVE_ERR_TTL + 1.0)
+    state["fail"] = False
+    ok = await pf.summary(db=db, engine=None)
+    assert state["n"] == 2 and ok["equity"] == 100.0
+    # 成功结果 5s 内命中缓存（不再探测）
+    await pf.summary(db=db, engine=None)
+    assert state["n"] == 2, "成功结果应命中 5s 缓存（原行为）"

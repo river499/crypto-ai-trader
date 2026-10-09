@@ -16,6 +16,7 @@
 import json
 import math
 import random
+import threading
 from typing import Optional
 
 import numpy as np
@@ -109,10 +110,22 @@ class MLP:
         rng = np.random.default_rng(seed if seed is not None else random.randint(0, 2**31))
         self.W: list[np.ndarray] = []
         self.b: list[np.ndarray] = []
-        self._m_w: list[np.ndarray] = []
-        self._v_w: list[np.ndarray] = []
-        self._m_b: list[np.ndarray] = []
-        self._v_b: list[np.ndarray] = []
+        # 2026-10 占用专项：Adam 动量改为**扁平连续缓冲**（_mv），_m_w/_v_w/_m_b/_v_b
+        # 变成读写该缓冲的视图属性（见下方 property）——step 从"每层 30+ 次小数组
+        # numpy 调用"降为"每步 ~20 次整块调用"。cProfile 实测：一轮 553s 里
+        # nnet.step 自身 108.9s / 187 万次调用（≈58µs/次），是最大单项热点。
+        # 注意：W/b 仍是普通列表（外部会整层重绑 actor.W[i]=…，做成视图会静默失效），
+        # 故权重更新用"原地减"而不是缓冲视图。
+        self._mv: dict[str, np.ndarray] = {}
+        self._mv_off: dict[str, np.ndarray] = {}
+        self._mv_shapes: dict[str, list] = {}
+        self._g_flat: Optional[np.ndarray] = None      # 梯度展平缓冲（复用）
+        self._tmp_a: Optional[np.ndarray] = None       # 临时缓冲（复用，免每步分配）
+        self._tmp_b: Optional[np.ndarray] = None
+        # 复用缓冲不是可重入的：训练在 ThreadPoolExecutor 里跑，采集侧也可能有
+        # 并行 worker。单线程下这把锁的开销可忽略（~0.1µs/次 vs 30µs/次），
+        # 但避免了并发 step 互相踩缓冲（旧实现每次新分配，无此问题）。
+        self._step_lock = threading.Lock()
         # Layer Normalization 参数（每隐藏层一对 gamma/beta）
         self.ln_gamma: list[np.ndarray] = []
         self.ln_beta: list[np.ndarray] = []
@@ -134,10 +147,6 @@ class MLP:
             bb = np.zeros(dims[i + 1], dtype=float)
             self.W.append(w)
             self.b.append(bb)
-            self._m_w.append(np.zeros_like(w))
-            self._v_w.append(np.zeros_like(w))
-            self._m_b.append(np.zeros_like(bb))
-            self._v_b.append(np.zeros_like(bb))
             # 输出层不做 LN（softmax/线性输出保留原始分布）
             if use_ln and i < len(dims) - 2:
                 self.ln_gamma.append(np.ones(dims[i + 1], dtype=float))
@@ -146,6 +155,101 @@ class MLP:
                 self._v_ln_g.append(np.zeros(dims[i + 1], dtype=float))
                 self._m_ln_b.append(np.zeros(dims[i + 1], dtype=float))
                 self._v_ln_b.append(np.zeros(dims[i + 1], dtype=float))
+        # Adam 动量（扁平缓冲的逐层视图；属性 setter 会把值写进缓冲）
+        self._m_w = [np.zeros_like(w) for w in self.W]
+        self._v_w = [np.zeros_like(w) for w in self.W]
+        self._m_b = [np.zeros_like(bb) for bb in self.b]
+        self._v_b = [np.zeros_like(bb) for bb in self.b]
+
+    # ---------- Adam 动量：扁平缓冲 + 视图属性（2026-10 占用专项） ----------
+    def _mv_ensure(self, kind: str, like: list) -> None:
+        """确保扁平动量缓冲存在且与 like（W 或 b）逐层形状一致。
+
+        外部代码可能整层重绑 W[i]（EMA 交换、预训练注入），因此每次 step 前
+        按当前形状校验；形状变化时重建（旧实现在这种情况下会直接广播报错）。
+        """
+        shapes = [x.shape for x in like]
+        buf = self._mv.get(kind)
+        if buf is None or self._mv_shapes.get(kind) != shapes:
+            sizes = [int(x.size) for x in like]
+            total = int(sum(sizes))
+            self._mv[kind] = np.zeros(total, dtype=float)
+            self._mv_off[kind] = np.cumsum([0] + sizes)
+            self._mv_shapes[kind] = shapes
+
+    def _work_buffers(self, total: int) -> None:
+        """确保共享的工作缓冲（梯度展平/临时）容量足够（按需扩容，不复用旧值）。"""
+        if self._g_flat is None or self._g_flat.size < total:
+            self._g_flat = np.empty(total, dtype=float)
+            self._tmp_a = np.empty(total, dtype=float)
+            self._tmp_b = np.empty(total, dtype=float)
+
+    def _mv_list(self, kind: str, like: list) -> list:
+        """返回扁平缓冲的逐层视图列表（改动会写进缓冲）。"""
+        self._mv_ensure(kind, like)
+        buf = self._mv[kind]
+        off = self._mv_off[kind]
+        return [buf[off[i]:off[i + 1]].reshape(sh)
+                for i, sh in enumerate(self._mv_shapes[kind])]
+
+    def _mv_set(self, kind: str, like: list, values: list) -> None:
+        """把逐层数组写入扁平缓冲（供 property setter / 反序列化使用）。"""
+        self._mv_ensure(kind, like)
+        buf = self._mv[kind]
+        off = self._mv_off[kind]
+        for i, v in enumerate(values):
+            buf[off[i]:off[i + 1]] = np.asarray(v, dtype=float).ravel()
+
+    @property
+    def _m_w(self) -> list:
+        return self._mv_list("m_w", self.W)
+
+    @_m_w.setter
+    def _m_w(self, values: list) -> None:
+        self._mv_set("m_w", self.W, values)
+
+    @property
+    def _v_w(self) -> list:
+        return self._mv_list("v_w", self.W)
+
+    @_v_w.setter
+    def _v_w(self, values: list) -> None:
+        self._mv_set("v_w", self.W, values)
+
+    @property
+    def _m_b(self) -> list:
+        return self._mv_list("m_b", self.b)
+
+    @_m_b.setter
+    def _m_b(self, values: list) -> None:
+        self._mv_set("m_b", self.b, values)
+
+    @property
+    def _v_b(self) -> list:
+        return self._mv_list("v_b", self.b)
+
+    @_v_b.setter
+    def _v_b(self, values: list) -> None:
+        self._mv_set("v_b", self.b, values)
+
+    # ---------- 深拷贝/序列化兼容（2026-10 占用专项） ----------
+    def __getstate__(self) -> dict:
+        """pickle/deepcopy 时丢弃不可序列化的成员。
+
+        `_step_lock` 是 threading.Lock，**不可 pickle**；而训练主循环用
+        `copy.deepcopy(agent)` 保存最佳模型快照（drl/agent.py:1510、
+        drl/factor_miner.py:220 等 4 处）——没有这个钩子时 deepcopy 抛
+        `cannot pickle '_thread.lock' object`，被 except 吞掉后**静默失效**：
+        best_agent 永不更新，本轮的模型选择退化成"最后一轮权重"。
+        （实测：一轮训练里该异常出现 6 次。）
+        """
+        st = self.__dict__.copy()
+        st.pop("_step_lock", None)
+        return st
+
+    def __setstate__(self, state: dict) -> None:
+        self.__dict__.update(state)
+        self._step_lock = threading.Lock()      # 副本自带新锁
 
     # ---------- 前向 ----------
     def forward(self, x: np.ndarray, cache_for_backward: bool = True) -> list[np.ndarray]:
@@ -286,28 +390,74 @@ class MLP:
 
     def step(self, gW: list[np.ndarray], gb: list[np.ndarray], t: int,
              g_ln_gamma: Optional[list] = None, g_ln_beta: Optional[list] = None) -> None:
-        """Adam 更新，t = 当前步数（bias correction 用）。
+        """Adam 更新（线程安全外壳：复用缓冲需互斥，见 _step_lock）。
 
         P4-B3：use_ln=True 时同时用 Adam 更新 LN 的 gamma/beta（此前从不更新）。
         P4-E1：t=0 时 b1_t/b2_t=1 → 偏置修正除零，m/v 初始为 0 产生 NaN 并
         永久污染权重与动量（实测 step 后 W 非有限）。与 _t 属性同款钳制。
         """
+        with self._step_lock:
+            self._step_impl(gW, gb, t, g_ln_gamma, g_ln_beta)
+
+    def _step_impl(self, gW: list[np.ndarray], gb: list[np.ndarray], t: int,
+                   g_ln_gamma: Optional[list] = None,
+                   g_ln_beta: Optional[list] = None) -> None:
         t = max(1, int(t))
         b1, b2, eps = 0.9, 0.999, 1e-8
         b1_t = b1 ** t
         b2_t = b2 ** t
-        for i in range(len(self.W)):
-            self._m_w[i] = b1 * self._m_w[i] + (1 - b1) * gW[i]
-            self._v_w[i] = b2 * self._v_w[i] + (1 - b2) * (gW[i] ** 2)
-            self._m_b[i] = b1 * self._m_b[i] + (1 - b1) * gb[i]
-            self._v_b[i] = b2 * self._v_b[i] + (1 - b2) * (gb[i] ** 2)
-            mh = self._m_w[i] / (1 - b1_t)
-            vh = self._v_w[i] / (1 - b2_t)
-            self.W[i] -= self.lr * mh / (np.sqrt(vh) + eps)
-            mh_b = self._m_b[i] / (1 - b1_t)
-            vh_b = self._v_b[i] / (1 - b2_t)
-            self.b[i] -= self.lr * mh_b / (np.sqrt(vh_b) + eps)
-        # LN 参数 Adam 更新（P4-B3）
+        # 2026-10 占用专项：扁平化 Adam。逐层小数组（13×32…）的 numpy 调用开销
+        # 完全主导（旧实现每步 ~96 次 numpy 调用 / 58µs），改为：把梯度展平进
+        # 复用缓冲 → 整块算 Adam → 再用切片**原地减**回各层。
+        # 逐元素的表达式树与旧实现保持一一对应（乘除结合顺序不变），故结果逐位一致
+        # （.optim/verify_nnet_step_flat.py：6 组结构 + 序列化往返，max|Δ|=0）。
+        self._mv_ensure("m_w", self.W)
+        self._mv_ensure("v_w", self.W)
+        self._mv_ensure("m_b", self.b)
+        self._mv_ensure("v_b", self.b)
+        n_w = int(self._mv["m_w"].size)
+        n_b = int(self._mv["m_b"].size)
+        self._work_buffers(n_w + n_b)
+        gbuf = self._g_flat
+        tmp_a = self._tmp_a
+        tmp_b = self._tmp_b
+        off_w = self._mv_off["m_w"]
+        off_b = self._mv_off["m_b"]
+        mw, vw = self._mv["m_w"], self._mv["v_w"]
+        mb, vb = self._mv["m_b"], self._mv["v_b"]
+        # ---- 权重段 ----
+        for i, g in enumerate(gW):
+            gbuf[off_w[i]:off_w[i + 1]] = np.asarray(g, dtype=float).ravel()
+        gw = gbuf[:n_w]
+        mw *= b1
+        mw += (1 - b1) * gw
+        vw *= b2
+        vw += (1 - b2) * (gw ** 2)
+        np.divide(mw, (1 - b1_t), out=tmp_a[:n_w])          # mh
+        tmp_a[:n_w] *= self.lr                              # lr * mh
+        np.divide(vw, (1 - b2_t), out=tmp_b[:n_w])          # vh
+        np.sqrt(tmp_b[:n_w], out=tmp_b[:n_w])
+        tmp_b[:n_w] += eps
+        np.divide(tmp_a[:n_w], tmp_b[:n_w], out=tmp_a[:n_w])
+        for i, w in enumerate(self.W):
+            w -= tmp_a[off_w[i]:off_w[i + 1]].reshape(w.shape)
+        # ---- 偏置段 ----
+        for i, g in enumerate(gb):
+            gbuf[off_b[i]:off_b[i + 1]] = np.asarray(g, dtype=float).ravel()
+        gbb = gbuf[:n_b]
+        mb *= b1
+        mb += (1 - b1) * gbb
+        vb *= b2
+        vb += (1 - b2) * (gbb ** 2)
+        np.divide(mb, (1 - b1_t), out=tmp_a[:n_b])
+        tmp_a[:n_b] *= self.lr
+        np.divide(vb, (1 - b2_t), out=tmp_b[:n_b])
+        np.sqrt(tmp_b[:n_b], out=tmp_b[:n_b])
+        tmp_b[:n_b] += eps
+        np.divide(tmp_a[:n_b], tmp_b[:n_b], out=tmp_a[:n_b])
+        for i, bb in enumerate(self.b):
+            bb -= tmp_a[off_b[i]:off_b[i + 1]].reshape(bb.shape)
+        # LN 参数 Adam 更新（P4-B3；不在训练热路径，保持原逐层实现）
         if self.use_ln and g_ln_gamma is not None:
             for j in range(len(self.ln_gamma)):
                 gg = g_ln_gamma[j]

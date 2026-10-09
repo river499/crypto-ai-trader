@@ -14,6 +14,7 @@
 import copy
 import json
 import logging
+import math
 import os
 import random
 import time
@@ -204,19 +205,87 @@ def _clip_grad_norm(gW: list, gb: list, max_norm: float) -> tuple[list, list]:
 
     Actor 此前无任何梯度裁剪，极端奖励下策略一步可能过冲；PPO 标配
     全局范数裁剪（SB3 clip_range_vf≈0.5-1.0 的同款思想）。
+
+    2026-10 占用优化（语义/数值逐位不变，1.87M 次/轮的调用量下省 Python 层调度）：
+    - `np.sum(np.square(g))` → `np.square(g).sum()`：同一个 square ufunc + 同一个
+      add.reduce 归约内核，只是省掉 np.sum→np.add.reduce 的包装层。
+    - `float(np.sqrt(total_sq))` → `math.sqrt(total_sq)`：IEEE-754 要求 sqrt 正确
+      舍入，两者对同一 float64 输入逐位相同，省一次 ufunc 调度。
+    - max_norm<=0 仍直接返回**原对象**（不拷贝）；仅当真的裁剪时才构造缩放副本。
+    等价性对照：.optim/verify_agent_perf_identical.py（含 norm==max_norm 边界、
+    极小范数、max_norm=0/负、空梯度等）。
     """
     if max_norm is None or max_norm <= 0:
         return gW, gb
     total_sq = 0.0
     for g in gW:
-        total_sq += float(np.sum(np.square(g)))
+        total_sq += float(np.square(g).sum())
     for g in gb:
-        total_sq += float(np.sum(np.square(g)))
-    norm = float(np.sqrt(total_sq))
+        total_sq += float(np.square(g).sum())
+    norm = math.sqrt(total_sq)
     if norm > max_norm and norm > 1e-12:
         scale = max_norm / norm
         return [g * scale for g in gW], [b * scale for b in gb]
     return gW, gb
+
+
+# GAE 反向折扣扫描的分块长度上限：c<1 时幂缩放前缀和的中间量 c^{-(n-1)} 随块长
+# 指数增长（c=0.9405 时 n≈11500 逼近 float64 上限），块长按 c 的实际衰减率收紧。
+_GAE_SCAN_CHUNK = 8192
+
+
+def _discounted_reverse_scan(delta: np.ndarray, c: float) -> np.ndarray:
+    """反向折扣递推 y_t = delta_t + c·y_{t+1}（y_T=0）的向量化实现。
+
+    闭式（把序列倒过来，j ↔ t=n-1-j）：
+        y_rev_j = c^j · Σ_{l≤j} delta_rev_l · c^{-l}
+    即"幂缩放前缀和"：先逐元素除以 c^l、cumsum、再乘回 c^j。
+    - 单元素层（delta_t）逐位相同：delta 由调用方按旧实现同序算出。
+    - cumsum 是顺序累加（前缀和不允许重排，实测与 Python 顺序累加逐位一致）。
+    - 与旧逐元素递推的差异只来自幂因子与乘/除的舍入，实测相对误差 ~3e-16
+      （.optim/verify_agent_perf_identical.py 对旧实现逐元素对照并报告 max|Δ|）。
+
+    c<1 时 c^{-l} 随 l 指数增大，超长序列会溢出 → 以块为单位：块内幂缩放前缀和，
+    块间用标量进位（进位乘 c^块长，天然衰减、不放大误差）。c=0 时 y_t=delta_t。
+    """
+    n = delta.shape[0]
+    if c == 0.0:
+        return delta.copy()
+    chunk = _GAE_SCAN_CHUNK
+    if c < 1.0:
+        # c^{-l} 不溢出条件：l·(-ln c) < 709（float64 最大指数）
+        chunk = max(1, min(chunk, int(700.0 / -math.log(c))))
+    out = np.empty(n)
+    carry = 0.0
+    for s in range(0, n, chunk):                 # s 为逆序下标（t 由后向前）
+        e = min(s + chunk, n)
+        m = e - s
+        blk = np.ascontiguousarray(delta[n - e:n - s][::-1])
+        p = np.power(c, np.arange(m, dtype=float))          # c^0..c^{m-1}
+        loc = np.cumsum(blk / p)
+        loc *= p                                            # 块内扫描（初态 0）
+        if carry != 0.0:
+            loc += carry * np.power(c, np.arange(1, m + 1, dtype=float))
+        carry = float(loc[-1])
+        out[n - e:n - s] = loc[::-1]                        # 逆序写回
+    return out
+
+
+def _gae_segment(rewards: np.ndarray, values: np.ndarray,
+                 gamma: float, c: float) -> np.ndarray:
+    """单段 GAE：delta_t = r_t + γ·v_{t+1} − v_t（段末 next_val=0），再做反向扫描。
+
+    delta 的逐元素运算顺序与旧逐元素实现完全一致（`r + γ·next − v`，段末
+    next=0.0），故 delta 本身逐位相同；差异只来自反向递推的向量化。
+    """
+    n = rewards.shape[0]
+    if n == 0:
+        return rewards.copy()
+    nxt = np.empty(n)
+    nxt[:-1] = values[1:]
+    nxt[-1] = 0.0                     # 段末 next_val=0（与旧实现 `t+1 < end` 同口径）
+    delta = rewards + gamma * nxt - values
+    return _discounted_reverse_scan(delta, c)
 
 
 class ACAgent:
@@ -349,14 +418,40 @@ class ACAgent:
         杜绝 argmax=首动作的重复选择浪费步数）。logp 按掩码后的分布计算，
         exp(logp) 与采样概率严格一致（重要性采样比率不失真）。
         ε 混合同样只在合法动作集上做（不会把非法动作的概率加回来）。
+
+        2026-10 占用优化（1.92M 次/轮的热路径，语义/随机数序列逐位不变）：
+        - 无掩码且不启用 ε（训练默认路径）走快路径：不物化 proba/valid 数组
+          （省 np.exp 的中间数组 + 无用的 np.ones_like），直接把 log 概率顺序
+          累加成 CDF 并找首个 ≥ u 的下标。
+        - 快路径的 exp 用 math.exp：与 np.exp 同机同 libm 逐位一致
+          （.optim/verify_agent_perf_identical.py：163 万样本含极端区间 0 差异；
+          与 nnet 的 _softmax_1row/_log_softmax_1row 快路径同款约定）。
+        - searchsorted(cumsum(p), u, "left") ≡ 首个前缀和 ≥ u 的下标（全部前缀和
+          都 < u 时取末位，与原 `min(action, len-1)` 兜底同解）；np.cumsum 是顺序
+          累加，与 Python 顺序累加逐位一致（3000 组随机 n=2..16 全等）。
+        - 每步仍恰好消耗 1 个 rng.random()（次数与顺序不变），掩码/ε 路径的
+          numpy 运算序列也与旧实现完全一致。
         """
         rng = rng or self._rng
         # P2：collect 路径前向不写 _ln_cache（多线程并行收集时共享 MLP 的
         # 缓存写入竞态是潜在地雷；backward 需要的是 train_batch 内前向的缓存）
         logp_all = self.actor.predict_log_proba(state.reshape(1, -1),
                                                 cache_for_backward=False)[0]
+        eps = float(self.epsilon) if use_epsilon else 0.0
+        if mask is None and eps <= 0.0:
+            # 快路径：纯 softmax 采样（无掩码、无 ε 混合）——直接由 log 概率
+            # 顺序累加 CDF，省掉 proba/valid 的物化与 numpy 调度。
+            u = rng.random()
+            cdf = 0.0
+            action = len(logp_all) - 1
+            for i, lg in enumerate(logp_all.tolist()):
+                cdf += math.exp(lg)   # exp(logp)=proba，且 logp<=0（log_softmax 输出）
+                if cdf >= u:
+                    action = i
+                    break
+            return action, float(logp_all[action])
         proba = np.exp(logp_all)  # 从 log_softmax 恢复概率（exp 无下溢，因为 logp >= -inf）
-        valid = np.ones_like(proba, dtype=bool)
+        valid = None
         if mask is not None:
             valid = np.zeros_like(proba, dtype=bool)
             valid[np.asarray(mask, dtype=int)] = True
@@ -375,12 +470,17 @@ class ACAgent:
             # 其 logp 不受影响；用 errstate 压掉无害告警。
             with np.errstate(divide="ignore"):
                 logp_all = np.log(proba)
-        eps = float(self.epsilon) if use_epsilon else 0.0
         if eps > 0:
             # ε-greedy 混合（合法动作上的均匀分布）。用 errstate 压掉
             # "非合法动作概率仍为 0 → log -inf" 的无害告警。
-            uniform = valid.astype(float)
-            uniform /= max(uniform.sum(), 1e-12)
+            if valid is None:
+                # 无掩码：合法集=全集，均匀分布。np.full(n, 1/n) 与旧写法
+                # ones.astype(float)/ones.sum() 的逐元素结果逐位相同
+                # （ones 求和恰为 n，除法得 fl(1/n)）。
+                uniform = np.full(len(proba), 1.0 / len(proba))
+            else:
+                uniform = valid.astype(float)
+                uniform /= max(uniform.sum(), 1e-12)
             proba = (1.0 - eps) * proba + eps * uniform
             total = float(proba.sum())
             if total > 0 and np.isfinite(total):
@@ -393,9 +493,16 @@ class ACAgent:
         # 位级一致验证见 .optim/verify_sdrl_e1_choice.py（2000 步
         # action/logp 全等 + rng 尾序列一致）。采样热路径 94k 步/回合
         # 省 numpy choice 调度（~7µs/步 → ~2µs）。
+        # 2026-10：掩码/ε 路径的 cumsum+searchsorted 同样换成顺序累加
+        # （CDF 语义与位级结果不变，只是省掉两次 numpy 调度）。
         u = rng.random()
-        action = int(np.searchsorted(np.cumsum(proba), u, side="left"))
-        action = min(action, len(proba) - 1)  # 浮点累计误差防御
+        cdf = 0.0
+        action = len(proba) - 1
+        for i, p in enumerate(proba.tolist()):
+            cdf += p
+            if cdf >= u:
+                action = i
+                break
         logp = float(logp_all[action])
         return action, logp
 
@@ -472,36 +579,32 @@ class ACAgent:
         segment_lengths: 拼接批次中各 episode 的步数（P2-8）。多条轨迹拼接批量
         训练时，若把整批当单条轨迹算 GAE，末步 next_val 会取下一 episode 首状态、
         gae 跨轨迹串扰（末段优势被污染）——按段独立计算：段末 next_val=0、gae 归零。
+
+        2026-10 占用优化：逐元素 Python 循环（T 个元素 × 6 次 numpy 标量索引，
+        实测 ~13ms/次）改为向量化——delta 一次算完（bincount 级 O(T)），反向折扣
+        递推用"幂缩放前缀和"闭式求解（见 _discounted_reverse_scan），总差异
+        ≤ 数 ulp（相对 ~3e-16）。分段语义（段末 next_val=0、gae 归零、段长之和
+        不足 T 时余下按一段）逐条保留。segment_lengths 约定为非负整数步数。
         """
+        rewards = np.asarray(rewards, dtype=float)
+        values = np.asarray(values, dtype=float)
         T = len(rewards)
         advantages = np.zeros(T)
+        c = self.gamma * lam
         if segment_lengths:
             start = 0
             for seg_len in segment_lengths:
                 end = min(start + seg_len, T)
                 if end > start:
-                    gae = 0.0
-                    for t in range(end - 1, start - 1, -1):
-                        next_val = values[t + 1] if t + 1 < end else 0.0
-                        delta = rewards[t] + self.gamma * next_val - values[t]
-                        gae = delta + self.gamma * lam * gae
-                        advantages[t] = gae
+                    advantages[start:end] = _gae_segment(
+                        rewards[start:end], values[start:end], self.gamma, c)
                 start = end
             # 防御：段长之和不足 T 时把余下部分按一段处理（正常路径不会发生）
             if start < T:
-                gae = 0.0
-                for t in range(T - 1, start - 1, -1):
-                    next_val = values[t + 1] if t + 1 < T else 0.0
-                    delta = rewards[t] + self.gamma * next_val - values[t]
-                    gae = delta + self.gamma * lam * gae
-                    advantages[t] = gae
+                advantages[start:T] = _gae_segment(
+                    rewards[start:T], values[start:T], self.gamma, c)
         else:
-            gae = 0.0
-            for t in range(T - 1, -1, -1):
-                next_val = values[t + 1] if t + 1 < T else 0.0
-                delta = rewards[t] + self.gamma * next_val - values[t]
-                gae = delta + self.gamma * lam * gae
-                advantages[t] = gae
+            advantages[:] = _gae_segment(rewards, values, self.gamma, c)
         returns = advantages + values  # G_t 估计
         return advantages, returns
 
