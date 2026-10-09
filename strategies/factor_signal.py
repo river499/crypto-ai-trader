@@ -262,6 +262,19 @@ class FactorSignalStrategy(Strategy):
                 return Signal(symbol, "sell", 1.0, strategy=self.name, reason=f"超买离场(f={f:.2f})")
             return None
 
+        if position < 0:
+            # ---- 空头持仓（contract_short 已开空）：f 转正即平空回补 ----
+            # 空头止损：价格上涨超过阈值 → 强制平空（与多头止损镜像）
+            if self._entry and price > self._entry * (1 + p["stop_loss_pct"]):
+                return Signal(symbol, "buy", 1.0, strategy=self.name,
+                              reason=f"空头止损 {((price - self._entry) / self._entry):.2%}")
+            if mode == "zhold":
+                if f >= 0.0 and self._bars_held >= min_hold:
+                    return Signal(symbol, "buy", 1.0, strategy=self.name,
+                                  reason=f"z符号转正平空(f={f:.2f})")
+                return None
+            return None
+
         if position > 0:
             return None
 
@@ -271,6 +284,11 @@ class FactorSignalStrategy(Strategy):
             if f > 0.0:
                 return Signal(symbol, "buy", p["size_pct"], strategy=self.name,
                               reason=f"z符号转正入场(f={f:.2f})")
+            # 做空（contract_short 配置开启时）：z<0 且空仓 → 开空（负仓位）。
+            # 信号同 buy 反向；撮合层按 contract_short 开关决定是否接受负仓位。
+            if f < 0.0:
+                return Signal(symbol, "sell", p["size_pct"], strategy=self.name,
+                              reason=f"z符号转负开空(f={f:.2f})")
         elif mode == "trend":
             if f > p["buy_threshold"]:
                 return Signal(symbol, "buy", p["size_pct"], strategy=self.name,

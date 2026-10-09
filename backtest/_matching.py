@@ -94,68 +94,126 @@ def _execute_fill(cfg, sig: Signal, fill_price: float, symbol: str,
     filled = False
     trade_for_progress: Optional[dict] = None
     fee_rate = _order_fee_rate(cfg, sig)
-    if sig.side == "buy" and cash > 0:
-        if sig.qty:
-            qty = sig.qty
-        else:
-            # 2026-10 杠杆支持：leverage>1 时按现金×size_pct×leverage 计算名义
-            # 仓位（研究口径，等比例放大持仓与盈亏；liquidation 建模待实盘）。
-            lev = float(getattr(cfg, "leverage", 1.0) or 1.0)
-            qty = cash * sig.size_pct * lev / fill_price
-        # 流动性约束：成交量参与率（participation_rate=0 时不限制，保持旧行为）
-        participation = getattr(cfg, "participation_rate", 0.0) or 0.0
-        if participation > 0 and bar_volume > 0:
-            qty = min(qty, bar_volume * participation)
-        lev = float(getattr(cfg, "leverage", 1.0) or 1.0)
-        if lev <= 1.0:
-            # 现货（无杠杆）：买入量受现金余额约束（全额支付）
-            qty = min(qty, cash / (fill_price * (1 + fee_rate)))
-        # 杠杆（lev>1）：跳过现金上限＝允许现金负债（借入买入，研究口径）。
-        # equity=cash+position×price 恒等于 初始现金+P&L，最终权益仍正确；
-        # 保证金追缴/爆仓建模属实盘核算，见 engine/ 合约改造。
-        if qty > 0:
+    short_ok = bool(getattr(cfg, "contract_short", False))
+    if sig.side == "buy":
+        # ---- 买入 / 平空（contract_short 时 position<0 的 buy 是回补空头） ----
+        if short_ok and position < 0:
+            # 平空：买入 qty 回补，FIFO 反向摊销（空头 lots 存 (qty, price, i)）
+            qty = sig.qty if sig.qty else abs(position)
+            qty = min(qty, abs(position))
             cost = qty * fill_price
             fee = cost * fee_rate
             cash -= cost + fee
             position += qty
-            lots.append((qty, fill_price, max(entry_i, 0)))
+            # 空头 lots 摊销（开空时 cash 收 proceeds 存入 lots 的价差）
+            remaining = qty
+            cost_basis = 0.0
+            first_entry_i = -1
+            while remaining > 1e-12 and lots:
+                lot_qty, lot_price, lot_entry_i = lots[0]
+                take = min(lot_qty, remaining)
+                cost_basis += take * lot_price
+                if first_entry_i < 0:
+                    first_entry_i = lot_entry_i
+                remaining -= take
+                if take >= lot_qty - 1e-12:
+                    lots.pop(0)
+                else:
+                    lots[0] = (lot_qty - take, lot_price, lot_entry_i)
+            pnl = cost_basis - qty * fill_price - fee  # 空头盈亏：卖价-买回价
             if stats is not None:
                 stats["traded_notional"] += qty * fill_price
                 stats["total_fees"] += fee
             filled = True
-            if record_buy_trade:
-                trade_for_progress = {
-                    "ts": ts, "symbol": symbol, "side": "buy",
-                    "price": round(fill_price, 6), "qty": round(qty, 8),
-                    "fee": round(fee, 6), "pnl": 0.0, "reason": sig.reason,
-                    "entry_i": max(entry_i, 0),
-                    # C-① 滑点统计：不利幅度（正=不利）：买入太贵
-                    "slippage": round((fill_price - ref_price) / ref_price, 6)
-                    if ref_price else None,
-                }
-    elif sig.side == "sell" and position > 0:
-        qty = sig.qty if sig.qty else position
-        qty = min(qty, position)
-        proceeds = qty * fill_price
-        fee = proceeds * fee_rate
-        # FIFO 摊销持仓成本（分批建仓的成本序列），同时摊销建仓K线序号
-        remaining = qty
-        cost_basis = 0.0
-        first_entry_i = -1
-        while remaining > 1e-12 and lots:
-            lot_qty, lot_price, lot_entry_i = lots[0]
-            take = min(lot_qty, remaining)
-            cost_basis += take * lot_price
-            if first_entry_i < 0:
-                first_entry_i = lot_entry_i
-            remaining -= take
-            if take >= lot_qty - 1e-12:
-                lots.pop(0)
+            # 平空是平仓语义（同 sell），必须记录（既有 sell 分支在 231 行 append；
+            # buy 分支仅现货买入由调用方按 record_buy_trade 记录，平空不走该路径）
+            trade_for_progress = {
+                "ts": ts, "symbol": symbol, "side": "buy", "price": round(fill_price, 6),
+                "qty": round(qty, 8), "fee": round(fee, 6), "pnl": round(pnl, 6),
+                "reason": sig.reason, "entry_i": first_entry_i if first_entry_i >= 0 else max(entry_i, 0),
+                "exit_i": max(exit_i, 0),
+                "slippage": round((fill_price - ref_price) / ref_price, 6) if ref_price else None,
+            }
+            trades.append(trade_for_progress)
+        elif cash > 0:
+            if sig.qty:
+                qty = sig.qty
             else:
-                lots[0] = (lot_qty - take, lot_price, lot_entry_i)
-        pnl = qty * fill_price - cost_basis - fee
-        cash += proceeds - fee
-        position -= qty
+                # 2026-10 杠杆支持：leverage>1 时按现金×size_pct×leverage 计算名义
+                # 仓位（研究口径，等比例放大持仓与盈亏；liquidation 建模待实盘）。
+                lev = float(getattr(cfg, "leverage", 1.0) or 1.0)
+                qty = cash * sig.size_pct * lev / fill_price
+            # 流动性约束：成交量参与率（participation_rate=0 时不限制，保持旧行为）
+            participation = getattr(cfg, "participation_rate", 0.0) or 0.0
+            if participation > 0 and bar_volume > 0:
+                qty = min(qty, bar_volume * participation)
+            lev = float(getattr(cfg, "leverage", 1.0) or 1.0)
+            if lev <= 1.0:
+                # 现货（无杠杆）：买入量受现金余额约束（全额支付）
+                qty = min(qty, cash / (fill_price * (1 + fee_rate)))
+            # 杠杆（lev>1）：跳过现金上限＝允许现金负债（借入买入，研究口径）。
+            # equity=cash+position×price 恒等于 初始现金+P&L，最终权益仍正确；
+            # 保证金追缴/爆仓建模属实盘核算，见 engine/ 合约改造。
+            if qty > 0:
+                cost = qty * fill_price
+                fee = cost * fee_rate
+                cash -= cost + fee
+                position += qty
+                lots.append((qty, fill_price, max(entry_i, 0)))
+                if stats is not None:
+                    stats["traded_notional"] += qty * fill_price
+                    stats["total_fees"] += fee
+                filled = True
+                if record_buy_trade:
+                    trade_for_progress = {
+                        "ts": ts, "symbol": symbol, "side": "buy",
+                        "price": round(fill_price, 6), "qty": round(qty, 8),
+                        "fee": round(fee, 6), "pnl": 0.0, "reason": sig.reason,
+                        "entry_i": max(entry_i, 0),
+                        # C-① 滑点统计：不利幅度（正=不利）：买入太贵
+                        "slippage": round((fill_price - ref_price) / ref_price, 6)
+                        if ref_price else None,
+                    }
+    elif sig.side == "sell" and (position > 0 or (short_ok and position == 0)):
+        # ---- 平多 / 开空（contract_short 时 position==0 的 sell 是开空） ----
+        if position > 0:
+            # 平多：卖出现有持仓（FIFO 摊销）
+            qty = sig.qty if sig.qty else position
+            qty = min(qty, position)
+            proceeds = qty * fill_price
+            fee = proceeds * fee_rate
+            remaining = qty
+            cost_basis = 0.0
+            first_entry_i = -1
+            while remaining > 1e-12 and lots:
+                lot_qty, lot_price, lot_entry_i = lots[0]
+                take = min(lot_qty, remaining)
+                cost_basis += take * lot_price
+                if first_entry_i < 0:
+                    first_entry_i = lot_entry_i
+                remaining -= take
+                if take >= lot_qty - 1e-12:
+                    lots.pop(0)
+                else:
+                    lots[0] = (lot_qty - take, lot_price, lot_entry_i)
+            pnl = qty * fill_price - cost_basis - fee
+            cash += proceeds - fee
+            position -= qty
+        else:
+            # 开空：position==0 时卖出开空（contract_short 开关启用）
+            lev = float(getattr(cfg, "leverage", 1.0) or 1.0)
+            qty = sig.qty if sig.qty else (cash * sig.size_pct * lev / fill_price)
+            participation = getattr(cfg, "participation_rate", 0.0) or 0.0
+            if participation > 0 and bar_volume > 0:
+                qty = min(qty, bar_volume * participation)
+            proceeds = qty * fill_price
+            fee = proceeds * fee_rate
+            cash += proceeds - fee  # 卖出收现金（保证金）
+            position -= qty        # 负仓位 = 空头
+            lots.append((qty, fill_price, max(entry_i, 0)))  # 空头 lots
+            pnl = 0.0
+            cost_basis = 0.0
+            first_entry_i = max(entry_i, 0)
         if stats is not None:
             stats["traded_notional"] += qty * fill_price
             stats["total_fees"] += fee

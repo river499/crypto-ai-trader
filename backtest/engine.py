@@ -66,6 +66,11 @@ class BacktestConfig:
     # 按 cash×size_pct×leverage 计算（研究口径：等比例放大净收益占比，不建模
     # 保证金追缴/爆仓——实盘合约需在交易内核单独实现，见 engine/ 合约改造）。
     leverage: float = 1.0
+    # 2026-10 合约做空：True 时 position==0 的 sell 信号开空（负仓位）、
+    # position<0 的 buy 信号平空（FIFO 反向摊销）。默认 False 保持现货语义
+    # （sell=平多、position 恒 ≥0）。equity=cash+position×price 对负仓位天然
+    # 正确（价格涨空头亏，自动扣 equity）。
+    contract_short: bool = False
 
 
 @research_scope
