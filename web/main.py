@@ -84,8 +84,12 @@ class AuthMiddleware(BaseHTTPMiddleware):
             response.set_cookie(TOKEN_COOKIE, API_TOKEN, path="/", samesite="lax", httponly=False)
             return response
         if path.startswith("/api/") and path.rstrip("/") != "/api/health":
-            # 恒定时间比较（防时序侧信道）；header 缺失时直接拒绝
-            if not hmac.compare_digest(request.headers.get("X-API-Token", ""), API_TOKEN):
+            # 恒定时间比较（防时序侧信道）；header 缺失时直接拒绝。
+            # 按**字节**比较：compare_digest 只接受纯 ASCII 的 str，客户端若发来
+            # 原始 UTF-8 字节（curl -H 'X-API-Token: 中文'，Starlette 按 latin-1 解码）
+            # 会抛 TypeError → 未授权请求变成 500 + 日志堆栈，而不是干净的 401。
+            _tok = request.headers.get("X-API-Token", "").encode("utf-8", "ignore")
+            if not hmac.compare_digest(_tok, API_TOKEN.encode("utf-8")):
                 return JSONResponse(status_code=401, content={"detail": "未授权：缺少或错误的 X-API-Token"})
         response = await call_next(request)
         # 下发给同源前端（页面加载后即可读到）

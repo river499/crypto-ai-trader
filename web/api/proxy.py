@@ -4,6 +4,7 @@
 设置仅影响本软件出站请求（settings.resolved_proxy 被数据层/交易所/通知复用），
 不影响系统其他程序。设置持久化到 data/proxy_config.json（重启自动恢复）。
 """
+import asyncio
 import json
 import logging
 import socket
@@ -99,7 +100,9 @@ async def set_proxy(body: ProxyConfigIn) -> dict:
         raise HTTPException(status_code=400, detail=reason)
     settings.proxy_url = url
     settings.reset_proxy_cache()
-    resolved = settings.resolved_proxy or ""
+    # reset 之后必须重新探测，而探测是阻塞 socket（不通的代理实测 ~1.2s）：
+    # 放线程池，别冻结事件循环（get_proxy 的活性复检同一口径）
+    resolved = await asyncio.to_thread(lambda: settings.resolved_proxy or "")
     if not resolved and url:
         log.warning("[proxy] 配置的代理 %s 不可达（回退自动探测）", url)
     _persist(url)
@@ -178,7 +181,8 @@ async def select_proxy_node(body: ProxySelectIn) -> dict:
     settings.proxy_url = url
     settings.reset_proxy_cache()
     _persist(url)
-    resolved = settings.resolved_proxy or ""
+    # 同 set_proxy：reset 后的重新探测是阻塞 socket，放线程池
+    resolved = await asyncio.to_thread(lambda: settings.resolved_proxy or "")
     return {"ok": True, "proxy_url": url,
             "resolved_proxy": resolved,
             "unreachable": bool(url and not resolved),

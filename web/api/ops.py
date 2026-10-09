@@ -19,9 +19,13 @@ from web.deps import get_db, get_engine
 
 router = APIRouter(prefix="/api/ops", tags=["ops"])
 
+# 日志/库大小保持相对 CWD：运行时配置本身就是相对的（LOG_DIR=./data/logs、
+# DATABASE_URL=..././data/trader.db），即"文件真实在哪"取决于启动目录，照实上报才对。
 _DATA_DIR = Path("data")
 _LOGS_DIR = _DATA_DIR / "logs"
-_MANIFEST = Path("web") / "static" / "build_manifest.json"
+# 但前端构建清单是源码树里的固定产物，与 CWD 无关：曾写 Path("web")/...（相对 CWD），
+# 从非项目根目录启动时 overview 报 manifest_exists=false、前端版本凭空消失。
+_MANIFEST = Path(__file__).resolve().parents[2] / "web" / "static" / "build_manifest.json"
 
 
 def _frontend_version() -> dict:

@@ -77,16 +77,48 @@ SUPPORTED = list(_BASES.keys())
 
 
 _client: Optional[httpx.AsyncClient] = None
+# 建 _client 时实际生效的代理：代理配置变化（网页改代理 → reset_proxy_cache）后
+# 必须重建客户端，否则行情请求会一直走旧代理/直连直到进程重启
+_client_proxy: Optional[str] = None
 _client_lock = threading.Lock()
+# 被替换掉的客户端在事件循环上关闭，避免连接池泄漏（强引用防任务被 GC 回收）
+_retire_tasks: set = set()
+
+
+def _retire_client(old: httpx.AsyncClient) -> None:
+    """关闭被替换的客户端（本函数为同步接口，只能把 aclose 调度到事件循环）。"""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:  # 无运行中循环（非请求路径）：交给对象回收
+        return
+    task = loop.create_task(old.aclose())
+    _retire_tasks.add(task)
+    task.add_done_callback(_on_retired)
+
+
+def _on_retired(task) -> None:
+    """关闭任务结束：移除强引用并取走异常（防 "exception was never retrieved" 噪音）。"""
+    _retire_tasks.discard(task)
+    if not task.cancelled():
+        task.exception()
 
 
 def _get_client() -> httpx.AsyncClient:
-    """进程内复用 AsyncClient（TCP+TLS 握手复用）；代理配置变化时惰性重建。"""
-    global _client
+    """进程内复用 AsyncClient（TCP+TLS 握手复用）；代理配置变化时惰性重建。
+
+    注意：本函数读 settings.resolved_proxy，而该属性在**缓存失效后**是阻塞 socket
+    探测。调用方（_fetch_json，协程）必须先用 asyncio.to_thread 预热缓存，
+    保证这里只读缓存值（O(1)），不会在事件循环上探测。
+    """
+    global _client, _client_proxy
     with _client_lock:
-        if _client is None or _client.is_closed:
-            proxy = settings.resolved_proxy or None
+        proxy = settings.resolved_proxy or None
+        if _client is None or _client.is_closed or proxy != _client_proxy:
+            old = _client
             _client = httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=8.0), proxy=proxy)
+            _client_proxy = proxy
+            if old is not None and not old.is_closed:
+                _retire_client(old)
         return _client
 
 
@@ -97,9 +129,10 @@ async def close_client() -> None:
     锁内只做取出与置 None（不跨 await 持锁），aclose 在锁外执行——
     避免 shutdown 时阻塞等待锁的请求线程。
     """
-    global _client
+    global _client, _client_proxy
     with _client_lock:
         c, _client = _client, None
+        _client_proxy = None
     if c is not None:
         try:
             await c.aclose()
@@ -115,6 +148,9 @@ async def _fetch_json(url: str, params: Optional[dict] = None) -> Any:
     """
     for attempt in range(3):
         try:
+            # 代理探测（settings.resolved_proxy 缓存失效后是阻塞 socket）先在线程池里
+            # 走完，随后的 _get_client() 只读缓存值 —— 避免在事件循环上探测代理
+            await asyncio.to_thread(lambda: settings.resolved_proxy)
             client = _get_client()
             r = await client.get(url, params=params)
             if r.status_code in (429,) or r.status_code >= 500:

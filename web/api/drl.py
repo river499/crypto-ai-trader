@@ -49,6 +49,12 @@ def _model_path(name: str) -> Path:
     return p
 
 
+def _read_model_json(path: Path) -> dict:
+    """同步读取模型 JSON（供 asyncio.to_thread 调用，勿直接在协程里调用）。"""
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
 class TrainIn(BaseModel):
     data_source: str = "demo"
     csv_path: str = ""
@@ -281,11 +287,14 @@ async def _load_df(body: TrainIn):
     """按数据源加载 OHLCV DataFrame（async：exchange 源直接 await，避免在事件循环中嵌套 asyncio.run）。"""
     from backtest.data_loader import generate_demo, load_csv, load_klines_cached
     if body.data_source == "demo":
-        return generate_demo(n=body.limit, timeframe=body.timeframe)
+        # 合成 K 线 + DataFrame 构造是同步 pandas 计算：放线程池
+        # （/mine-factor 直接在本协程里调用本函数，同步版会占住事件循环）
+        return await asyncio.to_thread(generate_demo, n=body.limit, timeframe=body.timeframe)
     if body.data_source == "csv":
         if not body.csv_path:
             raise HTTPException(status_code=400, detail="CSV 数据源需要 csv_path")
-        return load_csv(str(resolve_data_path(body.csv_path)))
+        # CSV 文件读取 + pandas 解析（大文件实测数百 ms）同样放线程池
+        return await asyncio.to_thread(load_csv, str(resolve_data_path(body.csv_path)))
     if body.data_source == "exchange":
         return await load_klines_cached(body.exchange, body.symbol,
                                         body.timeframe, limit=body.limit)
@@ -661,8 +670,9 @@ async def model_detail(name: str):
     if not path.exists():
         raise HTTPException(status_code=404, detail=f"模型 {name} 不存在")
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        # 模型文件可达数 MB（实测 factor_miner.json 2.2MB），读取+解析放线程池：
+        # 直接在协程里 open/json.load 会占住事件循环（实测单次 ~42ms 全停摆）
+        data = await asyncio.to_thread(_read_model_json, path)
         actor_dims = data.get("actor", {}).get("dims", [])
         return {
             "name": name, "path": str(path),
@@ -691,8 +701,7 @@ async def use_model(name: str, engine=Depends(get_engine), db=Depends(get_db)):
         from strategies.rl_adaptive import RLAdaptiveStrategy
         from strategies import register_dynamic
         from drl.pine_export import export_pine_from_model
-        with open(path, "r", encoding="utf-8") as f:
-            _data = json.load(f)
+        _data = await asyncio.to_thread(_read_model_json, path)
         # 做空档模型：执行内核（撮合/纸面/实盘）为现货语义，无法建立负仓位
         _buckets = _data.get("action_buckets")
         _requires_short = bool(_data.get("short_enabled")) or bool(
@@ -761,8 +770,7 @@ async def evaluate_model(name: str):
     # 按 train_drl 同口径重建 env（state_window/因子列/min_trade_zone）——
     # 曾缺省构造，state_window>1 或含因子列模型必然维度失配 500
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            _data = json.load(f)
+        _data = await asyncio.to_thread(_read_model_json, path)
         cfg = _model_eval_cfg(_data)
         # 模型加载 + 完整 episode 评估放后台线程，避免冻结事件循环
         ev = await asyncio.to_thread(
@@ -883,12 +891,13 @@ async def evaluate_oos(name: str, body: OosEvalIn):
     # factor_mu/factor_sd/min_trade_zone；旧模型缺省兼容）
     model_data = {}
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            model_data = json.load(f)
+        model_data = await asyncio.to_thread(_read_model_json, path)
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=400, detail=f"模型解析失败: {e}")
     try:
-        agent = ACAgent.load(str(path))
+        # 反序列化权重（含 numpy 数组构造）同属 CPU 工作，与上面的文件读取一起放线程池
+        # （evaluate 端点已是同口径：ACAgent.load 在 to_thread 内）
+        agent = await asyncio.to_thread(ACAgent.load, str(path))
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=400, detail=f"模型解析失败: {e}")
 
@@ -927,11 +936,14 @@ async def evaluate_oos(name: str, body: OosEvalIn):
     # short_enabled/slippage）——曾 k=1/slippage=0 评估 k=8/slippage=0.0005 的模型。
     try:
         _eval_cfg = _model_eval_cfg(model_data)
+        # 因子表达式在整段评估行情上求值（FactorExecutor 逐根计算）属 CPU 工作，
+        # 放线程池后再构造 env（与 run_episode 同为 to_thread 口径）
+        _extra = await asyncio.to_thread(_model_extra_factors, model_data, df)
         env = TradingEnv(df, start_cash=10000.0, fee_rate=0.001,
                          vol_penalty=0.0, cost_scale=1.0,
                          slippage=0.0005,  # 与训练同口径（曾 0.0 低估成本）
                          min_trade_zone=_eval_cfg["min_trade_zone"],
-                         extra_factors=_model_extra_factors(model_data, df),
+                         extra_factors=_extra,
                          state_window=_eval_cfg["state_window"],
                          **policy_env_kwargs(_eval_cfg))
         traj = await asyncio.to_thread(run_episode, env, lambda s: agent.greedy_action(s))

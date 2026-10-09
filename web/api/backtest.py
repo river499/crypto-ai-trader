@@ -71,6 +71,10 @@ _BT_POOL = ThreadPoolExecutor(max_workers=4)
 # 单次策略对比的上限：候选含内置+全部动态策略，过多会长时间占满共享回测线程池
 _COMPARE_MAX = 12
 
+# /multi-window 窗口上界（根K线）：防单请求申请任意长序列（内存 + 逐窗口回测耗时）。
+# 口径与 data_loader 历史回填的 max_candles=100_000 对齐。
+_MULTI_WINDOW_MAX_BARS = 100_000
+
 
 class BacktestRequest(BaseModel):
     data_source: str = "demo"          # demo / csv / exchange
@@ -500,9 +504,11 @@ async def detect_overfit_api(body: BacktestRequest):
     from backtest.overfit import OverfitConfig, detect_overfit
 
     if body.data_source == "demo":
-        df = generate_demo(timeframe=body.timeframe)
+        df = await asyncio.to_thread(generate_demo, timeframe=body.timeframe)
     elif body.data_source == "csv":
-        df = _load_csv_guarded(body.csv_path)
+        # CSV 解析（15MB 实测 ~420ms）与 demo 生成同属同步 pandas 计算，放后台线程
+        # （grid-scan/compare/cost-scan/portfolio 同为 to_thread 口径）
+        df = await asyncio.to_thread(_load_csv_guarded, body.csv_path)
     elif body.data_source == "exchange":
         df = await load_klines_cached(body.exchange, body.symbol, body.timeframe,
                                       limit=body.limit)
@@ -850,10 +856,28 @@ async def run_multi_window_api(body: BacktestRequest, db: Database = Depends(get
     from backtest.data_loader import generate_demo, load_klines_cached
     from backtest.engine import BacktestConfig, run_multi_window
 
-    wins = [tuple(w) for w in (body.windows or [[0, body.limit // 2], [body.limit // 2, body.limit]])]
+    # windows 边界校验：`list[list[int]]` 只保证是整数，不保证是 [start, end] 二元组、
+    # 也不保证量级——曾直接 tuple(w) 后解包 → 长度不为 2 时 ValueError 裸抛（HTTP 500）；
+    # 且窗口上界无上限（limit 的 5000 封顶管不到它），[[0, 10**9]] 会原样传给
+    # generate_demo/load_klines_cached（单请求申请 10 亿根 K 线 = 内存/网络 DoS）。
+    raw_wins = body.windows or [[0, body.limit // 2], [body.limit // 2, body.limit]]
+    wins: list[tuple[int, int]] = []
+    for w in raw_wins:
+        if not isinstance(w, (list, tuple)) or len(w) != 2:
+            raise HTTPException(status_code=400, detail="windows 每项须为 [start, end] 两个整数")
+        s, e = int(w[0]), int(w[1])
+        if s < 0 or e <= s:
+            raise HTTPException(status_code=400,
+                                detail=f"窗口 [{s}, {e}] 非法：须满足 0 <= start < end")
+        if e > _MULTI_WINDOW_MAX_BARS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"窗口上界 {e} 超出上限（{_MULTI_WINDOW_MAX_BARS} 根K线）")
+        wins.append((s, e))
     need = max((e for _, e in wins), default=body.limit)
     if body.data_source == "demo":
-        df = generate_demo(n=max(need, 2000), timeframe=body.timeframe)
+        df = await asyncio.to_thread(generate_demo, n=max(need, 2000),
+                                     timeframe=body.timeframe)
     else:
         df = await load_klines_cached(body.exchange, body.symbol, body.timeframe,
                                       limit=need, max_candles=need)
@@ -868,5 +892,9 @@ async def run_multi_window_api(body: BacktestRequest, db: Database = Depends(get
                          funding_rate=body.funding_rate,
                          participation_rate=body.participation_rate,
                          cleaning_mode=body.cleaning_mode)
-    return {"ok": True, "windows": run_multi_window(df, cfg, wins, bootstrap=False)}
+    # 多窗口 = 每个窗口一次完整撮合循环（纯 Python），放后台线程执行：
+    # 曾直接在事件循环上跑，实测 windows=[[0,100000]] 冻结事件循环 669ms
+    # （期间行情推送/交易事件/其它请求全部停摆），其余回测端点均为线程池口径
+    return {"ok": True,
+            "windows": await asyncio.to_thread(run_multi_window, df, cfg, wins, False)}
 

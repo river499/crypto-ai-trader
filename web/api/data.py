@@ -20,10 +20,21 @@ router = APIRouter(prefix="/api/data", tags=["data"])
 
 # 下载任务状态（进程内单任务：同一时间只允许一个下载，避免重复打源）
 _DL_LOCK = threading.Lock()
+# 运行中下载任务的强引用：asyncio 只对 task 持弱引用，create_task 的返回值一旦被丢弃，
+# 挂起中的任务可能被 GC 回收（日志 "Task was destroyed but it is pending!"），
+# 表现为下载静默中止、_DL_STATUS 回落成「未运行 + 空消息」，前端据此提示"下载完成"。
+_DL_TASKS: set = set()
 _DL_STATUS: dict = {"running": False, "symbol": "", "timeframe": "",
                     "done": 0, "total": 0, "current_month": "",
                     "saved_rows": 0, "errors": [], "finished_at": None,
                     "last_message": ""}
+
+
+def _on_download_done(task) -> None:
+    """下载任务结束：移除强引用并取走未处理异常（防 "exception was never retrieved" 噪音）。"""
+    _DL_TASKS.discard(task)
+    if not task.cancelled():
+        task.exception()
 
 
 @router.get("/series")
@@ -55,8 +66,10 @@ async def start_download(body: DownloadRequest):
                            "errors": [], "finished_at": None, "last_message": ""})
 
     async def _task():
-        from backtest.binance_history import download_months
         try:
+            # import 也放进 try：否则导入失败会绕过 finally，running 永久停在 True
+            # （之后所有下载都被 409「已有下载任务进行中」挡住）
+            from backtest.binance_history import download_months
             result = await download_months(
                 body.symbol, body.timeframe,
                 (body.start_year, body.start_month), (body.end_year, body.end_month),
@@ -77,7 +90,10 @@ async def start_download(body: DownloadRequest):
             _DL_STATUS["running"] = False
             _DL_STATUS["finished_at"] = True
 
-    asyncio.get_event_loop().create_task(_task())
+    # get_running_loop（协程内的正确取法）+ 保存强引用（防任务被 GC 回收，见 _DL_TASKS 注释）
+    task = asyncio.get_running_loop().create_task(_task())
+    _DL_TASKS.add(task)
+    task.add_done_callback(_on_download_done)
     return {"ok": True, "message": "下载已启动"}
 
 
