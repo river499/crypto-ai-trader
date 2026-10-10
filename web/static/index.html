@@ -3591,7 +3591,7 @@
               </div>
               <div class="evolve-pop-group">
                 <div class="mac-label" style="display:flex;align-items:center;gap:6px">AI 参数中心
-                  <span style="font-weight:400;color:var(--muted);font-size:var(--fs-caption)">按系统分组 · ★=已实测推荐值 · 核心=默认展开项 · ⚠=依赖提示</span>
+                  <span style="font-weight:400;color:var(--muted);font-size:var(--fs-caption)">按系统分组 · ★=已实测推荐值 · 核心=默认展开项 · <svg width="11" height="11" style="vertical-align:-1px"><use href="#i-alert"/></svg>=依赖提示</span>
                 </div>
                 <div v-for="g in aiMeta.groups" :key="g.key" style="margin-top:8px;border:1px solid var(--border);border-radius:8px;overflow:hidden">
                   <button class="mac-input" style="width:100%;display:flex;align-items:center;gap:6px;border:0;border-radius:0;text-align:left"
@@ -3626,7 +3626,7 @@
                         <button v-if="p.editable" class="mac-btn btn-sm" style="padding:1px 8px;font-size:var(--fs-caption)" title="把已实测推荐值填入输入框（保存后生效）" @click="useRecommended(p)">采用推荐值</button>
                       </div>
                       <div style="grid-column:1 / -1;margin-top:3px;color:var(--muted);font-size:var(--fs-caption)">{{p.desc}}</div>
-                      <div v-if="p.depends" style="grid-column:1 / -1;margin-top:4px;color:#f59e0b;font-size:var(--fs-caption)">⚠ {{p.depends}}</div>
+                      <div v-if="p.depends" style="grid-column:1 / -1;margin-top:4px;color:#f59e0b;font-size:var(--fs-caption)"><svg width="11" height="11" style="vertical-align:-1px;margin-right:3px"><use href="#i-alert"/></svg>{{p.depends}}</div>
                       <div v-if="p.recommended_note" style="grid-column:1 / -1;margin-top:2px;color:var(--muted);font-size:var(--fs-caption)">{{p.recommended_note}}</div>
                     </div>
                   </div>
