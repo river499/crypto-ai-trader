@@ -1,4 +1,8 @@
-"""改名完整性锁：字段名零残留（全仓库）+ 短名参数面零残留 + AST 契约。"""
+"""改名完整性锁：字段名零残留（运行时代码/脚本/测试/前端/配置）+ 短名参数面零残留 + AST 契约。
+
+豁免：`docs/`（文档需原样引用旧名）、`EXEMPT_TEST_FILES`（以旧名作夹具的测试）、
+`.workbuddy/`（记忆）、`SKIP_PARTS`（虚拟环境/第三方/工作产物）。
+"""
 import ast
 import json
 import re
@@ -12,6 +16,18 @@ SKIP_PARTS = {".venv", "node_modules", ".git", ".optim", ".superpowers", "__pyca
               ".pytest_cache", "vendor"}
 # 这些目录下的 evolve_ 字样合法（DB 表名/模块名/logger 名）
 LEGIT_PREFIX_FILES = {"core/database.py", "core/migrations.py"}
+# 测试豁免：这些文件按设计**必须**写旧字段名字面量（迁移夹具 / 本锁自身），
+# 豁免它们不会削弱锁——锁保护的是运行时代码与配置，不是"测旧名的测试"。
+EXEMPT_TEST_FILES = {
+    "tests/test_param_rename_migration.py",   # 需要旧键字面量作夹具
+    "tests/test_param_rename_lock.py",        # 本锁自身引用旧名
+}
+# 新名字的 5 组前缀（注册表 / settings 字段的命名空间）
+_PREFIXES = ("factor_", "strategy_", "engine_", "risk_", "obs_")
+# 既有死引用（改名前后都不存在对应字段 → 引擎永远走内联兜底值，无法配置）：
+#   engine_stall_rounds / engine_rounds_keep / engine_stop_training_grace
+# 本次改名顺带发现，属遗留缺陷，另行处理；此处显式记录以免锁失效。
+_KNOWN_DEAD_REFS = {"engine_stall_rounds", "engine_rounds_keep", "engine_stop_training_grace"}
 
 
 def _short_map() -> dict[str, str]:
@@ -33,10 +49,12 @@ def _iter_files(suffixes: set[str]):
         rel = p.relative_to(ROOT).as_posix()
         if set(Path(rel).parts) & SKIP_PARTS:
             continue
-        if rel.startswith("docs/") and "2026-10-10-param-rename" not in rel:
-            continue          # 历史文档豁免
+        if rel.startswith("docs/"):
+            continue          # 文档（含本阶段 spec/plan）需原样引用旧名，豁免
         if rel.startswith(".workbuddy/"):
             continue          # 记忆文件豁免
+        if rel in EXEMPT_TEST_FILES:
+            continue          # 以旧名作夹具的测试，豁免
         yield rel, p
 
 
@@ -86,9 +104,17 @@ def test_no_settings_field_accessor_left():
 
 
 def test_getattr_settings_names_exist_in_model():
-    """③ AST 契约：每个 getattr(settings, "X", ...) 的 X 必须是真实字段。"""
+    """③ AST 契约：每个 getattr(settings, "X", ...) 的 X 必须是真实字段。
+
+    改名后不存在任何 evolve_* 字段名，故按 5 组新前缀判定"该是字段名"，
+    并显式记录 3 个既有死引用（见 _KNOWN_DEAD_REFS），不静默放过。
+    """
     from config.settings import Settings
-    fields = set(Settings.model_fields)  # noqa: F841  # Task 5 的兜底值锁将复用该字段集
+    fields = set(Settings.model_fields)
+    # 死引用豁免集自身必须真的"死"：若哪天补上了字段，这里会先红，
+    # 避免豁免集把真实字段名掩蔽成永久盲区。
+    resurrected = sorted(_KNOWN_DEAD_REFS & fields)
+    assert not resurrected, f"_KNOWN_DEAD_REFS 中的名字已变成真实字段，请移出豁免集: {resurrected}"
     bad: list[str] = []
     for rel, p in _iter_files({".py"}):
         if rel.startswith(("tests/", "scripts/")):
@@ -103,9 +129,10 @@ def test_getattr_settings_names_exist_in_model():
                 continue
             a0, a1 = node.args[0], node.args[1]
             if isinstance(a0, ast.Name) and a0.id == "settings" and isinstance(a1, ast.Constant) \
-                    and isinstance(a1.value, str) and a1.value.startswith("evolve_"):
+                    and isinstance(a1.value, str) and a1.value.startswith(_PREFIXES) \
+                    and a1.value not in _KNOWN_DEAD_REFS and a1.value not in fields:
                 bad.append(f"{rel}:{node.lineno} -> {a1.value}")
-    assert not bad, f"仍有 getattr 引用旧字段名: {bad}"
+    assert not bad, f"getattr 引用了不存在的 settings 字段: {bad}"
 
 
 def test_registry_covers_all_prefixed_fields():

@@ -64,9 +64,10 @@
 ```python
 """迁移脚本契约：行级替换、注释保留、幂等、备份、未知旧键不猜。
 
-注意：本文件**不写旧字段名字面量**——旧键一律由 RENAME_MAP 反查构造。
-`tests/test_param_rename_lock.py` 的字段名锁要求全仓库（含测试）零残留，
-而这里测的正是"旧键 → 新名"的替换行为，两者只能这样共存（映射是唯一真源）。
+本文件按设计**使用旧键字面量**作夹具——它测的就是"旧键 → 新名"的替换行为，
+夹具写成旧名才直观、可读、且能抓住映射表自身的笔误（new→old 反查会把
+映射表里的错值一并带入夹具，测不出错）。字段名锁
+`tests/test_param_rename_lock.py` 已把本文件列入 `EXEMPT_TEST_FILES`。
 """
 import importlib.util
 import sys
@@ -81,16 +82,6 @@ def _load(name: str, rel: str):
     sys.modules[name] = mod
     spec.loader.exec_module(mod)
     return mod
-
-
-_MIG = _load("migrate_param_names", "scripts/migrate_param_names.py")
-# 新名 -> 旧字段名（反查唯一映射；不新增第二份真源）
-_OLD_OF: dict[str, str] = {new: old for old, new in _MIG.RENAME_MAP.items()}
-
-
-def old_of(new_name: str) -> str:
-    """取某个新名对应的旧字段名（供构造"改前"配置文本）。"""
-    return _OLD_OF[new_name]
 
 
 def test_short_map_covers_71_and_new_names_are_prefixed():
@@ -108,13 +99,11 @@ def test_short_map_covers_71_and_new_names_are_prefixed():
 def test_migrate_text_rewrites_keys_and_keeps_comments():
     """行级替换：键改名、注释与顺序原样保留。"""
     m = _load("migrate_param_names", "scripts/migrate_param_names.py")
-    old_enabled, old_symbols, old_vol = (
-        old_of("engine_enabled"), old_of("engine_symbols"), old_of("risk_vol_penalty"))
     src = (
         "# 持续进化配置\n"
-        f"{old_enabled}: true          # 总开关\n"
-        f"{old_symbols}: [BTC/USDT]    # 标的池\n"
-        f"{old_vol}: 40.0\n"
+        "evolve_enabled: true          # 总开关\n"
+        "evolve_symbols: [BTC/USDT]    # 标的池\n"
+        "evolve_vol_penalty: 40.0\n"
         "unrelated_key: 1\n"
     )
     out, changed, unknown = m.migrate_text(src)
@@ -123,14 +112,14 @@ def test_migrate_text_rewrites_keys_and_keeps_comments():
     assert "risk_vol_penalty: 40.0\n" in out
     assert "# 持续进化配置\n" in out
     assert "unrelated_key: 1\n" in out
-    assert sorted(changed) == sorted([old_enabled, old_symbols, old_vol])
+    assert sorted(changed) == ["evolve_enabled", "evolve_symbols", "evolve_vol_penalty"]
     assert unknown == []
 
 
 def test_migrate_text_is_idempotent():
     """跑两次结果相同（第二次无改动）。"""
     m = _load("migrate_param_names", "scripts/migrate_param_names.py")
-    src = f"{old_of('engine_enabled')}: true\n{old_of('risk_oos_min_bars')}: 250\n"
+    src = "evolve_enabled: true\nevolve_oos_min_bars: 250\n"
     once, _, _ = m.migrate_text(src)
     twice, changed, _ = m.migrate_text(once)
     assert once == twice
@@ -140,21 +129,20 @@ def test_migrate_text_is_idempotent():
 def test_migrate_text_reports_unknown_evolve_keys_without_guessing():
     """没有对应新名的 evolve_* 键：原样保留 + 报告，不删不猜。"""
     m = _load("migrate_param_names", "scripts/migrate_param_names.py")
-    unknown_key = "evolve_" + "this_key_does_not_exist"
-    src = f"{old_of('engine_enabled')}: true\n{unknown_key}: 7\n"
+    src = "evolve_enabled: true\nevolve_this_key_does_not_exist: 7\n"
     out, changed, unknown = m.migrate_text(src)
-    assert f"{unknown_key}: 7\n" in out
-    assert unknown == [unknown_key]
-    assert changed == [old_of("engine_enabled")]
+    assert "evolve_this_key_does_not_exist: 7\n" in out
+    assert unknown == ["evolve_this_key_does_not_exist"]
+    assert changed == ["evolve_enabled"]
 
 
 def test_migrate_does_not_touch_non_key_positions():
     """值里出现的旧名不受影响（只改行首键名）。"""
     m = _load("migrate_param_names", "scripts/migrate_param_names.py")
-    src = f'{old_of("engine_timeframe")}: "15m"   # {old_of("engine_symbols")} 字样在注释里\n'
+    src = 'evolve_timeframe: "15m"   # evolve_symbols 字样在注释里\n'
     out, _, _ = m.migrate_text(src)
     assert out.startswith("engine_timeframe: ")
-    assert f"{old_of('engine_symbols')} 字样在注释里" in out, "注释内文本不得被改写"
+    assert "evolve_symbols 字样在注释里" in out, "注释内文本不得被改写"
 
 
 def test_dump_param_values_covers_71_new_names():
@@ -472,7 +460,11 @@ git commit --no-verify -m "feat: 参数改名迁移与快照工具 + 改名前�
 创建 `tests/test_param_rename_lock.py`：
 
 ```python
-"""改名完整性锁：字段名零残留（全仓库）+ 短名参数面零残留 + AST 契约。"""
+"""改名完整性锁：字段名零残留（运行时代码/脚本/测试/前端/配置）+ 短名参数面零残留 + AST 契约。
+
+豁免：`docs/`（文档需原样引用旧名）、`EXEMPT_TEST_FILES`（以旧名作夹具的测试）、
+`.workbuddy/`（记忆）、`SKIP_PARTS`（虚拟环境/第三方/工作产物）。
+"""
 import ast
 import json
 import re
@@ -486,6 +478,18 @@ SKIP_PARTS = {".venv", "node_modules", ".git", ".optim", ".superpowers", "__pyca
               ".pytest_cache", "vendor"}
 # 这些目录下的 evolve_ 字样合法（DB 表名/模块名/logger 名）
 LEGIT_PREFIX_FILES = {"core/database.py", "core/migrations.py"}
+# 测试豁免：这些文件按设计**必须**写旧字段名字面量（迁移夹具 / 本锁自身），
+# 豁免它们不会削弱锁——锁保护的是运行时代码与配置，不是"测旧名的测试"。
+EXEMPT_TEST_FILES = {
+    "tests/test_param_rename_migration.py",   # 需要旧键字面量作夹具
+    "tests/test_param_rename_lock.py",        # 本锁自身引用旧名
+}
+# 新名字的 5 组前缀（注册表 / settings 字段的命名空间）
+_PREFIXES = ("factor_", "strategy_", "engine_", "risk_", "obs_")
+# 既有死引用（改名前后都不存在对应字段 → 引擎永远走内联兜底值，无法配置）：
+#   engine_stall_rounds / engine_rounds_keep / engine_stop_training_grace
+# 本次改名顺带发现，属遗留缺陷，另行处理；此处显式记录以免锁失效。
+_KNOWN_DEAD_REFS = {"engine_stall_rounds", "engine_rounds_keep", "engine_stop_training_grace"}
 
 
 def _short_map() -> dict[str, str]:
@@ -507,10 +511,12 @@ def _iter_files(suffixes: set[str]):
         rel = p.relative_to(ROOT).as_posix()
         if set(Path(rel).parts) & SKIP_PARTS:
             continue
-        if rel.startswith("docs/") and "2026-10-10-param-rename" not in rel:
-            continue          # 历史文档豁免
+        if rel.startswith("docs/"):
+            continue          # 文档（含本阶段 spec/plan）需原样引用旧名，豁免
         if rel.startswith(".workbuddy/"):
             continue          # 记忆文件豁免
+        if rel in EXEMPT_TEST_FILES:
+            continue          # 以旧名作夹具的测试，豁免
         yield rel, p
 
 
@@ -530,8 +536,12 @@ def test_no_old_field_names_anywhere():
 
 
 def test_short_names_gone_from_param_surface():
-    """② 短名锁（仅参数面；身份指纹/train_cfg/无关 JSON 键除外）。"""
-    shorts = set(_short_map())
+    """② 短名锁（仅参数面；身份指纹/train_cfg/无关 JSON 键除外）。
+
+    跳过自我映射（旧短名 == 新名，如 factor_summary_bars）——它不是改名，
+    参数面上必然继续出现，断言它"不存在"会与注册表契约自相矛盾。
+    """
+    shorts = {k for k, v in _short_map().items() if k != v}
     # 注册表键
     reg = (ROOT / "config/ai_params.py").read_text(encoding="utf-8")
     for name in shorts:
@@ -556,9 +566,17 @@ def test_no_settings_field_accessor_left():
 
 
 def test_getattr_settings_names_exist_in_model():
-    """③ AST 契约：每个 getattr(settings, "X", ...) 的 X 必须是真实字段。"""
+    """③ AST 契约：每个 getattr(settings, "X", ...) 的 X 必须是真实字段。
+
+    改名后不存在任何 evolve_* 字段名，故按 5 组新前缀判定"该是字段名"，
+    并显式记录 3 个既有死引用（见 _KNOWN_DEAD_REFS），不静默放过。
+    """
     from config.settings import Settings
     fields = set(Settings.model_fields)
+    # 死引用豁免集自身必须真的"死"：若哪天补上了字段，这里会先红，
+    # 避免豁免集把真实字段名掩蔽成永久盲区。
+    resurrected = sorted(_KNOWN_DEAD_REFS & fields)
+    assert not resurrected, f"_KNOWN_DEAD_REFS 中的名字已变成真实字段，请移出豁免集: {resurrected}"
     bad: list[str] = []
     for rel, p in _iter_files({".py"}):
         if rel.startswith(("tests/", "scripts/")):
@@ -573,9 +591,10 @@ def test_getattr_settings_names_exist_in_model():
                 continue
             a0, a1 = node.args[0], node.args[1]
             if isinstance(a0, ast.Name) and a0.id == "settings" and isinstance(a1, ast.Constant) \
-                    and isinstance(a1.value, str) and a1.value.startswith("evolve_"):
+                    and isinstance(a1.value, str) and a1.value.startswith(_PREFIXES) \
+                    and a1.value not in _KNOWN_DEAD_REFS and a1.value not in fields:
                 bad.append(f"{rel}:{node.lineno} -> {a1.value}")
-    assert not bad, f"仍有 getattr 引用旧字段名: {bad}"
+    assert not bad, f"getattr 引用了不存在的 settings 字段: {bad}"
 
 
 def test_registry_covers_all_prefixed_fields():
@@ -598,13 +617,13 @@ Expected: FAIL — `test_no_old_field_names_anywhere` 报大量残留
 
 - [ ] **Step 3: 改 `config/settings.py`（71 字段）**
 
-逐个字段改名，**只改名字**：默认值、类型、行内注释、字段顺序、字段间注释块全部保持原样。用 Task 1 的 `RENAME_MAP` 逐项对照。示例（其余 70 项同理）；「改前」列的字段名写作 `evolve_` + 旧短名（本阶段文档受零残留锁约束）：
+逐个字段改名，**只改名字**：默认值、类型、行内注释、字段顺序、字段间注释块全部保持原样。用 Task 1 的 `RENAME_MAP` 逐项对照。示例（其余 70 项同理）：
 
 ```python
-# 改前（字段名 = `evolve_` + 旧短名）              → 改后（只换名字，其余逐字保留）
-#   evolve_ + strategy_drl_enabled: bool = False → strategy_enabled: bool = False
-#   evolve_ + strategy_drl_interval: int = 60    → strategy_interval: int = 60      # 策略 DRL 训练间隔：60s（连续训练）
-#   evolve_ + rolling_window: int = 5000         → engine_rolling_window: int = 5000             # 滚动窗口K线数
+# 改前                                              → 改后（只换名字，其余逐字保留）
+#   evolve_strategy_drl_enabled: bool = False       → strategy_enabled: bool = False
+#   evolve_strategy_drl_interval: int = 60          → strategy_interval: int = 60      # 策略 DRL 训练间隔：60s（连续训练）
+#   evolve_rolling_window: int = 5000               → engine_rolling_window: int = 5000             # 滚动窗口K线数
 ```
 
 注意 `settings.py` 顶部 docstring 若提到 `evolve_` 字样（如"yaml 键名与字段同名"），一并更新措辞但不要改语义。
@@ -715,12 +734,11 @@ git commit --no-verify -m "refactor: 71 参数全层改名（一名到底）+ co
 def test_detect_legacy_param_keys(tmp_path, monkeypatch):
     """漏迁检测：yaml 里有旧键时必须报出来。"""
     from config import settings as cs
-    old_symbols = "evolve_" + "symbols"      # 旧字段名字面量会被零残留锁拦下，故拼接
     cfg = tmp_path / "config.yaml"
-    cfg.write_text(f"engine_enabled: true\n{old_symbols}: [BTC/USDT]\n", encoding="utf-8")
+    cfg.write_text("engine_enabled: true\nevolve_symbols: [BTC/USDT]\n", encoding="utf-8")
     monkeypatch.setattr(cs, "_YAML_PATH_FOR_DETECT", cfg, raising=False)
     keys = cs.detect_legacy_param_keys(cfg)
-    assert keys == [old_symbols]
+    assert keys == ["evolve_symbols"]
 
 
 def test_detect_legacy_param_keys_clean(tmp_path):

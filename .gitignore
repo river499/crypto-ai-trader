@@ -68,6 +68,8 @@ dsh-memory-setup/
 
 # 备份文件
 *.bak
+# 配置迁移备份（config.yaml.bak-<时间戳> 是迁移安全网，不入库）
+config/*.bak-*
 
 # 清理归档区（2026-09-13 从工作区移出的缓存/残留/一次性脚本；人工核对后再删）
 _trash_archive/
