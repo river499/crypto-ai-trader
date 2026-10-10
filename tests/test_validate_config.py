@@ -91,6 +91,28 @@ def test_main_returns_zero_on_valid(tmp_path, monkeypatch):
     assert vc.main() == 0
 
 
+def test_evolve_schema_derived_from_registry():
+    """evolve 段 schema 必须与注册表一致（消除第二份真源）。"""
+    import importlib.util
+    import sys
+    spec = importlib.util.spec_from_file_location(
+        "vc2", ROOT / "scripts" / "validate_config.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["vc2"] = mod
+    spec.loader.exec_module(mod)
+    from config.ai_params import PARAMS
+    derived = mod.build_evolve_schema()
+    assert set(derived) == set(PARAMS), "派生 schema 的键必须等于注册表键"
+    for name, (typ, rules) in derived.items():
+        meta = PARAMS[name]
+        if "min" in meta:
+            assert rules.get("min") == meta["min"]
+        if "max" in meta:
+            assert rules.get("max") == meta["max"]
+    # 手写段必须仍覆盖非 evolve 键
+    assert "web_port" in mod.SCHEMA and "default_timeframe" in mod.SCHEMA
+
+
 def test_show_schema_prints_json(tmp_path, monkeypatch, capsys):
     import scripts.validate_config as vc
     monkeypatch.setattr(vc, "CONFIG", tmp_path / "config.yaml")

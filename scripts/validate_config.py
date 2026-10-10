@@ -8,8 +8,11 @@
   python scripts/validate_config.py --strict         # 未知键也报错（默认仅警告）
   python scripts/validate_config.py --show-schema    # 打印内置 schema
 
-设计：独立于 config/settings.py（该文件可能被并行工作流编辑），schema 在此
-内置。校验点：类型 / 数值范围 / 枚举 / 常见格式。
+设计：独立于 config/settings.py（该文件可能被并行工作流编辑）。schema 分两段：
+非注册表键（交易所/网络/AI 间隔/风控开关…）在此手写；注册表参数
+（factor_/strategy_/engine_/risk_/obs_ 五组）由 build_evolve_schema() 从
+config/ai_params.py::PARAMS 派生——参数名/类型/范围只保留注册表一份真源。
+校验点：类型 / 数值范围 / 枚举 / 常见格式。
 """
 import argparse
 import json
@@ -23,6 +26,8 @@ CONFIG = ROOT / "config" / "config.yaml"
 
 # ---- 内置 schema：字段 -> (期望类型, 校验规则 dict) ----
 # 规则: min/max 数值范围；enum 允许值；pattern 正则（字符串）
+# 本 dict 只放**非注册表键**；注册表键（五组前缀）在下方 SCHEMA.update() 处合并，
+# 不要在此重复手写——重复即为第二份真源（改名后会把新名键误判为"未知键"）。
 SCHEMA: dict[str, tuple[type, dict]] = {
     "default_exchange": (str, {"enum": ["binance", "okx", "bybit", "bitget"]}),
     "default_symbol": (str, {"pattern": r"^[A-Z0-9]+/[A-Z0-9]+$"}),
@@ -45,67 +50,33 @@ SCHEMA: dict[str, tuple[type, dict]] = {
     "web_host": (str, {}),
     "web_port": (int, {"min": 1, "max": 65535}),
     "log_level": (str, {"enum": ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]}),
-    "engine_enabled": (bool, {}),
-    "engine_rolling_window": (int, {"min": 100}),
-    "factor_interval": (int, {"min": 1}),
-    "strategy_interval": (int, {"min": 1}),
-    "strategy_episodes": (int, {"min": 1}),
-    "strategy_n_episodes": (int, {"min": 1}),
-    "strategy_collect_workers": (int, {"min": 0, "max": 64}),
-    "strategy_curriculum": (bool, {}),
-    "strategy_curriculum_start": (float, {"min": 0.0, "max": 1.0}),
-    "strategy_backbone": (str, {"allowed": ["mlp", "gru"]}),
-    "strategy_gru_hidden": (int, {"min": 4, "max": 256}),
-    "strategy_ppo_epochs": (int, {"min": 1}),
-    # ---- 2026-10 根本性逻辑错误修复新增键 ----
-    "strategy_reward_mode": (str, {"allowed": ["absolute", "excess"]}),
-    "strategy_benchmark_position": (float, {"min": 0.0, "max": 1.0}),
-    "strategy_risk_coef": (float, {"min": 0.0, "max": 1000.0}),
-    "strategy_decision_interval": (int, {"min": 1, "max": 1440}),
-    "strategy_history_bars": (int, {"min": 0}),
-    "strategy_episode_window": (int, {"min": 0}),
-    "strategy_deploy_requires_benchmark": (bool, {}),
-    "strategy_deploy_min_oos_turnover": (float, {"min": 0.0}),
-    "strategy_deploy_min_positive_fraction": (float, {"min": 0.0, "max": 1.0}),
-    "strategy_fitness_excess": (bool, {}),
-    "strategy_short_enabled": (bool, {}),
-    "strategy_seed": (int, {"min": 0}),
-    "strategy_seeds": (int, {"min": 1, "max": 8}),
-    "factor_episodes": (int, {"min": 1}),
-    "obs_gap01_folds": (int, {"min": 1, "max": 10}),
-    "obs_gap01_bars": (int, {"min": 100}),
-    "obs_gap01_cost_multiplier": (float, {"min": 1.0}),
-    "obs_gap01_min_trades": (int, {"min": 1}),
-    "obs_gap01_fail_reset_after": (int, {"min": 1}),
-    "obs_gap01_stable_pass_required": (int, {"min": 1}),
-    "obs_walkforward_folds": (int, {"min": 1}),
-    "obs_walkforward_bars": (int, {"min": 100}),
-    "obs_walkforward_min_trades": (int, {"min": 1}),
-    # ---- 2026-09-21~24 本会话新增键 ----
-    "obs_longwindow_enabled": (bool, {}),
-    "obs_longwindow_30d_bars": (int, {"min": 100}),
-    "obs_longwindow_90d_bars": (int, {"min": 100}),
-    "obs_longwindow_every_n": (int, {"min": 1}),
-    "strategy_deploy_requires_longwindow": (bool, {}),
-    "strategy_deploy_longwindow_90d": (bool, {}),
-    "strategy_min_trade_zone": (float, {"min": 0.0, "max": 1.0}),
-    "strategy_state_window": (int, {"min": 1, "max": 16}),
-    "strategy_replay_capacity": (int, {"min": 0}),
-    "strategy_replay_mix_ratio": (float, {"min": 0.0, "max": 1.0}),
-    "strategy_multi_symbol": (bool, {}),
-    "strategy_multi_mix_ratio": (float, {"min": 0.0, "max": 1.0}),
     "signal_math_ev_gate": (bool, {}),
     "signal_math_ev_min": (float, {}),
-    # ---- 既有键补录（消除 WARN）----
-    "engine_symbols": (list, {}),
-    "engine_timeframe": (str, {"enum": ["1m", "5m", "15m", "1h", "4h", "1d"]}),
-    "engine_max_versions": (int, {"min": 1}),
-    "obs_gap01_enabled": (bool, {}),
-    "engine_rollback_threshold": (float, {}),
-    "strategy_hidden": (list, {}),
-    "strategy_reset_after_rejects": (int, {"min": 1}),
-    "obs_walkforward_enabled": (bool, {}),
 }
+
+
+def build_evolve_schema() -> dict[str, tuple[type, dict]]:
+    """从注册表派生 evolve 段 schema（注册表是参数元数据的唯一真源）。
+
+    注册表键（factor_/strategy_/engine_/risk_/obs_ 五组）的类型由
+    config/ai_params.py::PARAMS 的 ``type`` 决定、范围由其 ``min``/``max`` 决定，
+    本文件不再手写第二份——历史上正是这份副本在改名后把 4 个新名键误判为"未知键"。
+    """
+    sys.path.insert(0, str(ROOT))     # 直接运行本脚本时 sys.path[0] 是 scripts/
+    from config.ai_params import PARAMS
+    type_map = {"int": int, "float": float, "bool": bool, "str": str, "list": list}
+    out: dict[str, tuple[type, dict]] = {}
+    for name, meta in PARAMS.items():
+        rules: dict = {}
+        if "min" in meta:
+            rules["min"] = meta["min"]
+        if "max" in meta:
+            rules["max"] = meta["max"]
+        out[name] = (type_map.get(meta.get("type", "str"), str), rules)
+    return out
+
+
+SCHEMA.update(build_evolve_schema())
 
 
 def _check_value(field: str, value, expected: type, rules: dict) -> list[str]:
