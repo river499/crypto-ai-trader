@@ -247,40 +247,8 @@ class TradingEngine:
                  self.portfolio, self.exchange, self.hub)
         tasks_created: list[asyncio.Task] = []
         try:
-            # 纸面：用模拟账户撮合（不下真实单）
-            if mode == "paper":
-                self.paper_account = PaperAccount(start_cash=self.start_cash, fee_rate=self.paper_fee_rate,
-                                                  slippage=self.paper_slippage)
-                self.order_manager = OrderManager(self.db, self.bus, True, self.paper_account)
-                self.portfolio = PortfolioManager(self.db, self.bus, True, self.paper_account, None)
-            # 模拟实盘：真实走 _place_live 订单状态机（本地撮合交易所）——
-            # 曾与 paper 同路径（paper=True→_place_paper），实盘状态机从未被模拟演练
-            elif mode == "simulated":
-                from exchange.simulated import SimulatedExchange
-                # 重启复用既有模拟交易所实例：其现金/持仓/成交历史是账户真相
-                # （等价实盘重启后交易所侧持仓仍在）。曾每次新建实例 → 重启即丢
-                # 现金重置/持仓清零/历史清空，策略误判持续开仓（exp17 修复）。
-                if not isinstance(self.exchange, SimulatedExchange):
-                    self.exchange = SimulatedExchange(start_cash=self.start_cash,
-                                                      fee_rate=self.paper_fee_rate,
-                                                      slippage=self.paper_slippage)
-                self.paper = False
-                self.paper_account = None
-                self.order_manager = OrderManager(self.db, self.bus, False, None)
-                self.order_manager.attach_exchange(self.exchange)
-                self.order_manager.set_stop_pct_source(
-                    lambda: getattr(self.strategy, "params", {}).get("stop_loss_pct"))
-                self.order_manager.set_monitor(self.monitor)
-                self.portfolio = PortfolioManager(self.db, self.bus, False, None, self.exchange)
-                log.info("[engine] 模拟实盘：本地撮合，订单走 _place_live 全状态机")
-            # 读取交易所密钥（解密失败降级为空串，避免纸面/模拟模式因密钥损坏无法启动）
-            try:
-                api_key = await self.db.kv_get_secret(f"exchange_{self.exchange_id}_api_key") or ""
-                secret = await self.db.kv_get_secret(f"exchange_{self.exchange_id}_secret") or ""
-                password = await self.db.kv_get_secret(f"exchange_{self.exchange_id}_password") or ""
-            except Exception as e:  # noqa: BLE001
-                log.warning("[engine] 读取交易所密钥失败（降级为空）: %s", e)
-                api_key = secret = password = ""
+            await self._bootstrap_mode(mode)
+            api_key, secret, password = await self._load_exchange_secrets()
 
             # 实盘：真实下单。模拟实盘：若配了密钥也连交易所（验证连接/看真实余额），但订单仍模拟
             if mode == "live":
@@ -341,26 +309,8 @@ class TradingEngine:
             log.info("交易引擎启动: paper=%s exchange=%s symbol=%s strategy=%s",
                      self.paper, self.exchange_id, self.symbol, self.strategy.name)
         except Exception:  # noqa: BLE001
-            # P1-5 失败路径：清理新建资源 + 恢复快照 + running=False + 取消已建任务，
-            # 然后 re-raise——main.py lifespan 降级逻辑与 /api/trading/start 的 500 行为保持不变
-            log.exception("[engine] 引擎启动失败，复位状态")
-            if self.exchange is not None:
-                try:
-                    await self.exchange.close()
-                except Exception:  # noqa: BLE001
-                    pass
-            (self.paper, self.paper_account, self.order_manager,
-             self.portfolio, self.exchange, self.hub) = saved
-            self.running = False
-            self._tasks = []
-            for t in tasks_created:
-                t.cancel()
-            if tasks_created:
-                try:
-                    await asyncio.wait_for(
-                        asyncio.gather(*tasks_created, return_exceptions=True), timeout=5.0)
-                except asyncio.TimeoutError:
-                    pass
+            await self._rollback_start(saved, tasks_created)
+            raise
             raise
 
     async def stop(self) -> None:
@@ -1786,3 +1736,70 @@ class TradingEngine:
                      getattr(st, "name", "?") if st else "无", model_name)
             return {"status": "skipped", "model": model_name, "version": version,
                     "reason": f"当前策略 {getattr(st, 'name', '?') if st else '无'} 非部署目标"}
+
+
+    async def _load_exchange_secrets(self) -> tuple:
+        """读取交易所密钥（解密失败降级为空串，避免密钥损坏导致引擎无法启动）。"""
+        # 读取交易所密钥（解密失败降级为空串，避免纸面/模拟模式因密钥损坏无法启动）
+        try:
+            api_key = await self.db.kv_get_secret(f"exchange_{self.exchange_id}_api_key") or ""
+            secret = await self.db.kv_get_secret(f"exchange_{self.exchange_id}_secret") or ""
+            password = await self.db.kv_get_secret(f"exchange_{self.exchange_id}_password") or ""
+        except Exception as e:  # noqa: BLE001
+            log.warning("[engine] 读取交易所密钥失败（降级为空）: %s", e)
+            api_key = secret = password = ""
+        return api_key, secret, password
+
+
+    async def _bootstrap_mode(self, mode: str) -> None:
+        """按运行模式装配账户/订单/组合管理器（paper 模拟撮合；simulated 本地撮合实盘状态机）。"""
+        # 纸面：用模拟账户撮合（不下真实单）
+        if mode == "paper":
+            self.paper_account = PaperAccount(start_cash=self.start_cash, fee_rate=self.paper_fee_rate,
+                                              slippage=self.paper_slippage)
+            self.order_manager = OrderManager(self.db, self.bus, True, self.paper_account)
+            self.portfolio = PortfolioManager(self.db, self.bus, True, self.paper_account, None)
+        # 模拟实盘：真实走 _place_live 订单状态机（本地撮合交易所）——
+        # 曾与 paper 同路径（paper=True→_place_paper），实盘状态机从未被模拟演练
+        elif mode == "simulated":
+            from exchange.simulated import SimulatedExchange
+            # 重启复用既有模拟交易所实例：其现金/持仓/成交历史是账户真相
+            # （等价实盘重启后交易所侧持仓仍在）。曾每次新建实例 → 重启即丢
+            # 现金重置/持仓清零/历史清空，策略误判持续开仓（exp17 修复）。
+            if not isinstance(self.exchange, SimulatedExchange):
+                self.exchange = SimulatedExchange(start_cash=self.start_cash,
+                                                  fee_rate=self.paper_fee_rate,
+                                                  slippage=self.paper_slippage)
+            self.paper = False
+            self.paper_account = None
+            self.order_manager = OrderManager(self.db, self.bus, False, None)
+            self.order_manager.attach_exchange(self.exchange)
+            self.order_manager.set_stop_pct_source(
+                lambda: getattr(self.strategy, "params", {}).get("stop_loss_pct"))
+            self.order_manager.set_monitor(self.monitor)
+            self.portfolio = PortfolioManager(self.db, self.bus, False, None, self.exchange)
+            log.info("[engine] 模拟实盘：本地撮合，订单走 _place_live 全状态机")
+
+
+    async def _rollback_start(self, saved, tasks_created) -> None:
+        """启动失败路径：清理新建资源 + 恢复快照 + 取消已建任务（P1-5，失败后引擎状态干净可重试）。"""
+        # P1-5 失败路径：清理新建资源 + 恢复快照 + running=False + 取消已建任务，
+        # 然后 re-raise——main.py lifespan 降级逻辑与 /api/trading/start 的 500 行为保持不变
+        log.exception("[engine] 引擎启动失败，复位状态")
+        if self.exchange is not None:
+            try:
+                await self.exchange.close()
+            except Exception:  # noqa: BLE001
+                pass
+        (self.paper, self.paper_account, self.order_manager,
+         self.portfolio, self.exchange, self.hub) = saved
+        self.running = False
+        self._tasks = []
+        for t in tasks_created:
+            t.cancel()
+        if tasks_created:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*tasks_created, return_exceptions=True), timeout=5.0)
+            except asyncio.TimeoutError:
+                pass
