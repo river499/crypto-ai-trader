@@ -5,49 +5,22 @@ import re
 
 from fastapi import APIRouter, HTTPException, Query, Request
 
+from config.ai_params import editable_keys
+
 
 router = APIRouter(prefix="/api/evolve", tags=["evolve"])
 _MODEL_NAME_RE = re.compile(r"[A-Za-z0-9_.-]+$")
-_CONFIG_KEYS = {
-    "symbols", "timeframe", "factor_miner_interval", "strategy_drl_interval",
-    # 2026-10 架构决策：策略DRL 配置开关（false=停训练循环/观测/门链）
-    "strategy_drl_enabled",
-    "rolling_window", "rollback_threshold", "factor_miner_episodes",
-    "strategy_drl_episodes", "vol_penalty", "oos_min_bars",
-    "cross_symbol_oos", "min_new_bars",
+# 非注册表键：操作位 + 交易所费率（费率入库见 round22c）
+_NON_REGISTRY_KEYS = {
     # 降池保护确认位（操作位，非配置项）：主动保存带 true 放行收缩标的池
     "confirm_shrink",
-    # 因子训练目标口径（net=扣成本净收益 / ic=抽象评分；2026-09-29 成本对齐修复）
-    "factor_miner_fitness_mode", "factor_miner_cost_per_turn",
-    "factor_miner_net_fitness_scale",
-    # walk-forward 多折观测（同品种，不改接受逻辑）
-    "strategy_drl_walkforward_obs", "strategy_drl_walkforward_folds",
-    "strategy_drl_walkforward_bars", "walkforward_min_trades",
-    # 连续拒绝 from-scratch 重置（0=关闭）
-    "strategy_drl_reset_after_rejects",
-    # GAP-01 实盘验收观测（同品种，两档成本）
-    "gap01_obs", "gap01_folds", "gap01_bars", "gap01_min_trades",
-    "gap01_cost_multiplier", "gap01_fail_reset_after", "gap01_stable_pass_required",
-    # 长窗回放观测（30/90 天）
-    "strategy_drl_longwindow_obs", "strategy_drl_longwindow_30d_bars",
-    "strategy_drl_longwindow_90d_bars", "strategy_drl_longwindow_every_n",
-    # P0/P1：续训控成本 + 锚点量级闸 + 故障期暂停
-    "train_time_budget", "min_train_gap_sec", "train_on_demo", "anchor_max_fitness",
-    # P0-族群：策略 DRL 冠军/挑战者 K=2 族群开关
-    "strategy_drl_population",
-    # 训练能力参数（n_episodes/ppo_epochs，4→8 实验）
-    "strategy_drl_n_episodes", "strategy_drl_ppo_epochs",
-    # 训练环境最小交易区（降换手实验，0.05→0.10）
-    "strategy_drl_min_trade_zone",
-    # 经验回放（跨训练轮存活，对抗灾难性遗忘）
-    "strategy_drl_replay_capacity", "strategy_drl_replay_mix_ratio",
-    # 第2项完善：连续 OOS 被拒自动降频阈值
-    "reject_downshift_after",
     # 2026-10 交易所费率配置（回测默认值；OKX 用户费率实测）
     "exchange_spot_maker_fee", "exchange_spot_taker_fee",
     "exchange_contract_maker_fee", "exchange_contract_taker_fee",
     "exchange_contract_funding_rate",
 }
+# 可热改白名单 = 注册表 editable（单一真源）+ 非注册表键
+_CONFIG_KEYS = set(editable_keys()) | _NON_REGISTRY_KEYS
 _SYMBOL_RE = re.compile(r"^[A-Z0-9][A-Z0-9._-]*/[A-Z0-9][A-Z0-9._-]*(?::[A-Z0-9][A-Z0-9._-]*)?$")
 
 
@@ -143,9 +116,10 @@ async def status(request: Request):
 
 @router.get("/config")
 async def get_config(request: Request):
-    """查询当前持续进化可配置项（供面板编辑回填）。"""
+    """查询当前持续进化可配置项 + AI 参数注册表元数据（面板分组渲染用）。"""
+    from config.ai_params import registry
     evolve = _get_evolve(request)
-    return {"config": evolve.config_keys}
+    return {"config": evolve.config_keys, "meta": registry()}
 
 
 @router.post("/config")
