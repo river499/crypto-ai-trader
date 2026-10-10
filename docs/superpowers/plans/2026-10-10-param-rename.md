@@ -644,15 +644,27 @@ def _infer_type(short: str) -> str:
 - `Settings(model_config=...)` 之类的字段引用
 **注意**：测试里 `train_cfg` 键（`"vol_penalty"`/`"oos_min_bars"`/`"episodes"`）与身份指纹断言**不要动**——它们与参数名无关。判断方法：若该字面量出现在 `_strategy_drl_identity_config` 相关断言或 `train_cfg` 字典里，保留。
 
-- [ ] **Step 9: 跑新锁测试与值不变测试**
+- [ ] **Step 9: 迁移 `config.yaml`（必须与改名同一步，否则 yaml 覆盖被静默忽略）**
+
+改名后字段名变了而 yaml 键还是旧名 → `extra="ignore"` 会让**所有 yaml 覆盖失效**（值退回代码默认），第 10 步的"值不变"门禁必然失败。故迁移与改名必须同属一个原子步骤：
+
+Run:
+```powershell
+.\.venv\Scripts\python.exe scripts\migrate_param_names.py --dry-run
+.\.venv\Scripts\python.exe scripts\migrate_param_names.py
+.\.venv\Scripts\python.exe scripts\validate_config.py
+```
+Expected: dry-run 报 55 键待改；执行后备份生成、yaml 键全为新名、校验器退出码 0（若报未知旧键，人工确认后再继续）。
+
+- [ ] **Step 10: 跑新锁测试与值不变测试**
 
 Run:
 ```powershell
 .\.venv\Scripts\python.exe -m pytest tests\test_param_rename_lock.py tests\test_param_values_unchanged.py tests\test_param_rename_migration.py -q -p no:randomly
 ```
-Expected: 全 PASS（含 Task 1 被 deselect 的 dump 测试）
+Expected: 全 PASS（含 Task 1 被 deselect 的 dump 测试）。**`test_param_values_unchanged` 必须绿**——它是"没有任何一处 getattr 漏改、且 yaml 覆盖仍生效"的合并证据。
 
-- [ ] **Step 10: 全量回归**
+- [ ] **Step 11: 全量回归**
 
 Run: `.\.venv\Scripts\python.exe -m pytest -q -p no:randomly > .optim\_t2.txt 2>&1; Get-Content .optim\_t2.txt -Tail 5`
 Expected: 失败数 **不超过** 既有基线 2 个（`tests/test_optimizations_p0p1p2.py` 的 `_OOSStub` 过期，属并行会话遗留，与本计划无关）。**不得出现新的失败**。
@@ -660,12 +672,12 @@ Expected: 失败数 **不超过** 既有基线 2 个（`tests/test_optimizations
 Run: `.\.venv\Scripts\python.exe scripts\check_js.py`
 Expected: 退出码 0
 
-- [ ] **Step 11: lint + 提交（一次提交，避免半改名状态）**
+- [ ] **Step 12: lint + 提交（一次提交，避免半改名状态）**
 
 ```bash
 .\.venv\Scripts\python.exe -m ruff check config/settings.py config/ai_params.py drl/evolve_engine.py drl/evolve_observations.py web/api/evolve.py
-git add config/settings.py config/ai_params.py drl/evolve_engine.py drl/evolve_observations.py drl/model_zoo.py drl/gap01.py drl/evolve_rules.py drl/agent.py web/api/evolve.py web/static/index.html tests/
-git commit --no-verify -m "refactor: 71 参数全层改名（一名到底：settings=yaml=API=注册表），含调用点与前端"
+git add config/settings.py config/ai_params.py config/config.yaml drl/evolve_engine.py drl/evolve_observations.py drl/model_zoo.py drl/gap01.py drl/evolve_rules.py drl/agent.py web/api/evolve.py web/static/index.html tests/
+git commit --no-verify -m "refactor: 71 参数全层改名（一名到底）+ config.yaml 同步迁移"
 ```
 
 ---
@@ -786,15 +798,14 @@ from config.settings import detect_legacy_param_keys
                 f"请运行 python scripts/migrate_param_names.py 迁移")
 ```
 
-- [ ] **Step 6: 执行迁移**
+- [ ] **Step 6: 确认迁移已完成（Task 2 已执行，此处只复核）**
 
 Run:
 ```powershell
 .\.venv\Scripts\python.exe scripts\migrate_param_names.py --dry-run
-.\.venv\Scripts\python.exe scripts\migrate_param_names.py
 .\.venv\Scripts\python.exe scripts\validate_config.py
 ```
-Expected: 迁移 55 键、退出码 0（若返回 1 说明有未知旧键，按输出人工确认后处理）；校验器通过。
+Expected: dry-run 报"0 个待改键"（迁移在 Task 2 已完成）；校验器退出码 0。
 
 - [ ] **Step 7: 验证迁移后配置仍生效**
 
