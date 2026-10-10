@@ -159,7 +159,17 @@
 
 1. **值不变证明**：迁移前 dump 71 个参数的**实际生效值**（含 config.yaml 覆盖）为 JSON → 迁移后用新名再 dump → 逐一比对断言零变化。
    **边界说明**：此层只证明"settings 字段本身没问题"，**证明不了 159 处调用点都改对了**（调用点漏改时返回的是它自己的内联兜底值，直读字段的 dump 看不见）。
-2. **零残留锁（调用点安全网，载重层）**：扫描仓库断言 `evolve_` 不再出现于 `settings.py` / `evolve_engine.py` / `evolve_observations.py` / `web/api/` / 前端 / `config.yaml` / 当前有效文档；**历史文档豁免**。漏改的调用点必然仍含 `evolve_` 字面量，故由本层兜住。
+2. **零残留锁（调用点安全网，载重层）**——分两种形态，**作用域不同**，这是本设计最易出错之处：
+
+   **(a) 字段名锁（全仓库，排除历史文档/记忆）**：断言那 71 个 `evolve_*` 字段名（迁移映射的键集合，精确匹配）不再出现在运行时代码 / 脚本 / 测试 / 前端 / `config.yaml` / 本阶段文档。字段名形态无歧义（不存在合法的非参数用途），故可全仓库断言。实测基线：573 处，分布于 `drl/evolve_engine.py`(224) / `config/settings.py`(79) / `scripts/validate_config.py`(55) / `config/config.yaml`(55) / 测试 25 文件(115) / `drl/evolve_observations.py`(23) / `drl/model_zoo.py`(3) / `drl/{gap01,evolve_rules,agent}.py`(各 1) / 本阶段 spec(11)。
+
+   **(b) 短名锁（仅限参数面，禁止全仓库断言）**：断言旧短名不再出现于**参数面**位置——`config/ai_params.py` 的注册表键、`drl/evolve_engine.py::config_keys()` 返回的键、`web/api/evolve.py::_CONFIG_KEYS`、前端 `evolveConfig.<名>` 与两个保存函数的载荷键。
+   **为什么不能全仓库断言**：部分旧短名**必须原样保留**，因为它们同时是别的命名空间：
+   - **身份指纹语义键**：`_strategy_drl_identity_config` 里的 `"episodes"`/`"vol_penalty"`/`"oos_min_bars"`/`"backbone"`/`"reward_mode"`… **改了会让全部锚点/模型失效**（本设计首要红线）
+   - **`train_cfg` 键**：`drl/agent.py` 等处的训练配置字典键（如 `"vol_penalty"`/`"oos_min_bars"`）
+   - **无关 JSON 键**：`data/models/*/meta.json` 里的 `"timeframe"`、其他 API 载荷里的 `"enabled"`/`"symbols"`
+
+   **盲替换会破坏无关代码**：实测有 **10 个旧短名属于通用英文词**，在非参数语境大量出现——`timeframe`(221 处/72 文件)、`enabled`(75/32)、`vol_penalty`(32/14)、`oos_min_bars`(24/12)、`symbols`(22/11)、`reject_downshift_after`(2/1)、`factor_miner_interval`/`strategy_drl_interval`/`strategy_drl_replay_capacity`/`strategy_drl_replay_mix_ratio`(各 1)。其余 **61 个短名仅出现在 evolve 语境**，可安全机械替换。**故改名必须逐文件、按语义位置进行，禁止全仓库 find-replace。**
 3. **`getattr` 结构契约（AST 层，比文本 grep 更强）**：用 `ast` 解析全部 `.py`，断言每个 `getattr(settings, "X", ...)` 的 `X` **存在于 `Settings.model_fields`**——不误报注释/文档字符串里的名字，且能抓拼写错误。
 4. **注册表契约更新**：覆盖断言改为"全部 5 组前缀字段" + **反向断言 settings 内不再有 `evolve_*` 字段**。
 5. **迁移脚本测试**：新旧混名 yaml → 键改对、注释保留、幂等（跑两次同结果）、备份生成。
