@@ -73,6 +73,23 @@ def test_no_old_field_names_anywhere():
     assert not hits, f"仍有旧字段名残留: {json.dumps(hits, ensure_ascii=False, indent=2)}"
 
 
+def _status_payload_keys() -> set[str]:
+    """AST：`EvolveEngine.status()` 函数体内所有字典字面量的常量键。
+
+    这是第 5 个参数面（展示载荷）：值来源不动，但键名必须与 settings/config.yaml/
+    注册表/面板读点一致。用 AST 而非文本匹配，避免注释与相邻函数干扰。
+    """
+    src = (ROOT / "drl/evolve_engine.py").read_text(encoding="utf-8", errors="replace")
+    keys: set[str] = set()
+    for node in ast.walk(ast.parse(src)):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "status":
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Dict):
+                    keys |= {k.value for k in sub.keys
+                             if isinstance(k, ast.Constant) and isinstance(k.value, str)}
+    return keys
+
+
 def test_short_names_gone_from_param_surface():
     """② 短名锁（仅参数面；身份指纹/train_cfg/无关 JSON 键除外）。
 
@@ -91,10 +108,24 @@ def test_short_names_gone_from_param_surface():
     body = eng[start:eng.find("\n    def ", start + 10) if eng.find("\n    def ", start + 10) != -1 else len(eng)]
     for name in shorts:
         assert f'"{name}":' not in body, f"config_keys() 仍返回旧短名 {name}"
-    # 前端 evolveConfig.<旧名>
+    # status() 展示载荷的键（第 5 个参数面；Task 3 收口，防未来漂移回旧短名）
+    payload = _status_payload_keys()
+    # 反空转守卫：AST 锚点漂移/字典被掏空时 payload 会退化成"任意键集合"，
+    # 那样下面的"不含旧短名"断言会永远通过——故先钉住 7 个已改名的新键。
+    _renamed_in_status = {"engine_enabled", "engine_symbols", "engine_timeframe",
+                          "factor_interval", "strategy_interval",
+                          "engine_rolling_window", "engine_rollback_threshold"}
+    missing = sorted(_renamed_in_status - payload)
+    assert not missing, f"status() 载荷缺少已改名的新键（AST 锚点漂移或键被删）: {missing}"
+    for name in shorts:
+        assert name not in payload, f"status() 载荷仍返回旧短名 {name}"
+    # 前端 evolveConfig.<旧名> / evolveStatus.<旧名>
     fe = (ROOT / "web/static/index.html").read_text(encoding="utf-8")
     for name in shorts:
         assert f"evolveConfig.{name}" not in fe, f"前端仍用旧短名 {name}"
+        assert f"evolveStatus.{name}" not in fe, f"前端仍读 evolveStatus.{name}"
+        # intKey 是 evolveStatus[d.intKey] 的间接读点（KPI 磁贴），字面量同样必须新名
+        assert f"intKey:'{name}'" not in fe, f"前端 intKey 仍指向旧短名 {name}"
 
 
 def test_no_settings_field_accessor_left():

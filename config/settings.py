@@ -82,15 +82,39 @@ def ccxt_async_proxy_cfg(proxy: Optional[str]) -> dict:
     return {"aiohttp_proxy": proxy}
 
 
+def _read_yaml_utf8(file_path) -> dict:
+    """UTF-8 读取 yaml 原文（中文 Windows 默认 GBK，文本模式打开会 UnicodeDecodeError）。"""
+    import yaml
+    with open(file_path, "r", encoding="utf-8") as f:
+        return yaml.safe_load(f) or {}
+
+
 class _Utf8YamlSource(YamlConfigSettingsSource):
     """UTF-8 读取 config.yaml：pydantic-settings 默认以系统编码（中文 Windows=GBK）
     文本模式打开，UTF-8 中文注释直接 UnicodeDecodeError（启动即崩）。
     """
 
     def _read_file(self, file_path):
-        import yaml
-        with open(file_path, "r", encoding="utf-8") as f:
-            return yaml.safe_load(f) or {}
+        return _read_yaml_utf8(file_path)
+
+
+def detect_legacy_param_keys(yaml_path: Optional[Path] = None) -> list[str]:
+    """检测 config.yaml 里残留的旧参数键（`evolve_*`），返回排序后的键名列表。
+
+    背景：Settings 的 `extra="ignore"` 会让旧键**静默失效**（退回代码默认值）——
+    本仓库踩过这个坑，故启动日志、面板、校验器三处都要把它喊出来。
+    读取失败/文件不存在一律返回空表（检测器自身绝不能拦住启动）。
+    """
+    path = Path(yaml_path) if yaml_path else (ROOT / "config" / "config.yaml")
+    if not path.exists():
+        return []
+    try:
+        raw = _read_yaml_utf8(path)
+    except Exception:  # noqa: BLE001
+        return []
+    if not isinstance(raw, dict):
+        return []
+    return sorted(k for k in raw if isinstance(k, str) and k.startswith("evolve_"))
 
 
 class Settings(BaseSettings):
@@ -515,6 +539,15 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+# 漏迁三道告警之一（启动）：config.yaml 里残留的 evolve_* 旧键会被 extra="ignore"
+# 静默忽略、退回代码默认值——用户以为改的配置生效了，其实没有。必须喊出来。
+_legacy_keys = detect_legacy_param_keys()
+if _legacy_keys:
+    log.warning(
+        "[config] config.yaml 存在 %d 个未迁移的旧参数键（将被忽略并退回默认值）：%s；"
+        "请运行 python scripts/migrate_param_names.py",
+        len(_legacy_keys), ", ".join(_legacy_keys))
 
 
 def _load_proxy_override() -> None:

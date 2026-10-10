@@ -57,6 +57,24 @@ def test_unknown_key_warns_not_blocks(tmp_path, capsys):
     assert any("future_key" in e for e in errs_strict), "strict 下未知键应报错"
 
 
+def _legacy_key() -> str:
+    """旧键名由迁移映射反查：本文件不在字段名锁豁免表内，故不写旧字段名字面量。"""
+    from scripts.migrate_param_names import SHORT_MAP
+    return next(f"evolve_{k}" for k, v in SHORT_MAP.items() if v == "engine_symbols")
+
+
+def test_legacy_param_key_fails_even_without_strict(tmp_path):
+    """漏迁告警之三：evolve_* 旧键必须**明确报错**（会被 Settings 静默忽略）而非普通警告。"""
+    from scripts.validate_config import validate
+    legacy = _legacy_key()
+    p = _write_yaml(tmp_path, f"{legacy}: [BTC/USDT]\nengine_enabled: true\n")
+    errs = validate(p)
+    assert any(legacy in e for e in errs), f"旧键必须报错: {errs}"
+    msg = next(e for e in errs if legacy in e)
+    assert "旧参数名" in msg and "migrate_param_names.py" in msg, msg
+    assert "未知键" not in msg, "旧键不该混同为普通未知键警告"
+
+
 def test_missing_file_fails(tmp_path):
     from scripts.validate_config import validate
     errs = validate(tmp_path / "nope.yaml")

@@ -88,3 +88,86 @@ def test_dump_param_values_covers_71_new_names():
     assert len(values) == 71
     assert "engine_symbols" in values and "factor_episodes" in values
     assert not any(k.startswith("evolve_") for k in values)
+
+
+# ---- 漏迁三道告警（启动 / API+面板 / 校验器）之一：检测函数 ----
+
+def test_detect_legacy_param_keys(tmp_path):
+    """漏迁检测：yaml 里有旧键时必须报出来（extra="ignore" 会静默失效，必须喊）。"""
+    from config import settings as cs
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("engine_enabled: true\nevolve_symbols: [BTC/USDT]\n", encoding="utf-8")
+    keys = cs.detect_legacy_param_keys(cfg)
+    assert keys == ["evolve_symbols"]
+
+
+def test_detect_legacy_param_keys_clean(tmp_path):
+    """已迁移的 yaml 必须返回空。"""
+    from config import settings as cs
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("engine_enabled: true\nengine_symbols: [BTC/USDT]\n", encoding="utf-8")
+    assert cs.detect_legacy_param_keys(cfg) == []
+
+
+def test_detect_legacy_param_keys_reports_all_sorted_and_survives_bad_input(tmp_path):
+    """多个旧键按名排序返回；文件缺失/坏 yaml 返回空表（检测器自身不得拦住启动）。"""
+    from config import settings as cs
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("evolve_timeframe: 1h\nevolve_symbols: [BTC/USDT]\nengine_enabled: true\n",
+                   encoding="utf-8")
+    assert cs.detect_legacy_param_keys(cfg) == ["evolve_symbols", "evolve_timeframe"]
+    assert cs.detect_legacy_param_keys(tmp_path / "missing.yaml") == []
+    bad = tmp_path / "bad.yaml"
+    bad.write_text("evolve_symbols: [BTC/USDT\n  bad: : indent", encoding="utf-8")
+    assert cs.detect_legacy_param_keys(bad) == []
+
+
+def test_real_config_has_no_legacy_keys():
+    """生产 config/config.yaml 零旧键（Task 2 迁移完成的回归锁，替代人工 dry-run）。"""
+    from config.settings import detect_legacy_param_keys
+    assert detect_legacy_param_keys() == [], "config.yaml 又出现 evolve_* 旧键，请跑迁移脚本"
+
+
+# ---- 漏迁三道告警之二：API 暴露 + 面板顶部提示（接线三点） ----
+
+class _StubEvolve:
+    """最小 EvolveEngine 桩：GET /config 只需 config_keys。"""
+
+    config_keys: dict = {}
+
+
+class _StubEngine:
+    evolve = _StubEvolve()
+
+
+def test_evolve_config_api_reports_legacy_keys(monkeypatch):
+    """GET /api/evolve/config 必须把残留旧键带出来（面板据此亮警告）。"""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    import web.api.evolve as ev
+
+    monkeypatch.setattr(ev, "detect_legacy_param_keys", lambda *a, **k: ["evolve_symbols"])
+    app = FastAPI()
+    app.include_router(ev.router)
+    app.state.engine = _StubEngine()
+    r = TestClient(app).get("/api/evolve/config")
+    assert r.status_code == 200, r.text
+    assert r.json()["legacy_keys"] == ["evolve_symbols"], "面板拿不到漏迁告警"
+
+
+def test_panel_legacy_warning_wired_in_three_places():
+    """面板提示块三处接线（ref 声明 / fetchEvolveConfig 赋值 / setup 导出）齐备，
+    且提示块内只用文字+颜色（仓库约定：视图内不得出现文本告警字符）。
+    """
+    fe = (ROOT / "web/static/index.html").read_text(encoding="utf-8")
+    assert "const aiLegacyKeys = ref([])" in fe, "缺 ref 声明"
+    start = fe.find("async function fetchEvolveConfig")
+    assert start != -1
+    body = fe[start:fe.find("\n    async function ", start + 10)]
+    assert "aiLegacyKeys.value = " in body and "d.legacy_keys" in body, "fetchEvolveConfig 未赋值"
+    assert "aiMeta, aiGroupOpen, aiLegacyKeys," in fe, "setup 未导出 aiLegacyKeys"
+    assert 'v-if="aiLegacyKeys.length"' in fe and "aiLegacyKeys.join" in fe, "模板缺提示块"
+    blk_start = fe.find('v-if="aiLegacyKeys.length"')
+    blk = fe[blk_start:fe.find('v-for="g in aiMeta.groups"', blk_start)]
+    assert "⚠" not in blk, "提示块不得出现文本告警字符"

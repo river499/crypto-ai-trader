@@ -157,8 +157,15 @@ def validate(cfg_path: Path, strict: bool = False) -> list[str]:
         if field in data:
             errs += _check_value(field, data[field], expected, rules)
     # 未知键：strict 报错，否则警告（提示但不阻断，向前兼容新增键）
+    # 例外：evolve_* 是**旧参数名**（阶段二已全层改名）——Settings 的 extra="ignore"
+    # 会让它们静默失效、退回代码默认值，属"配置写了但不生效"的高危情形，必须明确报错。
     unknown = [k for k in data if k not in SCHEMA]
     for k in unknown:
+        if k.startswith("evolve_"):
+            errs.append(
+                f"{k}: 旧参数名（阶段二已改名）。该键会被 Settings 静默忽略并退回默认值，"
+                f"请运行 python scripts/migrate_param_names.py 迁移")
+            continue
         msg = f"{k}: 未知键（不在内置 schema，请确认拼写）"
         errs.append(msg) if strict else print(f"[WARN] {msg}")
     return errs

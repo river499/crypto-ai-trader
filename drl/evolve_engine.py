@@ -1818,10 +1818,13 @@ class EvolveEngine(EvolveObservationsMixin):
         return {
             "running": self._running,
             "paused": self._paused,
-            "enabled": self._enabled,
-            "symbols": self._symbols,
+            # 展示载荷键按新参数名（一名到底）：值来源不变，仅键名与 settings/config.yaml/
+            # 注册表/面板读点对齐（第 5 个参数面）。非参数键（running/paused/current_symbol/
+            # stall_rounds/tasks_alive/supervisor/anchor/管线名）语义与原样保留。
+            "engine_enabled": self._enabled,
+            "engine_symbols": self._symbols,
             "current_symbol": self._symbols[self._symbol_idx % len(self._symbols)],
-            "timeframe": self._effective_timeframe(),
+            "engine_timeframe": self._effective_timeframe(),
             "factor_miner": self._pipeline_view("factor_miner", self._factor_miner_status, anchors["factor_miner"]),
             "strategy_drl": self._pipeline_view("strategy_drl", self._strategy_drl_status, anchors["strategy_drl"]),
             # 2026-10 谱系隔离：当前配置谱系名（DRL_<品种>_<周期>_<指纹>）——
@@ -1831,10 +1834,10 @@ class EvolveEngine(EvolveObservationsMixin):
             # 锚点（回退基线）画像：fitness 数值 + 口径凭证，前端据此解释"为什么不接受"
             "anchor": anchors,
             "stall_rounds": self._stall_rounds,
-            "factor_miner_interval": self._factor_miner_interval,
-            "strategy_drl_interval": self._strategy_drl_interval,
-            "rolling_window": self._rolling_window,
-            "rollback_threshold": self._rollback_threshold,
+            "factor_interval": self._factor_miner_interval,
+            "strategy_interval": self._strategy_drl_interval,
+            "engine_rolling_window": self._rolling_window,
+            "engine_rollback_threshold": self._rollback_threshold,
             "tasks_alive": tasks_alive,
             # 保活状态：巡检心跳、各循环存活情况、自愈次数与降级判定
             "supervisor": supervisor,

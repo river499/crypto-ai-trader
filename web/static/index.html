@@ -3552,9 +3552,9 @@
 <transition name="page" mode="out-in">  <!-- view: evolve -->
     <section v-if="view==='evolve'" class="evolve-page">
       <div class="page-head evolve-page-head"><div class="page-actions">
-        <button class="mac-btn" v-if="!evolveStatus.paused" @click="evolvePause()" :disabled="!evolveStatus.running || !evolveStatus.enabled" title="暂停持续训练（不停止进程）"><svg width="13" height="13"><use href="#i-pause"/></svg>暂停</button>
-        <button class="mac-btn primary" v-else @click="evolveResume()" :disabled="!evolveStatus.running || !evolveStatus.enabled" title="恢复持续训练"><svg width="13" height="13"><use href="#i-play"/></svg>恢复</button>
-        <button class="mac-btn" v-if="!evolveStatus.enabled" @click="evolveEnable()" :disabled="!evolveStatus.running" title="启用自动进化"><svg width="13" height="13"><use href="#i-power"/></svg>启用</button>
+        <button class="mac-btn" v-if="!evolveStatus.paused" @click="evolvePause()" :disabled="!evolveStatus.running || !evolveStatus.engine_enabled" title="暂停持续训练（不停止进程）"><svg width="13" height="13"><use href="#i-pause"/></svg>暂停</button>
+        <button class="mac-btn primary" v-else @click="evolveResume()" :disabled="!evolveStatus.running || !evolveStatus.engine_enabled" title="恢复持续训练"><svg width="13" height="13"><use href="#i-play"/></svg>恢复</button>
+        <button class="mac-btn" v-if="!evolveStatus.engine_enabled" @click="evolveEnable()" :disabled="!evolveStatus.running" title="启用自动进化"><svg width="13" height="13"><use href="#i-power"/></svg>启用</button>
         <span class="evolve-panel" @click.stop>
           <button class="mac-btn evolve-panel-btn" :class="{open:evolvePanelOpen}" data-form-key="evolvePanel" aria-haspopup="true" :aria-expanded="evolvePanelOpen?'true':'false'" @click.stop="toggleEvolvePanel()"><svg width="13" height="13"><use href="#i-settings"/></svg>配置 / 触发</button>
           <Teleport to="body">
@@ -3592,6 +3592,13 @@
               <div class="evolve-pop-group">
                 <div class="mac-label" style="display:flex;align-items:center;gap:6px">AI 参数中心
                   <span style="font-weight:400;color:var(--muted);font-size:var(--fs-caption)">按系统分组 · ★=已实测推荐值 · 核心=默认展开项 · <svg width="11" height="11" style="vertical-align:-1px"><use href="#i-alert"/></svg>=依赖提示</span>
+                </div>
+                <!-- 漏迁告警：纯文字 + 橙色（仓库约定：视图内不得出现文本告警字符） -->
+                <div v-if="aiLegacyKeys.length" class="mac-card" style="margin-top:6px;padding:6px 9px;border:1px solid #f59e0b">
+                  <div style="color:#f59e0b;font-size:var(--fs-caption)">
+                    检测到 {{aiLegacyKeys.length}} 个未迁移的旧参数键（当前被忽略、正在用默认值）：
+                    {{aiLegacyKeys.join(', ')}} —— 请运行 python scripts/migrate_param_names.py
+                  </div>
                 </div>
                 <div v-for="g in aiMeta.groups" :key="g.key" style="margin-top:8px;border:1px solid var(--border);border-radius:8px;overflow:hidden">
                   <button class="mac-input" style="width:100%;display:flex;align-items:center;gap:6px;border:0;border-radius:0;text-align:left"
@@ -3636,8 +3643,8 @@
               <div class="evolve-pop-group">
                 <div class="mac-label">手动触发训练</div>
                 <div class="evolve-trigger-stack">
-                  <button class="mac-btn cyan" @click="triggerFactorMiner()" :disabled="!evolveStatus.running || !evolveStatus.enabled || evolveStatus.factor_miner?.active"><svg width="13" height="13"><use href="#i-dna"/></svg>{{evolveStatus.factor_miner?.active ? '因子挖掘中…' : '立即因子挖掘'}}</button>
-                  <button class="mac-btn purple" @click="triggerStrategyDrl()" :disabled="!evolveStatus.running || !evolveStatus.enabled || evolveStatus.strategy_drl?.active"><svg width="13" height="13"><use href="#i-brain"/></svg>{{evolveStatus.strategy_drl?.active ? '策略训练中…' : '立即策略训练'}}</button>
+                  <button class="mac-btn cyan" @click="triggerFactorMiner()" :disabled="!evolveStatus.running || !evolveStatus.engine_enabled || evolveStatus.factor_miner?.active"><svg width="13" height="13"><use href="#i-dna"/></svg>{{evolveStatus.factor_miner?.active ? '因子挖掘中…' : '立即因子挖掘'}}</button>
+                  <button class="mac-btn purple" @click="triggerStrategyDrl()" :disabled="!evolveStatus.running || !evolveStatus.engine_enabled || evolveStatus.strategy_drl?.active"><svg width="13" height="13"><use href="#i-brain"/></svg>{{evolveStatus.strategy_drl?.active ? '策略训练中…' : '立即策略训练'}}</button>
                 </div>
               </div>
               <div class="evolve-pop-group evolve-pop-anchor" v-if="evolveAnchorIssues.length" :style="{borderColor: evolveAnchorLocked ? 'rgba(245,71,94,.45)' : 'rgba(245,158,10,.3)'}">
@@ -5129,13 +5136,17 @@ const app = createApp({
     const drlOos = reactive({model:'', data_source:'demo', symbol:'BTC/USDT', timeframe:'4h',
                              limit:500, csv_path:'', loading:false, result:null});
     // ---- 持续进化引擎 ----
+    // 2026-10 参数改名（第 5 个参数面）：本地默认键与 /evolve/status 载荷键统一为新参数名
+    // （engine_enabled / engine_symbols / factor_interval / strategy_interval /
+    //  engine_rolling_window / engine_rollback_threshold）；
+    // 非参数键（running/paused/current_symbol/supervisor/管线名 factor_miner·strategy_drl）不变。
     const evolveStatus = reactive({
-      running:false, paused:false, enabled:true,
+      running:false, paused:false, engine_enabled:true,
       factor_miner:{active:false, last_run:0, episode:0, fitness:0, symbol:''},
       strategy_drl:{active:false, last_run:0, episode:0, fitness:0, symbol:''},
-      factor_miner_interval:60, strategy_drl_interval:60,
-      rolling_window:5000, rollback_threshold:0.95,
-      symbols:["BTC/USDT","ETH/USDT","SOL/USDT"], current_symbol:"BTC/USDT",
+      factor_interval:60, strategy_interval:60,
+      engine_rolling_window:5000, engine_rollback_threshold:0.95,
+      engine_symbols:["BTC/USDT","ETH/USDT","SOL/USDT"], current_symbol:"BTC/USDT",
       supervisor:null,   // 保活监督状态（巡检心跳/自愈次数/降级判定），由 /evolve/status 注入
     });
     const evolveVersions = ref([]);
@@ -5311,6 +5322,9 @@ const app = createApp({
     });
     // AI 参数中心（2026-10 重设计）：分组元数据来自 /evolve/config 的 meta
     const aiMeta = reactive({groups:[]});
+    // 漏迁告警（三道告警之一，面板）：/evolve/config 报出的 config.yaml 残留旧键（evolve_*）
+    // ——这些键被 Settings 的 extra="ignore" 静默忽略、退回代码默认值，故在面板顶部亮橙色提示。
+    const aiLegacyKeys = ref([]);
     const aiGroupOpen = reactive({});   // 每组折叠态；首次按 meta.collapsed 初始化
     // 最近一次从 /evolve/config 拿到的后端真值（增量保存的比对基线）
     let aiConfigSnapshot = {};
@@ -5328,6 +5342,8 @@ const app = createApp({
             if (aiGroupOpen[g.key] === undefined) aiGroupOpen[g.key] = !g.collapsed;
           }
         }
+        // 漏迁告警：后端报出残留旧键时置位；后端已无残留（如刚迁完）则清零，不显示陈旧告警
+        aiLegacyKeys.value = (d && Array.isArray(d.legacy_keys)) ? d.legacy_keys : [];
       } catch(e) { console.warn('[evolve] 配置加载失败', e); }
     }
     async function saveEvolveConfig() {
@@ -5684,13 +5700,13 @@ const app = createApp({
       void clock.value;                 // 挂秒级时钟：下次训练倒计时每秒刷新
       const nowSec = Date.now() / 1000;
       const defs = [
-        { key:'factor_miner', label:'因子挖掘', intKey:'factor_miner_interval' },
-        { key:'strategy_drl', label:'策略 DRL', intKey:'strategy_drl_interval' },
+        { key:'factor_miner', label:'因子挖掘', intKey:'factor_interval' },
+        { key:'strategy_drl', label:'策略 DRL', intKey:'strategy_interval' },
       ];
       return defs.map(d => {
         const p = evolveStatus[d.key] || {};
         let state, glow, valueCls;
-        if (!evolveStatus.running || !evolveStatus.enabled) { state='已停用'; glow='plain'; valueCls=''; }
+        if (!evolveStatus.running || !evolveStatus.engine_enabled) { state='已停用'; glow='plain'; valueCls=''; }
         else if (evolveStatus.paused) { state='已暂停'; glow='amber'; valueCls='warn'; }
         else if (sup.loops_alive && sup.loops_alive[d.key] === false) { state='已停训'; glow='red'; valueCls='neg'; }
         else { state='运行中'; glow='green'; valueCls='pos'; }
@@ -5724,7 +5740,7 @@ const app = createApp({
       }
       // ④ 引擎保活：supervisor 降级判定 + 心跳/自愈
       let kaVal = '—', kaGlow = 'plain', kaCls = '', kaSub = '状态未知';
-      if (evolveStatus.running && evolveStatus.enabled) {
+      if (evolveStatus.running && evolveStatus.engine_enabled) {
         kaVal = sup.degraded ? '降级' : '正常';
         kaGlow = sup.degraded ? 'red' : 'plain';
         kaCls = sup.degraded ? 'neg' : '';
@@ -7213,7 +7229,7 @@ const app = createApp({
       .concat([{v:'当前品种', l:'当前品种 ('+(liveStatus.symbol||'BTC/USDT')+')'}]));
     const iterStrategyOptions = computed(()=> [{v:'',l:'当前策略 ('+currentStrategy.value+')'}]
       .concat(filteredStrategyList.value.map(s=>({v:s.name,l:s.name}))));
-    const evolveTfOptions = computed(()=> [{v:'',l:'跟随默认('+(evolveStatus.timeframe||'1h')+')'}]
+    const evolveTfOptions = computed(()=> [{v:'',l:'跟随默认('+(evolveStatus.engine_timeframe||'1h')+')'}]
       .concat([['1m','1分钟'],['5m','5分钟'],['15m','15分钟'],['30m','30分钟'],['1h','1小时'],['4h','4小时'],['1d','1天']].map(([v,l])=>({v,l}))));
 
     const dashTickers = ref([]);
@@ -8756,7 +8772,7 @@ const app = createApp({
       evolveEnable, evolveDisable, triggerFactorMiner, triggerStrategyDrl,
       evolveAnchorIssues, evolveAnchorLocked, resetEvolveAnchor,
       evolveConfig, fetchEvolveConfig, saveEvolveConfig,
-      aiMeta, aiGroupOpen, saveAiParams, useRecommended,
+      aiMeta, aiGroupOpen, aiLegacyKeys, saveAiParams, useRecommended,
       evolveFailStreak, evolveRoundsErr,
       evolveRounds, evolveCurveModel, evolveCurveHasData, evolveCurveStat, fetchEvolveRounds, renderEvolveCurve, setEvolveCurveModel, setEvolveRange, evolveCurveNote, evolveExtra,
       // 2026-10 谱系隔离：曲线谱系切换（/evolve/lineages）

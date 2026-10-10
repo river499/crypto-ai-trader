@@ -6,6 +6,7 @@ import re
 from fastapi import APIRouter, HTTPException, Query, Request
 
 from config.ai_params import editable_keys
+from config.settings import detect_legacy_param_keys
 
 
 router = APIRouter(prefix="/api/evolve", tags=["evolve"])
@@ -116,10 +117,15 @@ async def status(request: Request):
 
 @router.get("/config")
 async def get_config(request: Request):
-    """查询当前持续进化可配置项 + AI 参数注册表元数据（面板分组渲染用）。"""
+    """查询当前持续进化可配置项 + AI 参数注册表元数据（面板分组渲染用）。
+
+    `legacy_keys`：config.yaml 里残留的 evolve_* 旧键（会被 Settings 静默忽略、
+    退回默认值）——面板据此在 AI 参数中心顶部亮警告，避免"改了不生效"。
+    """
     from config.ai_params import registry
     evolve = _get_evolve(request)
-    return {"config": evolve.config_keys, "meta": registry()}
+    return {"config": evolve.config_keys, "meta": registry(),
+            "legacy_keys": detect_legacy_param_keys()}
 
 
 @router.post("/config")
