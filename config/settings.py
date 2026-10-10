@@ -175,7 +175,10 @@ class Settings(BaseSettings):
     evolve_factor_miner_interval: int = 60     # 因子挖掘训练间隔：60s（连续训练）
     # 2026-10 架构决策：策略DRL 配置关闭（false）——保留因子DRL→因子信号直通
     # （combo 路径）。关闭 = 训练循环/观测/门链不触发，代码保留可逆。
-    evolve_strategy_drl_enabled: bool = True
+    # 2026-10 架构决策（证据校准）：默认 False —— 策略DRL 实测 82 轮 0 接受
+    # （val 门 + 跨标 OOS 双重过滤下无正贡献），已由用户确认放弃、保留代码可逆。
+    # config.yaml 亦为 false；两者一致后，删掉 yaml 行不会意外开启训练。
+    evolve_strategy_drl_enabled: bool = False
     evolve_strategy_drl_interval: int = 60      # 策略 DRL 训练间隔：60s（连续训练）
     evolve_rolling_window: int = 5000             # 滚动窗口K线数
     evolve_factor_miner_episodes: int = 8         # 每轮因子挖掘训练轮数（连续训练取小值）
@@ -193,6 +196,9 @@ class Settings(BaseSettings):
     #           对齐"扣成本后能赚多少"，高换手组合被真实成本压制。
     # 注意：改口径会触发锚点不可比 → 自动重建基线（config 指纹含此项）。
     evolve_factor_miner_fitness_mode: str = "net"
+    # 换手成本（单边）：默认 0.002 = 0.1%×2（OKX 现货 taker 双边，保守口径）。
+    # 合约口径（taker 0.05%×2=0.001）见 exchange_contract_taker_fee；改此项会
+    # 触发锚点不可比 → 自动重建基线。
     evolve_factor_miner_cost_per_turn: float = 0.002   # 方向翻转双边费率（fee 0.1% ×2）
     # ---- 2026-10 交易所费率配置（OKX 用户费率，回测默认值引用；web/API 可覆盖） ----
     # 现货：maker 0.08% / taker 0.1%（用户 OKX 账户实测）
@@ -210,7 +216,7 @@ class Settings(BaseSettings):
     #   episodes=40  → val +0.0130、OOS -0.0032
     #   episodes=150 → val +0.0196、OOS +0.0161（仅手续费口径；含滑点 -0.0129）
     # 8 轮远在学习曲线的起点之前；1h/k=8 下 32 轮实测 14.2s，128 轮 ≈57s，
-    # 仍在 evolve_train_time_budget=120s 预算内（预算本身就是 CPU 上限，超时提前收尾）。
+    # 仍在 evolve_train_time_budget=300s 预算内（预算本身就是 CPU 上限，超时提前收尾）。
     evolve_strategy_drl_episodes: int = 128
     # 策略 DRL 网络规模：导出 Pine 时权重必须整段内联，故默认取「装得进 Pine」的组合。
     # 旧配置 state_window=20 + hidden=[64,64] = 21184 权重 ≈700KB 脚本 → 进化产物

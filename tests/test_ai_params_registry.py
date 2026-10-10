@@ -73,3 +73,19 @@ def test_list_annotations_get_list_type():
         if name.startswith("evolve_") and "list" in str(Settings.model_fields[name].annotation):
             short = name[len("evolve_"):]
             assert PARAMS[short]["type"] == "list", f"{short} 应为 list 实为 {PARAMS[short]['type']}"
+
+
+def test_calibrated_defaults_match_registry_recommended():
+    """已校准项的 settings 代码默认值 == 注册表推荐值（防两处漂移）。"""
+    from config.settings import Settings
+    from config.ai_params import PARAMS, settings_field
+    calibrated = ["strategy_drl_enabled", "factor_miner_episodes",
+                  "strategy_drl_episodes", "vol_penalty", "oos_min_bars",
+                  "rolling_window", "rollback_threshold", "train_time_budget",
+                  "factor_miner_cost_per_turn", "factor_miner_fitness_mode",
+                  "factor_miner_interval"]
+    for short in calibrated:
+        field = Settings.model_fields[settings_field(short)]
+        assert field.default == PARAMS[short]["recommended"], (
+            f"{short}: settings 默认 {field.default!r} != 注册表推荐 "
+            f"{PARAMS[short]['recommended']!r}")
