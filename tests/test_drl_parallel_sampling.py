@@ -128,9 +128,9 @@ def test_evolve_train_cfg_scaled_default(monkeypatch):
     """持续进化默认 n_episodes=16、collect_workers 透传（0=自动）。"""
     from config.settings import settings
     from drl.evolve_engine import _strategy_drl_train_cfg
-    monkeypatch.setattr(settings, "evolve_strategy_drl_n_episodes", 16,
+    monkeypatch.setattr(settings, "strategy_n_episodes", 16,
                         raising=False)
-    monkeypatch.setattr(settings, "evolve_strategy_drl_collect_workers", 0,
+    monkeypatch.setattr(settings, "strategy_collect_workers", 0,
                         raising=False)
     cfg = _strategy_drl_train_cfg(8)
     assert cfg["n_episodes"] == 16
@@ -141,7 +141,7 @@ def test_evolve_train_cfg_collect_workers_override(monkeypatch):
     """settings 显式指定线程数生效。"""
     from config.settings import settings
     from drl.evolve_engine import _strategy_drl_train_cfg
-    monkeypatch.setattr(settings, "evolve_strategy_drl_collect_workers", 2,
+    monkeypatch.setattr(settings, "strategy_collect_workers", 2,
                         raising=False)
     cfg = _strategy_drl_train_cfg(8)
     assert cfg["collect_workers"] == 2

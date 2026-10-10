@@ -6,8 +6,8 @@ from fastapi.testclient import TestClient
 class _StubEvolve:
     """最小 EvolveEngine 桩：只提供 config_keys 与 apply_config。"""
 
-    config_keys = {"symbols": ["BTC/USDT"], "timeframe": "15m",
-                   "factor_miner_episodes": 8, "strategy_drl_enabled": False}
+    config_keys = {"engine_symbols": ["BTC/USDT"], "engine_timeframe": "15m",
+                   "factor_episodes": 8, "strategy_enabled": False}
 
     async def apply_config(self, changes):
         return {"ok": True, "applied": changes, "persisted": False}
@@ -32,7 +32,7 @@ def test_config_get_returns_registry_meta(api):
     r = api.get("/api/evolve/config")
     assert r.status_code == 200, r.text
     d = r.json()
-    assert d["config"]["factor_miner_episodes"] == 8
+    assert d["config"]["factor_episodes"] == 8
     groups = d["meta"]["groups"]
     assert [g["key"] for g in groups] == ["factor", "strategy", "evolve", "risk", "advanced"]
     assert sum(len(g["params"]) for g in groups) == 71
@@ -44,24 +44,24 @@ def test_config_whitelist_frozen_contract():
     """白名单键集合冻结：改注册表不能悄悄加/减可热改项。"""
     from web.api.evolve import _CONFIG_KEYS
     expected = {
-        "symbols", "timeframe", "factor_miner_interval", "strategy_drl_interval",
-        "strategy_drl_enabled", "rolling_window", "rollback_threshold",
-        "factor_miner_episodes", "strategy_drl_episodes", "vol_penalty",
-        "oos_min_bars", "cross_symbol_oos", "min_new_bars", "confirm_shrink",
-        "factor_miner_fitness_mode", "factor_miner_cost_per_turn",
-        "factor_miner_net_fitness_scale",
-        "strategy_drl_walkforward_obs", "strategy_drl_walkforward_folds",
-        "strategy_drl_walkforward_bars", "walkforward_min_trades",
-        "strategy_drl_reset_after_rejects",
-        "gap01_obs", "gap01_folds", "gap01_bars", "gap01_min_trades",
-        "gap01_cost_multiplier", "gap01_fail_reset_after", "gap01_stable_pass_required",
-        "strategy_drl_longwindow_obs", "strategy_drl_longwindow_30d_bars",
-        "strategy_drl_longwindow_90d_bars", "strategy_drl_longwindow_every_n",
-        "train_time_budget", "min_train_gap_sec", "train_on_demo", "anchor_max_fitness",
-        "strategy_drl_population", "strategy_drl_n_episodes",
-        "strategy_drl_ppo_epochs", "strategy_drl_min_trade_zone",
-        "strategy_drl_replay_capacity", "strategy_drl_replay_mix_ratio",
-        "reject_downshift_after",
+        "engine_symbols", "engine_timeframe", "factor_interval", "strategy_interval",
+        "strategy_enabled", "engine_rolling_window", "engine_rollback_threshold",
+        "factor_episodes", "strategy_episodes", "risk_vol_penalty",
+        "risk_oos_min_bars", "risk_cross_symbol_oos", "engine_min_new_bars", "confirm_shrink",
+        "factor_fitness_mode", "factor_cost_per_turn",
+        "factor_net_fitness_scale",
+        "obs_walkforward_enabled", "obs_walkforward_folds",
+        "obs_walkforward_bars", "obs_walkforward_min_trades",
+        "strategy_reset_after_rejects",
+        "obs_gap01_enabled", "obs_gap01_folds", "obs_gap01_bars", "obs_gap01_min_trades",
+        "obs_gap01_cost_multiplier", "obs_gap01_fail_reset_after", "obs_gap01_stable_pass_required",
+        "obs_longwindow_enabled", "obs_longwindow_30d_bars",
+        "obs_longwindow_90d_bars", "obs_longwindow_every_n",
+        "factor_train_time_budget", "engine_min_train_gap_sec", "engine_train_on_demo", "engine_anchor_max_fitness",
+        "strategy_population", "strategy_n_episodes",
+        "strategy_ppo_epochs", "strategy_min_trade_zone",
+        "strategy_replay_capacity", "strategy_replay_mix_ratio",
+        "engine_reject_downshift_after",
         "exchange_spot_maker_fee", "exchange_spot_taker_fee",
         "exchange_contract_maker_fee", "exchange_contract_taker_fee",
         "exchange_contract_funding_rate",
@@ -78,6 +78,6 @@ def test_config_post_rejects_unknown_key(api):
 
 def test_config_post_accepts_registry_key(api):
     """注册表内的可热改键可提交（走 stub apply_config）。"""
-    r = api.post("/api/evolve/config", json={"factor_miner_episodes": 16})
+    r = api.post("/api/evolve/config", json={"factor_episodes": 16})
     assert r.status_code == 200, r.text
-    assert r.json()["applied"]["factor_miner_episodes"] == 16
+    assert r.json()["applied"]["factor_episodes"] == 16

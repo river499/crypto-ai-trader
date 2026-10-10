@@ -85,9 +85,9 @@ async def main() -> dict:
     if df is None or len(df) == 0:
         raise SystemExit("K线获取失败")
     df = df.iloc[-args.bars:]
-    sw = max(1, int(getattr(settings, "evolve_strategy_drl_state_window", 4)))
+    sw = max(1, int(getattr(settings, "strategy_state_window", 4)))
     warmup = max(300, sw * 50)
-    vol = float(getattr(settings, "evolve_vol_penalty", 40.0))
+    vol = float(getattr(settings, "risk_vol_penalty", 40.0))
 
     print(f"模型: v{_model_version} | bars={len(df)} folds={args.folds} "
           f"fee={args.fee} slip={args.slip_base} vs {args.slip_stress}")

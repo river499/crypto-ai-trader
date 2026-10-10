@@ -50,7 +50,7 @@ class ModelZoo:
         self.models_dir = models_dir
         self.models_dir.mkdir(parents=True, exist_ok=True)
         # P4-A5：最大版本数改为可配置（此前硬编码模块常量 _MAX_VERSIONS=10，
-        # settings.evolve_max_versions 是死配置，用户修改无效）
+        # settings.engine_max_versions 是死配置，用户修改无效）
         self.max_versions = max(1, int(max_versions or _DEFAULT_MAX_VERSIONS))
         # 锚点 _meta 缓存：name -> ((best 文件 mtime_ns, size), meta dict)
         self._best_meta_cache: dict[str, tuple[tuple, dict]] = {}
@@ -502,7 +502,7 @@ class ModelZoo:
         （保留回退保护），只打 source_unknown 标记供前端提示。
         P0：再多一道量级闸——demo 锚点在旧版本里写盘时曾把 data_source 抹掉
         （现场 strategy_drl 的锚点 fitness=1267 且来源为空，导致每轮必回退的
-        永久锁死）。对来源缺失的锚点，若 fitness 超过 settings.evolve_anchor_max_fitness
+        永久锁死）。对来源缺失的锚点，若 fitness 超过 settings.engine_anchor_max_fitness
         量级上限（默认 50，真实行情收益不可能达到），直接判不可比，解除锁死。
         """
         meta = self._load_meta(name)
@@ -555,7 +555,7 @@ class ModelZoo:
         if info["source_unknown"] and not info["data_source"]:
             try:
                 from config.settings import settings as _st
-                cap = float(getattr(_st, "evolve_anchor_max_fitness", 0.0) or 0.0)
+                cap = float(getattr(_st, "engine_anchor_max_fitness", 0.0) or 0.0)
             except Exception:  # noqa: BLE001
                 cap = 0.0
             if cap > 0 and info["fitness"] is not None:

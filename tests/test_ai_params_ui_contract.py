@@ -61,7 +61,7 @@ def test_recommended_value_rendered_and_click_to_fill():
     """推荐值本体 + 一键采用：渲染在参数行内，且真能填回 evolveConfig。"""
     row = _param_row()
     assert "推荐 <b" in row, "推荐值本体未渲染"
-    assert "p.recommended === false" in row, "推荐值需处理 false（如 strategy_drl_enabled）"
+    assert "p.recommended === false" in row, "推荐值需处理 false（如 strategy_enabled）"
     assert '@click="useRecommended(p)"' in row, "缺一键采用按钮"
     assert 'v-if="p.editable"' in row, "采用按钮只对可热改参数显示"
     start = HTML.find("function useRecommended(p)")

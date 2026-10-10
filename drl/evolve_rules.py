@@ -29,7 +29,7 @@ def _should_rollback(new_fit: float, old_fit: Optional[float], threshold: float)
 def _should_from_scratch_reset(reject_streak: int, threshold: int) -> bool:
     """连续拒绝达到阈值时，下一轮强制 from-scratch 重训（0=关闭）。
 
-    对齐 factor_miner 的 evolve_factor_miner_reset_after_rejects 先例：续训会
+    对齐 factor_miner 的 factor_reset_after_rejects 先例：续训会
     困在老化基线上（"永久连拒"），周期重置可跳出局部区域重新探索。
     """
     threshold = int(threshold or 0)

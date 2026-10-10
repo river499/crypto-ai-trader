@@ -1,4 +1,4 @@
-"""AI 参数注册表契约：71 个 evolve_* 字段全覆盖 + 元数据完整 + 分组有效
+"""AI 参数注册表契约：71 个参数字段（5 组前缀）全覆盖 + 元数据完整 + 分组有效
 + 与引擎的边界/键集单向一致（注册表服从 drl/evolve_engine.py）。
 """
 import ast
@@ -20,7 +20,7 @@ def _engine_func(name: str) -> ast.AST:
 
 
 def _engine_check_bounds() -> dict[str, dict[str, float]]:
-    """从 apply_config 的 `_check("短名", ..., min_v=?, max_v=?)` 调用点抽边界。
+    """从 apply_config 的 `_check("参数名", ..., min_v=?, max_v=?)` 调用点抽边界。
 
     用 ast 而非正则：调用点存在跨行与嵌套括号写法（如
     `conv=lambda v: max(1000, int(v))`），正则的非贪婪括号匹配会错位。
@@ -43,18 +43,22 @@ def _engine_check_bounds() -> dict[str, dict[str, float]]:
     return out
 
 
-def _evolve_fields() -> set[str]:
-    """settings 里全部 evolve_* 字段名（用类属性，避免 pydantic 废弃告警）。"""
+# 参数面字段的 5 组前缀（改名后：一名到底，键名即字段名）
+PARAM_PREFIXES = ("factor_", "strategy_", "engine_", "risk_", "obs_")
+
+
+def _param_fields() -> set[str]:
+    """settings 里全部参数面字段名（按 5 组前缀，用类属性避免 pydantic 废弃告警）。"""
     from config.settings import Settings
-    return {k for k in Settings.model_fields if k.startswith("evolve_")}
+    return {k for k in Settings.model_fields if k.startswith(PARAM_PREFIXES)}
 
 
-def test_registry_covers_all_evolve_fields():
-    """注册表必须覆盖 settings 的全部 evolve_* 字段（一个不漏、不多余）。"""
-    from config.ai_params import PARAMS, settings_field
-    covered = {settings_field(short) for short in PARAMS}
-    fields = _evolve_fields()
-    assert len(fields) == 71, f"settings evolve_* 字段数变化: {len(fields)}"
+def test_registry_covers_all_param_fields():
+    """注册表必须覆盖 settings 的全部参数字段（一个不漏、不多余）。"""
+    from config.ai_params import PARAMS
+    covered = set(PARAMS)
+    fields = _param_fields()
+    assert len(fields) == 71, f"settings 参数字段数变化: {len(fields)}"
     assert covered == fields, f"缺: {sorted(fields - covered)} 多: {sorted(covered - fields)}"
 
 
@@ -109,25 +113,25 @@ def test_list_annotations_get_list_type():
     from config.ai_params import PARAMS
     from config.settings import Settings
     for name in Settings.model_fields:
-        if name.startswith("evolve_") and "list" in str(Settings.model_fields[name].annotation):
-            short = name[len("evolve_"):]
-            assert PARAMS[short]["type"] == "list", f"{short} 应为 list 实为 {PARAMS[short]['type']}"
+        if name.startswith(PARAM_PREFIXES) and "list" in str(Settings.model_fields[name].annotation):
+            assert PARAMS[name]["type"] == "list", f"{name} 应为 list 实为 {PARAMS[name]['type']}"
 
 
 def test_calibrated_defaults_match_registry_recommended():
     """已校准项的 settings 代码默认值 == 注册表推荐值（防两处漂移）。"""
     from config.settings import Settings
-    from config.ai_params import PARAMS, settings_field
-    calibrated = ["strategy_drl_enabled", "factor_miner_episodes",
-                  "strategy_drl_episodes", "vol_penalty", "oos_min_bars",
-                  "rolling_window", "rollback_threshold", "train_time_budget",
-                  "factor_miner_cost_per_turn", "factor_miner_fitness_mode",
-                  "factor_miner_interval"]
-    for short in calibrated:
-        field = Settings.model_fields[settings_field(short)]
-        assert field.default == PARAMS[short]["recommended"], (
-            f"{short}: settings 默认 {field.default!r} != 注册表推荐 "
-            f"{PARAMS[short]['recommended']!r}")
+    from config.ai_params import PARAMS
+    calibrated = ["strategy_enabled", "factor_episodes",
+                  "strategy_episodes", "risk_vol_penalty", "risk_oos_min_bars",
+                  "engine_rolling_window", "engine_rollback_threshold",
+                  "factor_train_time_budget",
+                  "factor_cost_per_turn", "factor_fitness_mode",
+                  "factor_interval"]
+    for name in calibrated:
+        field = Settings.model_fields[name]
+        assert field.default == PARAMS[name]["recommended"], (
+            f"{name}: settings 默认 {field.default!r} != 注册表推荐 "
+            f"{PARAMS[name]['recommended']!r}")
 
 
 def test_registry_bounds_never_exceed_engine_bounds():
@@ -164,7 +168,7 @@ def test_registry_bounds_never_exceed_engine_bounds():
 
 
 def test_editable_keys_all_returned_by_engine_config_keys():
-    """UI 依赖方向锁：editable 短名必须全部是 config_keys() 返回字典的键。
+    """UI 依赖方向锁：editable 参数名必须全部是 config_keys() 返回字典的键。
 
     面板读 evolveConfig[p.key]，引擎不返回该键 → 值恒为 undefined → 保存时被
     `v !== undefined` 守卫静默跳过：参数"看得见、改不了、不报错"。断言的是

@@ -908,7 +908,7 @@ def train_drl(df, cfg: dict, on_progress: Optional[Callable[[dict], None]] = Non
     # 三者不重叠，杜绝"训练=验证=评估同一段数据"的前视偏差。
     train_ratio = float(cfg.get("train_ratio", 0.7))
     val_ratio = float(cfg.get("val_ratio", 0.15))
-    # P1-5：OOS 最小样本数可配置（默认 80 保持兼容；持续进化引擎传 settings.evolve_oos_min_bars）
+    # P1-5：OOS 最小样本数可配置（默认 80 保持兼容；持续进化引擎传 settings.risk_oos_min_bars）
     oos_min_bars = max(80, int(cfg.get("oos_min_bars", 80)))
     n_total = len(df)
     n_train = max(300, int(n_total * train_ratio))

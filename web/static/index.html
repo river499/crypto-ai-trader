@@ -3573,9 +3573,9 @@
                   <div v-if="formDrop==='evolveSymbols'" ref="formDropMenu" class="menu-sub evolve-symbols-pop" :style="formDropStyle" @click.stop style="min-width:280px;overflow-y:auto">
                     <div class="text-[length:var(--fs-caption)] font-semibold px-2 pt-1 pb-1" style="color:var(--muted)">可选品种（点击勾选/取消）</div>
                     <span v-for="s in evolveSymbolOptions" :key="s" class="menu-item sub"
-                      :class="(normSymbols(evolveConfig.symbols)).includes(s)?'active':''"
+                      :class="(normSymbols(evolveConfig.engine_symbols)).includes(s)?'active':''"
                       @click="toggleEvolveSymbol(s)" style="padding:5px 12px;justify-content:space-between">
-                      {{s}}<svg v-if="normSymbols(evolveConfig.symbols).includes(s)" width="11" height="11"><use href="#i-check"/></svg>
+                      {{s}}<svg v-if="normSymbols(evolveConfig.engine_symbols).includes(s)" width="11" height="11"><use href="#i-check"/></svg>
                     </span>
                     <div class="flex gap-1 mt-1" style="border-top:1px solid var(--border);padding:6px 8px 4px">
                       <input v-model="evolveSymbolManual" class="mac-input" style="flex:1;min-width:0;padding:4px 8px" placeholder="输入其他交易对（如 DOGE/USDT）"
@@ -3586,7 +3586,7 @@
                 </Teleport>
               </div>
                 <div class="mac-label" style="margin-top:9px">训练时间周期</div>
-                <mac-select v-model="evolveConfig.timeframe" :options="evolveTfOptions" style="width:100%"></mac-select>
+                <mac-select v-model="evolveConfig.engine_timeframe" :options="evolveTfOptions" style="width:100%"></mac-select>
                 <button class="mac-btn primary" style="width:100%;margin-top:10px;justify-content:center" @click="saveEvolveConfig()"><svg width="13" height="13"><use href="#i-check"/></svg>保存配置（热更新）</button>
               </div>
               <div class="evolve-pop-group">
@@ -5299,14 +5299,15 @@ const app = createApp({
     }
     // ---- 持续进化：可编辑训练参数（P2-12，含「指定品种+时间周期」） ----
     // 种子值 = 校准后的 settings 当前默认值（仅在 /evolve/config 拉取失败时兜底显示；
-    // 与后端真值不符时面板会显示非引擎值并被保存回写）。vol_penalty 40.0 /
-    // strategy_drl_episodes 128 / min_new_bars 2 见 config/settings.py 同名默认值。
+    // 与后端真值不符时面板会显示非引擎值并被保存回写）。risk_vol_penalty 40.0 /
+    // strategy_episodes 128 / engine_min_new_bars 2 见 config/settings.py 同名默认值。
     const evolveConfig = reactive({
-      symbols:["BTC/USDT","ETH/USDT","SOL/USDT"],
-      timeframe:'', factor_miner_interval:60, strategy_drl_interval:60,
-      rolling_window:5000, rollback_threshold:0.95,
-      factor_miner_episodes:8, strategy_drl_episodes:128,
-      vol_penalty:40.0, oos_min_bars:250, cross_symbol_oos:true, min_new_bars:2,
+      engine_symbols:["BTC/USDT","ETH/USDT","SOL/USDT"],
+      engine_timeframe:'', factor_interval:60, strategy_interval:60,
+      engine_rolling_window:5000, engine_rollback_threshold:0.95,
+      factor_episodes:8, strategy_episodes:128,
+      risk_vol_penalty:40.0, risk_oos_min_bars:250, risk_cross_symbol_oos:true,
+      engine_min_new_bars:2,
     });
     // AI 参数中心（2026-10 重设计）：分组元数据来自 /evolve/config 的 meta
     const aiMeta = reactive({groups:[]});
@@ -5332,11 +5333,11 @@ const app = createApp({
     async function saveEvolveConfig() {
       // 自动训练面板只管理「标的池 + 时间周期」，详细超参在手动 DRL 实验台调整，
       // 保存仅提交这两个字段，不覆盖后端其余自动训练参数。
-      const _raw = Array.isArray(evolveConfig.symbols) ? evolveConfig.symbols
-                  : (typeof evolveConfig.symbols === 'string' ? evolveConfig.symbols.split(',') : []);
+      const _raw = Array.isArray(evolveConfig.engine_symbols) ? evolveConfig.engine_symbols
+                  : (typeof evolveConfig.engine_symbols === 'string' ? evolveConfig.engine_symbols.split(',') : []);
       const changes = {
-        symbols: _raw.map(s=>String(s).trim().toUpperCase()).filter(Boolean),
-        timeframe: evolveConfig.timeframe || null,
+        engine_symbols: _raw.map(s=>String(s).trim().toUpperCase()).filter(Boolean),
+        engine_timeframe: evolveConfig.engine_timeframe || null,
         // 2026-10 降池保护配合：主动点「保存」= 显式确认收缩标的池
         // （后端对收缩要求 confirm_shrink=true，防隔夜静默回写拆掉多标矩阵；
         // 用户主动保存总是带确认位，收缩到任意数量（含单标）都放行）
@@ -5356,20 +5357,20 @@ const app = createApp({
     // 持久化每个提交键，toast 报「41 项生效」误导用户以为改了 41 个参数；
     // (c) _TRAINING_CFG_KEYS 里的键每次都让增量门失效 → 白跑一轮重训。
     async function saveAiParams() {
-      const _raw = Array.isArray(evolveConfig.symbols) ? evolveConfig.symbols
-                  : (typeof evolveConfig.symbols === 'string' ? evolveConfig.symbols.split(',') : []);
+      const _raw = Array.isArray(evolveConfig.engine_symbols) ? evolveConfig.engine_symbols
+                  : (typeof evolveConfig.engine_symbols === 'string' ? evolveConfig.engine_symbols.split(',') : []);
       const _symbols = _raw.map(s=>String(s).trim().toUpperCase()).filter(Boolean);
-      const _timeframe = evolveConfig.timeframe || null;
+      const _timeframe = evolveConfig.engine_timeframe || null;
       const changes = {
-        symbols: _symbols,
-        timeframe: _timeframe,
+        engine_symbols: _symbols,
+        engine_timeframe: _timeframe,
         confirm_shrink: true,
       };
       const changed = [];
       for (const g of aiMeta.groups) {
         for (const p of g.params) {
           if (!p.editable) continue;
-          if (p.key === 'symbols' || p.key === 'timeframe') continue;  // 上面已处理
+          if (p.key === 'engine_symbols' || p.key === 'engine_timeframe') continue;  // 上面已处理
           const v = evolveConfig[p.key];
           if (v === undefined || v === null) continue;
           // JSON.stringify 统一比对 number/string/bool/list；快照缺该键（后端没返回）
@@ -5380,10 +5381,10 @@ const app = createApp({
           changed.push(p.key);
         }
       }
-      const _snapSym = Array.isArray(aiConfigSnapshot.symbols)
-        ? JSON.stringify(aiConfigSnapshot.symbols.map(s=>String(s).trim().toUpperCase())) : null;
+      const _snapSym = Array.isArray(aiConfigSnapshot.engine_symbols)
+        ? JSON.stringify(aiConfigSnapshot.engine_symbols.map(s=>String(s).trim().toUpperCase())) : null;
       const symChanged = JSON.stringify(_symbols) !== _snapSym;
-      const tfChanged = String(_timeframe || '') !== String(aiConfigSnapshot.timeframe || '');
+      const tfChanged = String(_timeframe || '') !== String(aiConfigSnapshot.engine_timeframe || '');
       if (!changed.length && !symChanged && !tfChanged) {
         toast('AI 参数无改动（与后端当前值一致），未提交','info');
         return;
@@ -5400,7 +5401,7 @@ const app = createApp({
       } catch(e) { toast('AI 参数保存失败：'+(e.message||e),'error'); }
     }
     // 「采用推荐值」：把注册表里的已实测推荐值填回输入框（保存后才生效）。
-    // recommended 可以是 false（如 strategy_drl_enabled），判定必须用 != null。
+    // recommended 可以是 false（如 strategy_enabled），判定必须用 != null。
     function useRecommended(p) {
       if (!p || !p.editable) return;
       if (p.recommended === undefined || p.recommended === null) return;
@@ -7093,25 +7094,25 @@ const app = createApp({
     const symbolPresets = [...popularSymbols, 'LTC/USDT','LINK/USDT','DOT/USDT','MATIC/USDT','ATOM/USDT','UNI/USDT'];
     const normSymbols = (v) => Array.isArray(v) ? v.map(s=>String(s).trim().toUpperCase()).filter(Boolean)
                            : (typeof v==='string' ? v.split(',').map(s=>s.trim().toUpperCase()).filter(Boolean) : []);
-    const evolveSymbolOptions = computed(()=> [...new Set([...symbolPresets, ...normSymbols(evolveConfig.symbols)])]);
+    const evolveSymbolOptions = computed(()=> [...new Set([...symbolPresets, ...normSymbols(evolveConfig.engine_symbols)])]);
     const evolveSymbolManual = ref('');
     const evolveSymbolsLabel = computed(()=>{
-      const cur = normSymbols(evolveConfig.symbols);
+      const cur = normSymbols(evolveConfig.engine_symbols);
       if (!cur.length) return '选择训练标的（可多选）…';
       return cur.length>2 ? cur.slice(0,2).join('、')+' 等 '+cur.length+' 个' : cur.join('、');
     });
     function toggleEvolveSymbol(s){
-      const cur = normSymbols(evolveConfig.symbols);
+      const cur = normSymbols(evolveConfig.engine_symbols);
       const i = cur.indexOf(s);
       if (i>=0) cur.splice(i,1); else cur.push(s);
-      evolveConfig.symbols = cur;
+      evolveConfig.engine_symbols = cur;
     }
     function addEvolveSymbolManual(){
       const v = evolveSymbolManual.value.trim().toUpperCase();
       if (!v) return;
-      const cur = normSymbols(evolveConfig.symbols);
+      const cur = normSymbols(evolveConfig.engine_symbols);
       if (!cur.includes(v)) cur.push(v);
-      evolveConfig.symbols = cur;
+      evolveConfig.engine_symbols = cur;
       evolveSymbolManual.value = '';
     }
     // ===== 原生 select 迁移（2026-09-22）：原 <option> 提升为 options 常量 =====

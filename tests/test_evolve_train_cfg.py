@@ -13,9 +13,9 @@ from drl.evolve_engine import _strategy_drl_train_cfg
 def test_train_cfg_default_batch_params_upgraded(monkeypatch):
     """默认 n_episodes=8、ppo_epochs=8（settings 可覆盖）。"""
     from config.settings import settings
-    monkeypatch.setattr(settings, "evolve_strategy_drl_n_episodes", 8,
+    monkeypatch.setattr(settings, "strategy_n_episodes", 8,
                         raising=False)
-    monkeypatch.setattr(settings, "evolve_strategy_drl_ppo_epochs", 8,
+    monkeypatch.setattr(settings, "strategy_ppo_epochs", 8,
                         raising=False)
     cfg = _strategy_drl_train_cfg(32)
     assert cfg["n_episodes"] == 8
@@ -26,9 +26,9 @@ def test_train_cfg_default_batch_params_upgraded(monkeypatch):
 def test_train_cfg_respects_settings_override(monkeypatch):
     """settings 覆盖生效（可热调回 4 保持旧行为）。"""
     from config.settings import settings
-    monkeypatch.setattr(settings, "evolve_strategy_drl_n_episodes", 4,
+    monkeypatch.setattr(settings, "strategy_n_episodes", 4,
                         raising=False)
-    monkeypatch.setattr(settings, "evolve_strategy_drl_ppo_epochs", 4,
+    monkeypatch.setattr(settings, "strategy_ppo_epochs", 4,
                         raising=False)
     cfg = _strategy_drl_train_cfg(8)
     assert cfg["n_episodes"] == 4
@@ -38,7 +38,7 @@ def test_train_cfg_respects_settings_override(monkeypatch):
 def test_train_cfg_default_min_trade_zone_upgraded(monkeypatch):
     """默认 min_trade_zone=0.10（训练环境最小交易区加大 → 模型学会少动，降换手）。"""
     from config.settings import settings
-    monkeypatch.setattr(settings, "evolve_strategy_drl_min_trade_zone", 0.10,
+    monkeypatch.setattr(settings, "strategy_min_trade_zone", 0.10,
                         raising=False)
     cfg = _strategy_drl_train_cfg(8)
     assert cfg["min_trade_zone"] == 0.10
@@ -47,7 +47,7 @@ def test_train_cfg_default_min_trade_zone_upgraded(monkeypatch):
 def test_train_cfg_min_trade_zone_override(monkeypatch):
     """settings 覆盖回 0.05（旧行为）生效。"""
     from config.settings import settings
-    monkeypatch.setattr(settings, "evolve_strategy_drl_min_trade_zone", 0.05,
+    monkeypatch.setattr(settings, "strategy_min_trade_zone", 0.05,
                         raising=False)
     cfg = _strategy_drl_train_cfg(8)
     assert cfg["min_trade_zone"] == 0.05

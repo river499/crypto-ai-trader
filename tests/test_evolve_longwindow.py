@@ -36,23 +36,23 @@ def test_longwindow_every_n_default_five():
     """长窗观测默认每 5 轮一次（避免 30/90 天回放拖慢每轮节奏——实测训练仅 9.5s/轮，
     瓶颈在长窗回放，降频可大幅提升进化节奏）。"""
     from config.settings import settings
-    assert settings.evolve_strategy_drl_longwindow_every_n == 5
+    assert settings.obs_longwindow_every_n == 5
 
 
 def test_longwindow_every_n_can_be_one():
     """覆盖为 1（每轮观测）兼容旧行为。"""
     from config.settings import settings
-    settings.evolve_strategy_drl_longwindow_every_n = 1
+    settings.obs_longwindow_every_n = 1
     try:
-        assert settings.evolve_strategy_drl_longwindow_every_n == 1
+        assert settings.obs_longwindow_every_n == 1
     finally:
-        settings.evolve_strategy_drl_longwindow_every_n = 5
+        settings.obs_longwindow_every_n = 5
 
 
 def test_deploy_longwindow_requires_default_on():
     """部署长窗门槛默认开启（长窗 FAIL 不部署）。"""
     from config.settings import settings
-    assert settings.evolve_strategy_drl_deploy_requires_longwindow is True
+    assert settings.strategy_deploy_requires_longwindow is True
 
 
 @pytest.mark.asyncio
@@ -62,7 +62,7 @@ async def test_candidate_longwindow_gate_fail_blocks(tmp_path, monkeypatch):
     from core.bus import EventBus
     from drl.evolve_engine import EvolveEngine
     from tests.test_drl_optimizations import _MetaDB
-    monkeypatch.setattr(settings, "evolve_strategy_drl_deploy_requires_longwindow",
+    monkeypatch.setattr(settings, "strategy_deploy_requires_longwindow",
                         True, raising=False)
     eng = EvolveEngine(_MetaDB(), EventBus(), tmp_path / "models")
 
@@ -95,7 +95,7 @@ async def test_candidate_longwindow_gate_pass_allows(tmp_path, monkeypatch):
     from core.bus import EventBus
     from drl.evolve_engine import EvolveEngine
     from tests.test_drl_optimizations import _MetaDB
-    monkeypatch.setattr(settings, "evolve_strategy_drl_deploy_requires_longwindow",
+    monkeypatch.setattr(settings, "strategy_deploy_requires_longwindow",
                         True, raising=False)
     eng = EvolveEngine(_MetaDB(), EventBus(), tmp_path / "models")
 
@@ -128,7 +128,7 @@ async def test_candidate_longwindow_gate_disabled_allows(tmp_path, monkeypatch):
     from core.bus import EventBus
     from drl.evolve_engine import EvolveEngine
     from tests.test_drl_optimizations import _MetaDB
-    monkeypatch.setattr(settings, "evolve_strategy_drl_deploy_requires_longwindow",
+    monkeypatch.setattr(settings, "strategy_deploy_requires_longwindow",
                         False, raising=False)
     eng = EvolveEngine(_MetaDB(), EventBus(), tmp_path / "models")
     from drl.agent import ACAgent
@@ -141,7 +141,7 @@ async def test_candidate_longwindow_gate_disabled_allows(tmp_path, monkeypatch):
 def test_deploy_longwindow_90d_default_off():
     """90 天部署门默认关闭（仅 30d 门槛，控制冠军轮成本）。"""
     from config.settings import settings
-    assert settings.evolve_strategy_drl_deploy_longwindow_90d is False
+    assert settings.strategy_deploy_longwindow_90d is False
 
 
 @pytest.mark.asyncio
@@ -151,9 +151,9 @@ async def test_candidate_gate_90d_fail_blocks(tmp_path, monkeypatch):
     from core.bus import EventBus
     from drl.evolve_engine import EvolveEngine
     from tests.test_drl_optimizations import _MetaDB
-    monkeypatch.setattr(settings, "evolve_strategy_drl_deploy_requires_longwindow",
+    monkeypatch.setattr(settings, "strategy_deploy_requires_longwindow",
                         True, raising=False)
-    monkeypatch.setattr(settings, "evolve_strategy_drl_deploy_longwindow_90d",
+    monkeypatch.setattr(settings, "strategy_deploy_longwindow_90d",
                         True, raising=False)
     eng = EvolveEngine(_MetaDB(), EventBus(), tmp_path / "models")
 
@@ -193,9 +193,9 @@ async def test_candidate_gate_90d_off_skips(tmp_path, monkeypatch):
     from core.bus import EventBus
     from drl.evolve_engine import EvolveEngine
     from tests.test_drl_optimizations import _MetaDB
-    monkeypatch.setattr(settings, "evolve_strategy_drl_deploy_requires_longwindow",
+    monkeypatch.setattr(settings, "strategy_deploy_requires_longwindow",
                         True, raising=False)
-    monkeypatch.setattr(settings, "evolve_strategy_drl_deploy_longwindow_90d",
+    monkeypatch.setattr(settings, "strategy_deploy_longwindow_90d",
                         False, raising=False)
     eng = EvolveEngine(_MetaDB(), EventBus(), tmp_path / "models")
 

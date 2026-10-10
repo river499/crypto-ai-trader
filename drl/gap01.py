@@ -2,7 +2,7 @@
 
 口径依据（docs/LIVE_READINESS.md）：
 - GAP-01 要求真实数据上、扣成本后、样本外正期望且稳健（walk-forward + 成本敏感性）；
-- E7：目标为**单标的**时"无要求"（不强制多标的/跨品种）——本程序现役 evolve_symbols
+- E7：目标为**单标的**时"无要求"（不强制多标的/跨品种）——本程序现役 engine_symbols
   为单标的 ETH/USDT，因此跨品种不做硬门，判定聚焦同品种多折正期望 + 成本鲁棒性。
 
 summarize_gap01 把两档 walk-forward 汇总（基准成本 / 成本翻倍）合并为最终判定：

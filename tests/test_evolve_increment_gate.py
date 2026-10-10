@@ -22,7 +22,7 @@ def _df(n_bars: int, unit: str) -> pd.DataFrame:
 
 @pytest.fixture
 def eng(tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, "evolve_min_new_bars", 2, raising=False)
+    monkeypatch.setattr(settings, "engine_min_new_bars", 2, raising=False)
     return EvolveEngine(_MetaDB(), EventBus(), tmp_path / "models")
 
 

@@ -72,14 +72,14 @@ async def test_engine_lineage_follows_settings_and_resumes_when_reverted(tmp_pat
     """引擎当前谱系随训练配置走：改配置=新谱系，改回来=旧谱系（可续训）。"""
     from config.settings import settings
     eng = EvolveEngine(_FakeDB(), EventBus(), tmp_path / "models")
-    original = int(getattr(settings, "evolve_strategy_drl_episodes", 8))
+    original = int(getattr(settings, "strategy_episodes", 8))
 
     base = eng._strategy_lineage_for(eng._next_symbol())
-    monkeypatch.setattr(settings, "evolve_strategy_drl_episodes", original + 8, raising=False)
+    monkeypatch.setattr(settings, "strategy_episodes", original + 8, raising=False)
     changed = eng._strategy_lineage_for(eng._next_symbol())
     assert changed != base, "训练配置变化后应切到新谱系（新建训练文件）"
 
-    monkeypatch.setattr(settings, "evolve_strategy_drl_episodes", original, raising=False)
+    monkeypatch.setattr(settings, "strategy_episodes", original, raising=False)
     assert eng._strategy_lineage_for(eng._next_symbol()) == base, \
         "配置改回原值应回到原谱系（延续之前的训练）"
 
@@ -95,13 +95,13 @@ async def test_switching_config_does_not_reuse_previous_lineage_files(tmp_path, 
     eng.zoo.save_agent(_agent(), base, meta={"fitness": 0.5, "data_source": "exchange"})
     assert eng.zoo.best_version(base) == 2
 
-    original = int(getattr(settings, "evolve_strategy_drl_episodes", 8))
-    monkeypatch.setattr(settings, "evolve_strategy_drl_episodes", original + 8, raising=False)
+    original = int(getattr(settings, "strategy_episodes", 8))
+    monkeypatch.setattr(settings, "strategy_episodes", original + 8, raising=False)
     new_lineage = eng._strategy_lineage_for(eng._next_symbol())
     assert new_lineage != base
     assert not eng.zoo.best_version(new_lineage), "新配置谱系不得继承旧谱系版本"
 
-    monkeypatch.setattr(settings, "evolve_strategy_drl_episodes", original, raising=False)
+    monkeypatch.setattr(settings, "strategy_episodes", original, raising=False)
     assert eng.zoo.best_version(eng._strategy_lineage_for(eng._next_symbol())) == 2, \
         "改回原配置应看到原谱系的版本历史（续训）"
 
@@ -193,8 +193,8 @@ async def test_round_display_follows_current_lineage(tmp_path, monkeypatch):
         assert st.get("lineage_rounds") == 3
 
         # 换训练配置 → 新谱系：轮次立即归 0（下一轮训练即显示 1、2、3…）
-        original = int(getattr(settings, "evolve_strategy_drl_episodes", 8))
-        monkeypatch.setattr(settings, "evolve_strategy_drl_episodes", original + 8,
+        original = int(getattr(settings, "strategy_episodes", 8))
+        monkeypatch.setattr(settings, "strategy_episodes", original + 8,
                             raising=False)
         lin_b = eng._strategy_lineage_for(sym)
         assert lin_b != lin_a
@@ -207,7 +207,7 @@ async def test_round_display_follows_current_lineage(tmp_path, monkeypatch):
         assert eng.status()["strategy_drl"]["episode"] == 1, "新谱系第一轮应显示 1"
 
         # 配置改回 → 回到原谱系，显示原谱系的 3（各谱系互不串号）
-        monkeypatch.setattr(settings, "evolve_strategy_drl_episodes", original,
+        monkeypatch.setattr(settings, "strategy_episodes", original,
                             raising=False)
         assert eng.status()["strategy_drl"]["episode"] == 3
     finally:

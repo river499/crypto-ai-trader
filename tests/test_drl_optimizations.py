@@ -557,13 +557,13 @@ async def test_config_whitelist_accepts_reject_downshift_after(tmp_path, monkeyp
     from core.bus import EventBus
 
     tmp_cfg = isolate_config_apply(monkeypatch, tmp_path,
-                                   "evolve_reject_downshift_after")
+                                   "engine_reject_downshift_after")
     eng = EvolveEngine(_MetaDB(), EventBus(), tmp_path / "models")
-    result = await eng.apply_config({"reject_downshift_after": 4})
+    result = await eng.apply_config({"engine_reject_downshift_after": 4})
     assert result["ok"] is True
-    assert result["applied"].get("evolve_reject_downshift_after") == 4
+    assert result["applied"].get("engine_reject_downshift_after") == 4
     # 持久化确实发生（写在临时配置里），且生产配置未被触碰
-    assert tmp_cfg.exists() and "reject_downshift_after" in tmp_cfg.read_text(encoding="utf-8")
+    assert tmp_cfg.exists() and "engine_reject_downshift_after" in tmp_cfg.read_text(encoding="utf-8")
 
 
 async def test_config_whitelist_accepts_replay_keys(tmp_path, monkeypatch):
@@ -575,14 +575,14 @@ async def test_config_whitelist_accepts_replay_keys(tmp_path, monkeypatch):
     # 用 isolate_config_apply 把两件事都限制在本用例内——否则污染后续用例
     # （曾把默认 capacity 断言污染成 512）。
     isolate_config_apply(monkeypatch, tmp_path,
-                         "evolve_strategy_drl_replay_capacity",
-                         "evolve_strategy_drl_replay_mix_ratio")
+                         "strategy_replay_capacity",
+                         "strategy_replay_mix_ratio")
     eng = EvolveEngine(_MetaDB(), EventBus(), tmp_path / "models")
-    result = await eng.apply_config({"strategy_drl_replay_capacity": 512,
-                                     "strategy_drl_replay_mix_ratio": 0.25})
+    result = await eng.apply_config({"strategy_replay_capacity": 512,
+                                     "strategy_replay_mix_ratio": 0.25})
     assert result["ok"] is True
-    assert result["applied"].get("evolve_strategy_drl_replay_capacity") == 512
-    assert result["applied"].get("evolve_strategy_drl_replay_mix_ratio") == 0.25
+    assert result["applied"].get("strategy_replay_capacity") == 512
+    assert result["applied"].get("strategy_replay_mix_ratio") == 0.25
 
 
 def test_evolve_engine_has_replay_slot(tmp_path):
@@ -604,12 +604,12 @@ def test_replay_settings_defaults_enabled():
     （单轨迹≈1.24MB，128 条≈155MB）是合理档，400 会占约 484MB 常驻内存（不建议）。
     """
     from config.settings import settings
-    assert settings.evolve_strategy_drl_replay_capacity == 128
-    assert settings.evolve_strategy_drl_replay_mix_ratio == 0.3
-    assert 0.0 < settings.evolve_strategy_drl_replay_mix_ratio < 1.0
+    assert settings.strategy_replay_capacity == 128
+    assert settings.strategy_replay_mix_ratio == 0.3
+    assert 0.0 < settings.strategy_replay_mix_ratio < 1.0
 
 
 def test_train_time_budget_default_positive():
     """第2项完善：train_time_budget 默认应为正值（120s），后台无预算上限不再常驻吃 CPU。"""
     from config.settings import settings
-    assert float(settings.evolve_train_time_budget) > 0
+    assert float(settings.factor_train_time_budget) > 0

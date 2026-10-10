@@ -155,7 +155,7 @@ def engine(tmp_path, monkeypatch):
     # 长窗门会跑真实 K 线回放 stub agent（收益<=0 → FAIL → 不注册），
     # 干扰断言。显式关闭，长窗门由专门测试覆盖。
     from config.settings import settings
-    monkeypatch.setattr(settings, "evolve_strategy_drl_deploy_requires_longwindow", False)
+    monkeypatch.setattr(settings, "strategy_deploy_requires_longwindow", False)
     return eng, registered, holder
 
 

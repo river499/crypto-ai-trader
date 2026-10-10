@@ -6,7 +6,7 @@
 
 ## 背景与动机
 
-阶段一交付了「AI 参数中心」面板与元数据注册表，但**名字本身**没动：71 个字段仍叫 `evolve_factor_miner_episodes`、`evolve_strategy_drl_episodes` 这类形式。用户确认的四条动机：
+阶段一交付了「AI 参数中心」面板与元数据注册表，但**名字本身**没动：71 个字段仍是「`evolve_` + 旧短名」的形式（旧短名如 `factor_miner_episodes`、`strategy_drl_episodes`）。用户确认的四条动机：
 
 1. 手改 `config/config.yaml` 时看不懂键名
 2. 代码里字段名太长、前缀语义混乱（`evolve_` 冗余、`_drl`/`miner` 重复表达分组）
@@ -128,10 +128,12 @@
 | 位置 | 现状 | 阶段二 |
 |---|---|---|
 | `config/ai_params.py` | `PARAMS["factor_miner_episodes"]` + `settings_field()` | `PARAMS["factor_episodes"]`，`settings_field()` 删除 |
-| `config/settings.py` | `evolve_factor_miner_episodes: int = 8` | `factor_episodes: int = 8` |
-| `config/config.yaml` | `evolve_factor_miner_episodes: 8` | `factor_episodes: 8` |
+| `config/settings.py` | 字段名 `evolve_` + 旧短名（如 `factor_miner_episodes`），`int = 8` | `factor_episodes: int = 8` |
+| `config/config.yaml` | 键名 `evolve_` + 旧短名，值 `8` | `factor_episodes: 8` |
 | `GET /api/evolve/config` | 返回短名 | 返回同套新名（前端 meta 驱动，自动跟随） |
-| `drl/evolve_engine.py` | `getattr(settings, "evolve_factor_miner_episodes", 8)`（159 处） | `getattr(settings, "factor_episodes", 8)` |
+| `drl/evolve_engine.py` | `getattr(settings, "evolve_" + 旧短名, 8)`（159 处） | `getattr(settings, "factor_episodes", 8)` |
+
+> 说明：本阶段文档同样受 `tests/test_param_rename_lock.py` 的字段名锁约束，故「现状」列的旧字段名一律写作 `evolve_` + 旧短名（旧短名 = 改名前 `PARAMS` 的键）。
 
 ### 顺带消除第二份真源
 
@@ -181,8 +183,8 @@
 
 | 参数 | 内联兜底 | 真实默认 | 站点数 | 漏改后果 |
 |---|---|---|---|---|
-| `strategy_episodes`（旧 `evolve_strategy_drl_episodes`） | `8` | `128` | 6 | 静默用 8 轮训练 |
-| `strategy_enabled`（旧 `evolve_strategy_drl_enabled`） | `True` | `False` | 2 | **静默重新开启已关闭的策略DRL** |
+| `strategy_episodes`（旧短名 `strategy_drl_episodes`） | `8` | `128` | 6 | 静默用 8 轮训练 |
+| `strategy_enabled`（旧短名 `strategy_drl_enabled`） | `True` | `False` | 2 | **静默重新开启已关闭的策略DRL** |
 | `risk_vol_penalty` | `20.0` | `40.0` | 3 | 风控口径静默变化 |
 | `obs_gap01_bars` | `6000` | `15000` | 2 | 走查窗口缩水 |
 | `obs_gap01_folds` | `2` | `4` | 2 | 走查折数减半 |
@@ -197,7 +199,7 @@
 | `strategy_deploy_requires_longwindow` | `False` | `True` | 2 | 部署门静默放松 |
 | `strategy_deploy_min_positive_fraction` | `0.0` | `0.666…` | 2 | 部署门静默放松 |
 
-（六处兜底值非字面量、无法静态比对，如 `evolve_timeframe`/`evolve_symbols` 的兜底为表达式，不在本项范围。）
+（六处兜底值非字面量、无法静态比对，如 `engine_timeframe`/`engine_symbols` 的兜底为表达式，不在本项范围。）
 
 **做法**：把 35 处兜底值机械替换为与真实默认一致；随后新增测试锁死不变式——**所有 `getattr(settings, name, <字面量兜底>)` 的兜底必须等于该字段默认值**。此改动**运行时行为零变化**（兜底从不生效），但把"静默错值"变成"响亮失败"。
 
@@ -214,7 +216,7 @@
 - **不改历史文档**：`docs/` 下旧计划与报告是"当时的记录"，改了即篡改历史
 - **不动引擎行为**：`_strategy_drl_identity_config` 的语义键（`"episodes"`/`"backbone"`/`"reward_mode"`…）原样保持 → **身份指纹不变 → 锚点/模型不失效**（已核实指纹与字段名无关）
   - 唯一例外：上文"内联兜底值对齐"（35 处）属于**行为等价的修正**——兜底值今天从不生效，改它不改变任何运行时取值，但需以全量回归 + 值不变证明作为证据
-  - 六处**非字面量**兜底（`evolve_timeframe`/`evolve_symbols` 等的表达式兜底）不在本项范围
+  - 六处**非字面量**兜底（`engine_timeframe`/`engine_symbols` 等的表达式兜底）不在本项范围
 - **不改非 evolve 字段**（5 个 `exchange_*` 费率、`confirm_shrink` 等）
 - **不动阶段一的面板结构与注册表分层**，只换键名
 

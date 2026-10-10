@@ -74,7 +74,7 @@ async def test_observe_gap01_skips_without_model(tmp_path, engine):
 async def test_observe_gap01_respects_disable(tmp_path, engine, monkeypatch):
     """开关关闭时静默跳过。"""
     from config.settings import settings
-    monkeypatch.setattr(settings, "evolve_gap01_obs", False, raising=False)
+    monkeypatch.setattr(settings, "obs_gap01_enabled", False, raising=False)
     from backtest.data_loader import generate_demo
     df = generate_demo(n=1200, start_price=3000.0, vol=0.02,
                        timeframe="5m", seed=7)
@@ -91,10 +91,10 @@ def _make_strategy_engine_with_fake_obs(tmp_path, monkeypatch, verdict):
     from backtest.data_loader import generate_demo
     import drl.evolve_engine as ev
     # 软信号测试只测 GAP-01 闭环：关掉冠军/挑战者交替，每轮都是冠军轮
-    monkeypatch.setattr(settings, "evolve_strategy_drl_population", False,
+    monkeypatch.setattr(settings, "strategy_population", False,
                         raising=False)
     # 同时把多 seed 钉到 1：本组只测 GAP-01 轮次/连拒闭环，桩训练被调 3 次会让计数失真
-    monkeypatch.setattr(settings, "evolve_strategy_drl_seeds", 1, raising=False)
+    monkeypatch.setattr(settings, "strategy_seeds", 1, raising=False)
     eng = EvolveEngine(_MetaDB(), EventBus(), tmp_path / "models")
     eng._rolling_window = 200
     df = generate_demo(timeframe="5m", n=500, seed=42)
@@ -141,7 +141,7 @@ async def test_gap01_fail_triggers_from_scratch_after_threshold(tmp_path, monkey
     """连续 GAP-01 FAIL 达阈值 → 冠军轮 from-scratch（base_agent=None）。"""
     from config.settings import settings
     eng, captured = _make_strategy_engine_with_fake_obs(tmp_path, monkeypatch, "FAIL")
-    monkeypatch.setattr(settings, "evolve_gap01_fail_reset_after", 3, raising=False)
+    monkeypatch.setattr(settings, "obs_gap01_fail_reset_after", 3, raising=False)
     eng._strategy_drl_status["_pop_round"] = 0  # 冠军轮
     for _ in range(3):
         await eng._train_strategy_drl_once(force=False)
@@ -157,7 +157,7 @@ async def test_gap01_pass_clears_streak(tmp_path, monkeypatch):
     """GAP-01 PASS 清零连续 FAIL 计数。"""
     from config.settings import settings
     eng, captured = _make_strategy_engine_with_fake_obs(tmp_path, monkeypatch, "PASS")
-    monkeypatch.setattr(settings, "evolve_gap01_fail_reset_after", 3, raising=False)
+    monkeypatch.setattr(settings, "obs_gap01_fail_reset_after", 3, raising=False)
     eng._gap01_streak["strategy_drl"] = 2
     eng._strategy_drl_status["_pop_round"] = 0
     await eng._train_strategy_drl_once(force=False)
@@ -167,10 +167,10 @@ async def test_gap01_pass_clears_streak(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_gap01_reset_disabled_keeps_continuation(tmp_path, monkeypatch):
-    """evolve_gap01_fail_reset_after=0（关闭）：streak 照记但不触发 from-scratch。"""
+    """obs_gap01_fail_reset_after=0（关闭）：streak 照记但不触发 from-scratch。"""
     from config.settings import settings
     eng, captured = _make_strategy_engine_with_fake_obs(tmp_path, monkeypatch, "FAIL")
-    monkeypatch.setattr(settings, "evolve_gap01_fail_reset_after", 0, raising=False)
+    monkeypatch.setattr(settings, "obs_gap01_fail_reset_after", 0, raising=False)
     eng._strategy_drl_status["_pop_round"] = 0
     for _ in range(3):
         await eng._train_strategy_drl_once(force=False)
@@ -189,7 +189,7 @@ async def test_gap01_inconclusive_also_accumulates_streak(tmp_path, monkeypatch)
     from config.settings import settings
     eng, captured = _make_strategy_engine_with_fake_obs(
         tmp_path, monkeypatch, "INCONCLUSIVE")
-    monkeypatch.setattr(settings, "evolve_gap01_fail_reset_after", 2, raising=False)
+    monkeypatch.setattr(settings, "obs_gap01_fail_reset_after", 2, raising=False)
     eng._strategy_drl_status["_pop_round"] = 0
     for _ in range(2):
         await eng._train_strategy_drl_once(force=False)
@@ -208,7 +208,7 @@ async def test_gap01_trigger_clears_streak_for_retry_window(tmp_path, monkeypatc
     from config.settings import settings
     eng, captured = _make_strategy_engine_with_fake_obs(
         tmp_path, monkeypatch, "FAIL")
-    monkeypatch.setattr(settings, "evolve_gap01_fail_reset_after", 2, raising=False)
+    monkeypatch.setattr(settings, "obs_gap01_fail_reset_after", 2, raising=False)
     eng._strategy_drl_status["_pop_round"] = 0
     for _ in range(3):
         await eng._train_strategy_drl_once(force=False)
@@ -226,7 +226,7 @@ async def test_gap01_pass_streak_accumulates_and_stable(tmp_path, monkeypatch):
     """同一部署模型连续 N 次 PASS → gap01_stable=True（实盘候选判定）。"""
     from config.settings import settings
     eng, _ = _make_strategy_engine_with_fake_obs(tmp_path, monkeypatch, "PASS")
-    monkeypatch.setattr(settings, "evolve_gap01_stable_pass_required", 3,
+    monkeypatch.setattr(settings, "obs_gap01_stable_pass_required", 3,
                         raising=False)
     eng._strategy_drl_status["_pop_round"] = 0
     for _ in range(3):
@@ -241,7 +241,7 @@ async def test_gap01_pass_streak_resets_on_fail(tmp_path, monkeypatch):
     """连续 PASS 被 FAIL 打断 → pass_streak 清零、stable=False。"""
     from config.settings import settings
     eng, _ = _make_strategy_engine_with_fake_obs(tmp_path, monkeypatch, "PASS")
-    monkeypatch.setattr(settings, "evolve_gap01_stable_pass_required", 3,
+    monkeypatch.setattr(settings, "obs_gap01_stable_pass_required", 3,
                         raising=False)
     eng._strategy_drl_status["_pop_round"] = 0
     for _ in range(2):
@@ -261,7 +261,7 @@ async def test_gap01_pass_streak_resets_on_version_change(tmp_path, monkeypatch)
     """部署版本变化（新模型）→ pass_streak 从 0 重新累计。"""
     from config.settings import settings
     eng, _ = _make_strategy_engine_with_fake_obs(tmp_path, monkeypatch, "PASS")
-    monkeypatch.setattr(settings, "evolve_gap01_stable_pass_required", 3,
+    monkeypatch.setattr(settings, "obs_gap01_stable_pass_required", 3,
                         raising=False)
     eng._strategy_drl_status["_pop_round"] = 0
     await eng._train_strategy_drl_once(force=False)
@@ -275,10 +275,10 @@ async def test_gap01_pass_streak_resets_on_version_change(tmp_path, monkeypatch)
 
 @pytest.mark.asyncio
 async def test_gap01_stable_disabled_when_required_zero(tmp_path, monkeypatch):
-    """evolve_gap01_stable_pass_required=0：不启用稳定判定（stable=False）。"""
+    """obs_gap01_stable_pass_required=0：不启用稳定判定（stable=False）。"""
     from config.settings import settings
     eng, _ = _make_strategy_engine_with_fake_obs(tmp_path, monkeypatch, "PASS")
-    monkeypatch.setattr(settings, "evolve_gap01_stable_pass_required", 0,
+    monkeypatch.setattr(settings, "obs_gap01_stable_pass_required", 0,
                         raising=False)
     eng._strategy_drl_status["_pop_round"] = 0
     for _ in range(3):

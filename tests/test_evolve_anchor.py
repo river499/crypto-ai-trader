@@ -24,7 +24,7 @@ from drl.evolve_engine import EvolveEngine
 def _disable_deploy_longwindow(monkeypatch):
     """2026-09-23：部署长窗门（§20.3 新机制）会拦截 fake 回放 total_return<=0 的
     测试模型；anchor 测试聚焦锚点可比性逻辑，与本门无关——显式关闭。"""
-    monkeypatch.setattr(settings, "evolve_strategy_drl_deploy_requires_longwindow",
+    monkeypatch.setattr(settings, "strategy_deploy_requires_longwindow",
                         False, raising=False)
 from drl.model_zoo import ModelZoo  # noqa: E402
 from tests.test_drl_optimizations import _MetaDB  # noqa: E402

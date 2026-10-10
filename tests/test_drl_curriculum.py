@@ -188,9 +188,9 @@ def test_evolve_train_cfg_curriculum_default_off(monkeypatch):
     """持续进化默认课程关闭（向后兼容），开启时透传 start。"""
     from config.settings import settings
     from drl.evolve_engine import _strategy_drl_train_cfg
-    monkeypatch.setattr(settings, "evolve_strategy_drl_curriculum", False,
+    monkeypatch.setattr(settings, "strategy_curriculum", False,
                         raising=False)
-    monkeypatch.setattr(settings, "evolve_strategy_drl_curriculum_start", 0.3,
+    monkeypatch.setattr(settings, "strategy_curriculum_start", 0.3,
                         raising=False)
     cfg = _strategy_drl_train_cfg(8)
     assert cfg["curriculum"] is False
@@ -201,9 +201,9 @@ def test_evolve_train_cfg_curriculum_override(monkeypatch):
     """settings 开启课程生效。"""
     from config.settings import settings
     from drl.evolve_engine import _strategy_drl_train_cfg
-    monkeypatch.setattr(settings, "evolve_strategy_drl_curriculum", True,
+    monkeypatch.setattr(settings, "strategy_curriculum", True,
                         raising=False)
-    monkeypatch.setattr(settings, "evolve_strategy_drl_curriculum_start", 0.1,
+    monkeypatch.setattr(settings, "strategy_curriculum_start", 0.1,
                         raising=False)
     cfg = _strategy_drl_train_cfg(8)
     assert cfg["curriculum"] is True

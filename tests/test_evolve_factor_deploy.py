@@ -110,7 +110,7 @@ def test_backtest_summary_written_to_status(tmp_path, monkeypatch):
 
 
 def test_summary_window_capped_by_setting(tmp_path, monkeypatch):
-    """优化（自测实验）：evolve_factor_summary_bars>0 时摘要只回测最近 N 根
+    """优化（自测实验）：factor_summary_bars>0 时摘要只回测最近 N 根
     （实测摘要耗时随窗口线性增长：1000 根 1.9s / 5000 根 10s）。"""
     import backtest.engine as be
     from backtest.data_loader import generate_demo
@@ -120,7 +120,7 @@ def test_summary_window_capped_by_setting(tmp_path, monkeypatch):
     eng._factor_miner_status["combo_strategy"] = "evolve_combo_BTC_USDT"
     eng._factor_miner_status["combo_version"] = "v1"
     captured = {}
-    monkeypatch.setattr(settings, "evolve_factor_summary_bars", 100)
+    monkeypatch.setattr(settings, "factor_summary_bars", 100)
 
     def _fake_run(df_, cfg, **kw):
         captured["df_len"] = len(df_)
@@ -229,7 +229,7 @@ async def test_passing_factor_miner_auto_deploys(tmp_path, monkeypatch):
         # 才被调度（CPython asyncio 语义），先让出一次循环再断言调用记录
         await asyncio.sleep(0)
 
-        # 环境差异：repo config/config.yaml 的 evolve_symbols 被覆盖为 [ETH/USDT]，
+        # 环境差异：repo config/config.yaml 的 engine_symbols 被覆盖为 [ETH/USDT]，
         # 首轮标的并非简报默认假设的 BTC/USDT——按简报 Step4 注释改为动态取 symbol。
         _symbol = eng._factor_miner_status["symbol"]
         _strat = f"evolve_combo_{_symbol.replace('/', '_')}"

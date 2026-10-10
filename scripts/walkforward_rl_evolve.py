@@ -75,7 +75,7 @@ def main() -> dict:
     if agent is None:
         raise SystemExit("未找到 strategy_drl 最佳模型（先跑持续进化/手动 DRL 训练）")
 
-    state_window = int(getattr(settings, "evolve_strategy_drl_state_window", 4))
+    state_window = int(getattr(settings, "strategy_state_window", 4))
     # 模型是否带级联因子列：读 flat 模型元数据（rl_adaptive 同源），
     # 评估环境必须按训练口径注入同一因子列，否则 state_dim 不匹配。
     factor_composite: Optional[dict] = None
@@ -95,7 +95,7 @@ def main() -> dict:
     from drl.env import TradingEnv
     probe = TradingEnv(df.iloc[:min(200, len(df))], start_cash=args.start_cash,
                        fee_rate=args.fee_rate,
-                       vol_penalty=float(getattr(settings, "evolve_vol_penalty", 40.0)),
+                       vol_penalty=float(getattr(settings, "risk_vol_penalty", 40.0)),
                        slippage=args.slippage, min_trade_zone=0.05,
                        extra_factors=None, state_window=state_window)
     base_dim = probe.state_dim
@@ -129,7 +129,7 @@ def main() -> dict:
                     sd = float(raw[:n_train].std()) + 1e-8
                     extra = (raw - mu) / sd
         env = TradingEnv(seg, start_cash=args.start_cash, fee_rate=args.fee_rate,
-                         vol_penalty=float(getattr(settings, "evolve_vol_penalty", 40.0)),
+                         vol_penalty=float(getattr(settings, "risk_vol_penalty", 40.0)),
                          slippage=args.slippage, min_trade_zone=0.05,
                          extra_factors=extra, state_window=state_window)
         if env.state_dim != agent.state_dim:

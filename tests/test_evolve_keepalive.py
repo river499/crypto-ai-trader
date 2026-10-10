@@ -61,7 +61,7 @@ def _pick_live_pipeline(eng) -> str:
     """取一条**当前确实已注册**的训练管线名（与配置解耦）。
 
     2026-10 R2：下面两个用例此前硬编码 "evolve_strategy_drl" 作为 victim，
-    而该管线在 `config.yaml: evolve_strategy_drl_enabled=false`（架构决策：
+    而该管线在 `config.yaml: strategy_enabled=false`（架构决策：
     放弃策略DRL）后**根本不会注册** ⇒ `_find_task()` 返回 None ⇒
     `AttributeError: 'NoneType' object has no attribute 'cancel'`。
     它此前能"通过"纯粹是因为另一个用例污染了全局 settings（把 enabled 留成

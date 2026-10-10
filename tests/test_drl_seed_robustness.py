@@ -111,9 +111,9 @@ def test_seed_meta_carries_oos_for_transparency_only():
 def test_train_cfg_uses_fixed_seed(monkeypatch):
     from config.settings import settings
     from drl.evolve_engine import _strategy_drl_train_cfg
-    monkeypatch.setattr(settings, "evolve_strategy_drl_seed", 7, raising=False)
+    monkeypatch.setattr(settings, "strategy_seed", 7, raising=False)
     assert _strategy_drl_train_cfg(8)["seed"] == 7
-    monkeypatch.setattr(settings, "evolve_strategy_drl_seed", None, raising=False)
+    monkeypatch.setattr(settings, "strategy_seed", None, raising=False)
     assert _strategy_drl_train_cfg(8)["seed"] == 42    # None → 兜底 42
 
 

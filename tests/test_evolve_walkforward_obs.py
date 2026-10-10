@@ -36,7 +36,7 @@ async def test_observe_skips_without_model(tmp_path, engine):
 async def test_observe_respects_disable(tmp_path, engine, monkeypatch):
     """开关关闭时静默跳过（即使有模型也不跑）。"""
     from config.settings import settings
-    monkeypatch.setattr(settings, "evolve_strategy_drl_walkforward_obs", False)
+    monkeypatch.setattr(settings, "obs_walkforward_enabled", False)
     out = await engine._observe_strategy_drl_walkforward(df=_demo_df())
     assert out is None
     assert not (tmp_path / "models" / "walkforward_obs.json").exists()

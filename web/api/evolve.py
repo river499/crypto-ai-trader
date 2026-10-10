@@ -129,22 +129,22 @@ async def post_config(changes: dict, request: Request):
     unknown = sorted(set(changes) - _CONFIG_KEYS)
     if unknown:
         raise HTTPException(status_code=422, detail=f"未知配置项: {', '.join(unknown)}")
-    if "symbols" in changes:
-        symbols = changes["symbols"]
+    if "engine_symbols" in changes:
+        symbols = changes["engine_symbols"]
         if not isinstance(symbols, list) or not symbols or len(symbols) > 50:
-            raise HTTPException(status_code=422, detail="symbols 必须是 1-50 个交易对的列表")
+            raise HTTPException(status_code=422, detail="engine_symbols 必须是 1-50 个交易对的列表")
         normalized = []
         for symbol in symbols:
             if not isinstance(symbol, str):
-                raise HTTPException(status_code=422, detail="symbols 必须全部是字符串")
+                raise HTTPException(status_code=422, detail="engine_symbols 必须全部是字符串")
             symbol = symbol.strip().upper()
             if not _SYMBOL_RE.fullmatch(symbol):
                 raise HTTPException(status_code=422, detail=f"非法交易对: {symbol!r}")
             normalized.append(symbol)
-        changes = {**changes, "symbols": normalized}
-    if "cross_symbol_oos" in changes and changes["cross_symbol_oos"] is not None:
-        if not isinstance(changes["cross_symbol_oos"], bool):
-            raise HTTPException(status_code=422, detail="cross_symbol_oos 必须是布尔值")
+        changes = {**changes, "engine_symbols": normalized}
+    if "risk_cross_symbol_oos" in changes and changes["risk_cross_symbol_oos"] is not None:
+        if not isinstance(changes["risk_cross_symbol_oos"], bool):
+            raise HTTPException(status_code=422, detail="risk_cross_symbol_oos 必须是布尔值")
     evolve = _get_evolve(request)
     result = await evolve.apply_config(changes)
     if not result.get("ok"):

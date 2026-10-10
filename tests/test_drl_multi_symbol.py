@@ -264,9 +264,9 @@ def test_api_load_extra_dfs_empty_and_csv(monkeypatch):
 
 def _make_engine(tmp_path, monkeypatch):
     from config.settings import settings
-    monkeypatch.setattr(settings, "evolve_strategy_drl_population", False,
+    monkeypatch.setattr(settings, "strategy_population", False,
                         raising=False)
-    monkeypatch.setattr(settings, "evolve_symbols",
+    monkeypatch.setattr(settings, "engine_symbols",
                         ["BTC/USDT", "ETH/USDT"], raising=False)
     eng = EvolveEngine(_MetaDB(), EventBus(), tmp_path / "models")
     eng._rolling_window = 200
@@ -349,7 +349,7 @@ async def test_engine_single_symbol_still_calls_cross_oos(tmp_path, monkeypatch)
     import drl.evolve_engine as ev
     from config.settings import settings
     eng = _make_engine(tmp_path, monkeypatch)
-    monkeypatch.setattr(settings, "evolve_strategy_drl_multi_symbol", False,
+    monkeypatch.setattr(settings, "strategy_multi_symbol", False,
                         raising=False)
     btc_df = _demo_df(n=500, seed=1)
     called_cross = {"n": 0}

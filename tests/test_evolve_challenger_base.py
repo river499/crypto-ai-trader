@@ -1,6 +1,6 @@
 """TDD：挑战者谱系独立续训基线（打破"每轮从零训练→恒0→永无基线"死循环）。
 
-背景（2026-09-19 根因取证）：evolve_strategy_drl_population=True 时轮次冠军/挑战者
+背景（2026-09-19 根因取证）：strategy_population=True 时轮次冠军/挑战者
 交替；挑战者谱系 strategy_drl_alt 因 OOS 门失败（P4-C2 只存档不更新 best）永远没有
 可续训模型 → 每轮从零训 8 episodes → 学不到东西 → fitness=0.0 → 曲线"0/有数据"交替
 的深层来源。

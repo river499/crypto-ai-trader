@@ -22,15 +22,15 @@ class EvolveObservationsMixin:
         """每轮 strategy DRL 训练后的 walk-forward 多折观测（同品种，不改接受逻辑）。
 
         用部署中的最佳模型（当前配置谱系 DRL_<品种>_<周期>_<指纹> 的 best）在最近
-        evolve_strategy_drl_walkforward_bars 根K线上切 folds 段做 greedy 评估，
+        obs_walkforward_bars 根K线上切 folds 段做 greedy 评估，
         结果写 models/walkforward_obs.json + 日志摘要，作为"换一段历史也赚"的
         常规可见指标。无模型 / 开关关闭 / 数据不足 → 静默跳过（返回 None）。
         """
-        if not getattr(settings, "evolve_strategy_drl_walkforward_obs", True):
+        if not getattr(settings, "obs_walkforward_enabled", True):
             return None
-        folds = max(1, int(getattr(settings, "evolve_strategy_drl_walkforward_folds", 2) or 0))
-        bars = max(2000, int(getattr(settings, "evolve_strategy_drl_walkforward_bars", 6000) or 0))
-        min_trades = max(1, int(getattr(settings, "evolve_walkforward_min_trades", 8) or 0))
+        folds = max(1, int(getattr(settings, "obs_walkforward_folds", 2) or 0))
+        bars = max(2000, int(getattr(settings, "obs_walkforward_bars", 6000) or 0))
+        min_trades = max(1, int(getattr(settings, "obs_walkforward_min_trades", 8) or 0))
         # 2026-10 谱系隔离：观测部署模型按**当前配置谱系**（与训练/部署同源）
         symbol = self._strategy_drl_status.get("symbol") or self._next_symbol()
         _obs_lineage = self._strategy_lineage_for(symbol)
@@ -58,7 +58,7 @@ class EvolveObservationsMixin:
             return None
         if len(df) > bars:
             df = df.iloc[-bars:]
-        state_window = int(getattr(settings, "evolve_strategy_drl_state_window", 4))
+        state_window = int(getattr(settings, "strategy_state_window", 4))
         warmup = max(300, state_window * 50)
 
         # 因子列口径：flat 元数据优先；缺失时用已部署权重 + 折内局部标准化近似
@@ -82,9 +82,9 @@ class EvolveObservationsMixin:
                                      metrics_from_traj, summarize_folds)
         _policy_kw = policy_env_kwargs_from_settings()
         # 2026-10 审计修复（MED）：死区与训练同源（曾硬编码 0.05，训练 0.10）
-        _train_zone = float(getattr(settings, "evolve_strategy_drl_min_trade_zone", 0.10) or 0.10)
+        _train_zone = float(getattr(settings, "strategy_min_trade_zone", 0.10) or 0.10)
         probe = TradingEnv(df.iloc[:min(200, len(df))], start_cash=10000.0, fee_rate=0.001,
-                           vol_penalty=float(getattr(settings, "evolve_vol_penalty", 40.0)),
+                           vol_penalty=float(getattr(settings, "risk_vol_penalty", 40.0)),
                            slippage=0.0005, min_trade_zone=_train_zone,
                            extra_factors=None, state_window=state_window, **_policy_kw)
         base_dim = probe.state_dim
@@ -113,7 +113,7 @@ class EvolveObservationsMixin:
                                 sd = float(raw[:n_train].std()) + 1e-8
                                 extra = (raw - mu) / sd
                     env = TradingEnv(seg, start_cash=10000.0, fee_rate=0.001,
-                                     vol_penalty=float(getattr(settings, "evolve_vol_penalty", 40.0)),
+                                     vol_penalty=float(getattr(settings, "risk_vol_penalty", 40.0)),
                                      slippage=0.0005, min_trade_zone=_train_zone,
                                      extra_factors=extra, state_window=state_window, **_policy_kw)
                     if env.state_dim != agent.state_dim:
@@ -154,17 +154,17 @@ class EvolveObservationsMixin:
         """GAP-01 实盘验收观测（同品种单标的口径，诊断报告建议第6条(b)）。
 
         对部署中的最佳模型在最近 N 根K线上跑同品种多折 walk-forward，
-        分两档成本（基准 fee/slippage 与 ×evolve_gap01_cost_multiplier），
+        分两档成本（基准 fee/slippage 与 ×obs_gap01_cost_multiplier），
         合并为 PASS/INCONCLUSIVE/FAIL（drl.gap01.summarize_gap01）。
         单标的部署豁免跨品种门禁（LIVE_READINESS E7）。结果写
         models/gap01_obs.json + 日志；不改接受逻辑。
         """
-        if not getattr(settings, "evolve_gap01_obs", True):
+        if not getattr(settings, "obs_gap01_enabled", True):
             return None
-        folds = max(1, int(getattr(settings, "evolve_gap01_folds", 2) or 0))
-        bars = max(2000, int(getattr(settings, "evolve_gap01_bars", 6000) or 0))
-        min_trades = max(1, int(getattr(settings, "evolve_gap01_min_trades", 8) or 0))
-        mult = max(1.0, float(getattr(settings, "evolve_gap01_cost_multiplier", 2.0) or 0.0))
+        folds = max(1, int(getattr(settings, "obs_gap01_folds", 2) or 0))
+        bars = max(2000, int(getattr(settings, "obs_gap01_bars", 6000) or 0))
+        min_trades = max(1, int(getattr(settings, "obs_gap01_min_trades", 8) or 0))
+        mult = max(1.0, float(getattr(settings, "obs_gap01_cost_multiplier", 2.0) or 0.0))
         # 2026-10 谱系隔离：GAP-01 观测按当前配置谱系（与训练/部署同源）
         symbol = self._strategy_drl_status.get("symbol") or self._next_symbol()
         _obs_lineage = self._strategy_lineage_for(symbol)
@@ -192,7 +192,7 @@ class EvolveObservationsMixin:
             return None
         if len(df) > bars:
             df = df.iloc[-bars:]
-        state_window = int(getattr(settings, "evolve_strategy_drl_state_window", 4))
+        state_window = int(getattr(settings, "strategy_state_window", 4))
         warmup = max(300, state_window * 50)
 
         import json as _json
@@ -214,10 +214,10 @@ class EvolveObservationsMixin:
         from drl.walkforward import (build_factor_column, expanding_fold_bounds,
                                      metrics_from_traj, summarize_folds)
         from drl.gap01 import summarize_gap01
-        _vol = float(getattr(settings, "evolve_vol_penalty", 40.0))
+        _vol = float(getattr(settings, "risk_vol_penalty", 40.0))
         _policy_kw = policy_env_kwargs_from_settings()
         # 2026-10 审计修复（MED）：死区与训练同源（曾硬编码 0.05，训练 0.10）
-        _train_zone = float(getattr(settings, "evolve_strategy_drl_min_trade_zone", 0.10) or 0.10)
+        _train_zone = float(getattr(settings, "strategy_min_trade_zone", 0.10) or 0.10)
         probe = TradingEnv(df.iloc[:min(200, len(df))], start_cash=10000.0, fee_rate=0.001,
                            vol_penalty=_vol, slippage=0.0005, min_trade_zone=_train_zone,
                            extra_factors=None, state_window=state_window, **_policy_kw)
@@ -308,14 +308,14 @@ class EvolveObservationsMixin:
         背景：v44 短窗 stable PASS 但 30 天 -26.6% / 90 天 -67.8%——"近期
         窗口效应"曾冒充实盘候选；本观测把长窗回放纳入常规可见指标。
         """
-        if not getattr(settings, "evolve_strategy_drl_longwindow_obs", True):
+        if not getattr(settings, "obs_longwindow_enabled", True):
             return
         # 2026-10 谱系隔离：长窗回放按当前配置谱系（与训练/部署同源）
         symbol = self._strategy_drl_status.get("symbol") or self._next_symbol()
         if not self.zoo._flat_path(self._strategy_lineage_for(symbol)).exists():
             return
-        bars30 = max(1000, int(getattr(settings, "evolve_strategy_drl_longwindow_30d_bars", 8640)))
-        bars90 = max(1000, int(getattr(settings, "evolve_strategy_drl_longwindow_90d_bars", 25920)))
+        bars30 = max(1000, int(getattr(settings, "obs_longwindow_30d_bars", 8640)))
+        bars90 = max(1000, int(getattr(settings, "obs_longwindow_90d_bars", 25920)))
         symbol = self._strategy_drl_status.get("symbol") or self._next_symbol()
         try:
             from backtest.data_loader import load_klines_cached
@@ -387,13 +387,13 @@ class EvolveObservationsMixin:
         （v50/52/53/55 类长窗 -10%~-56%）顶替长窗稳健模型。数据不足/异常/
         门槛关闭 → 放行（保守，不阻断进化）。
         """
-        if not getattr(settings, "evolve_strategy_drl_deploy_requires_longwindow", False):
+        if not getattr(settings, "strategy_deploy_requires_longwindow", False):
             return True, ""
         try:
             from backtest.data_loader import load_klines_cached
             # 2026-09-22 §20.3：部署门口径与观测对齐——可配置加 90 天档
             #（默认仅 30d 控成本；开启后 30d 与 90d 均正才部署）。
-            _90d_on = bool(getattr(settings, "evolve_strategy_drl_deploy_longwindow_90d", False))
+            _90d_on = bool(getattr(settings, "strategy_deploy_longwindow_90d", False))
             _windows = [(8640, "30d")] + ([(25920, "90d")] if _90d_on else [])
             max_bars = 25920 if _90d_on else 8640
             df = await load_klines_cached(

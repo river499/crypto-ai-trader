@@ -76,7 +76,7 @@ def _make_engine(tmp_path, monkeypatch, result_extras):
     from config.settings import settings
     from backtest.data_loader import generate_demo
     import drl.evolve_engine as ev
-    monkeypatch.setattr(settings, "evolve_strategy_drl_population", False,
+    monkeypatch.setattr(settings, "strategy_population", False,
                         raising=False)
     eng = EvolveEngine(_MetaDB(), EventBus(), tmp_path / "models")
     eng._rolling_window = 200

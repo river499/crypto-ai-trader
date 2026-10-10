@@ -54,7 +54,7 @@ def test_absolute_gate_still_used_without_benchmark_field():
 def test_benchmark_can_be_disabled_by_setting(monkeypatch):
     """开关关闭 → 回到旧的绝对收益判据（可回退）。"""
     from config.settings import settings
-    monkeypatch.setattr(settings, "evolve_strategy_drl_deploy_requires_benchmark", False,
+    monkeypatch.setattr(settings, "strategy_deploy_requires_benchmark", False,
                         raising=False)
     ok, reason = _strategy_deploy_gate(_result(oos_ret=-0.10, oos_bh_ret=-0.27))
     assert not ok and "非正" in reason
@@ -95,7 +95,7 @@ def test_active_model_passes_activity_guard():
 
 def test_min_turnover_setting_respected(monkeypatch):
     from config.settings import settings
-    monkeypatch.setattr(settings, "evolve_strategy_drl_deploy_min_oos_turnover", 10.0,
+    monkeypatch.setattr(settings, "strategy_deploy_min_oos_turnover", 10.0,
                         raising=False)
     ok, reason = _strategy_deploy_gate(_result(oos_ret=0.02, oos_bh_ret=-0.05,
                                                oos_turnover=3.2))
@@ -212,7 +212,7 @@ def test_overfit_decay_falls_back_to_absolute_without_benchmark():
 def test_segment_majority_rejects_when_median_marginally_positive(monkeypatch):
     """中位超额为正但仅 1/3 子段为正 → 拒（这正是分段门的价值所在）。"""
     from config.settings import settings
-    monkeypatch.setattr(settings, "evolve_strategy_drl_deploy_min_positive_fraction",
+    monkeypatch.setattr(settings, "strategy_deploy_min_positive_fraction",
                         2.0 / 3.0, raising=False)
     res = _result(oos_ret=0.02, oos_bh_ret=0.0,
                   oos_segments=3, oos_excess_segments=[-0.45, 0.02, 0.03],
@@ -225,7 +225,7 @@ def test_segment_majority_rejects_when_median_marginally_positive(monkeypatch):
 def test_segment_majority_passes_two_of_three(monkeypatch):
     """2/3 段超额为正 → 过（上一轮 e2e：+2.4/+12.1/−41.5 → 2/3 合格）。"""
     from config.settings import settings
-    monkeypatch.setattr(settings, "evolve_strategy_drl_deploy_min_positive_fraction",
+    monkeypatch.setattr(settings, "strategy_deploy_min_positive_fraction",
                         2.0 / 3.0, raising=False)
     res = _result(oos_ret=0.02, oos_bh_ret=-0.17,
                   oos_segments=3, oos_excess_segments=[0.12, 0.02, -0.41],
@@ -236,7 +236,7 @@ def test_segment_majority_passes_two_of_three(monkeypatch):
 
 def test_segment_majority_all_segments_positive_passes(monkeypatch):
     from config.settings import settings
-    monkeypatch.setattr(settings, "evolve_strategy_drl_deploy_min_positive_fraction",
+    monkeypatch.setattr(settings, "strategy_deploy_min_positive_fraction",
                         2.0 / 3.0, raising=False)
     res = _result(oos_ret=0.30, oos_bh_ret=0.05,
                   oos_segments=3, oos_excess_segments=[0.2, 0.1, 0.3],
@@ -248,7 +248,7 @@ def test_segment_majority_all_segments_positive_passes(monkeypatch):
 def test_segment_majority_disabled_keeps_median_only(monkeypatch):
     """fraction<=0 = 关闭：回到只查中位超额（旧行为，向后兼容）。"""
     from config.settings import settings
-    monkeypatch.setattr(settings, "evolve_strategy_drl_deploy_min_positive_fraction",
+    monkeypatch.setattr(settings, "strategy_deploy_min_positive_fraction",
                         0.0, raising=False)
     res = _result(oos_ret=0.02, oos_bh_ret=0.0,
                   oos_segments=3, oos_excess_segments=[-0.45, 0.02, 0.03],
@@ -260,7 +260,7 @@ def test_segment_majority_disabled_keeps_median_only(monkeypatch):
 def test_segment_majority_skipped_for_old_report(monkeypatch):
     """老报告没有逐段字段 → 跳过（向前兼容，不因缺字段误伤）。"""
     from config.settings import settings
-    monkeypatch.setattr(settings, "evolve_strategy_drl_deploy_min_positive_fraction",
+    monkeypatch.setattr(settings, "strategy_deploy_min_positive_fraction",
                         2.0 / 3.0, raising=False)
     ok, reason = _strategy_deploy_gate(_result(oos_ret=0.02, oos_bh_ret=-0.17))
     assert ok, reason
@@ -269,7 +269,7 @@ def test_segment_majority_skipped_for_old_report(monkeypatch):
 def test_segment_majority_derives_positive_count_from_list(monkeypatch):
     """缺 oos_excess_positive_segments 时从逐段列表现算（仅 1 段为正 → 拒）。"""
     from config.settings import settings
-    monkeypatch.setattr(settings, "evolve_strategy_drl_deploy_min_positive_fraction",
+    monkeypatch.setattr(settings, "strategy_deploy_min_positive_fraction",
                         2.0 / 3.0, raising=False)
     res = _result(oos_ret=0.02, oos_bh_ret=0.0,
                   oos_segments=3, oos_excess_segments=[-0.45, -0.02, 0.03])
@@ -280,7 +280,7 @@ def test_segment_majority_derives_positive_count_from_list(monkeypatch):
 def test_segment_majority_fraction_100pct_requires_all(monkeypatch):
     """fraction=1.0 → 所有段都必须为正。"""
     from config.settings import settings
-    monkeypatch.setattr(settings, "evolve_strategy_drl_deploy_min_positive_fraction",
+    monkeypatch.setattr(settings, "strategy_deploy_min_positive_fraction",
                         1.0, raising=False)
     res = _result(oos_ret=0.02, oos_bh_ret=0.0,
                   oos_segments=3, oos_excess_segments=[0.2, 0.1, -0.3],
@@ -298,7 +298,7 @@ def test_segment_majority_production_value_rounds_to_two_of_three(monkeypatch):
     也会 3×→ceil=3——必须用严格 <2/3 的表示，或指望门内 epsilon 兜底。
     """
     from config.settings import settings
-    monkeypatch.setattr(settings, "evolve_strategy_drl_deploy_min_positive_fraction",
+    monkeypatch.setattr(settings, "strategy_deploy_min_positive_fraction",
                         0.6666666, raising=False)
     # 2/3 段为正 → 过（0.6666666×3=1.9999998 → ceil=2）
     res_ok = _result(oos_ret=0.02, oos_bh_ret=0.0,

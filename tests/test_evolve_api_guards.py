@@ -60,7 +60,7 @@ def test_apply_config_rejects_string_symbols_at_engine_boundary(tmp_path):
     from core.bus import EventBus
 
     eng = EvolveEngine(_MetaDB(), EventBus(), tmp_path / "models")
-    result = asyncio.run(eng.apply_config({"symbols": "BTC/USDT"}))
+    result = asyncio.run(eng.apply_config({"engine_symbols": "BTC/USDT"}))
     assert result["ok"] is False
     assert "列表" in result["error"]
 
@@ -77,21 +77,21 @@ def test_apply_config_shrink_guard_rejects_silent_shrink(tmp_path, monkeypatch):
     from tests.test_drl_optimizations import _MetaDB, isolate_config_apply
     from core.bus import EventBus
 
-    tmp_cfg = isolate_config_apply(monkeypatch, tmp_path, "evolve_symbols")
+    tmp_cfg = isolate_config_apply(monkeypatch, tmp_path, "engine_symbols")
     eng = EvolveEngine(_MetaDB(), EventBus(), tmp_path / "models")
     eng._symbols = ["BTC/USDT", "ETH/USDT", "SOL/USDT"]
     # 无确认收缩 → 拒绝
-    r1 = asyncio.run(eng.apply_config({"symbols": ["ETH/USDT"]}))
+    r1 = asyncio.run(eng.apply_config({"engine_symbols": ["ETH/USDT"]}))
     assert r1["ok"] is False and "收缩" in r1["error"]
     assert eng._symbols == ["BTC/USDT", "ETH/USDT", "SOL/USDT"], "内存池不得被改动"
     # 带显式确认 → 放行
-    r2 = asyncio.run(eng.apply_config({"symbols": ["ETH/USDT"], "confirm_shrink": True}))
+    r2 = asyncio.run(eng.apply_config({"engine_symbols": ["ETH/USDT"], "confirm_shrink": True}))
     assert r2["ok"] is True
     assert eng._symbols == ["ETH/USDT"]
     # 扩池/等池不受限
     eng2 = EvolveEngine(_MetaDB(), EventBus(), tmp_path / "models2")
     eng2._symbols = ["BTC/USDT"]
-    r3 = asyncio.run(eng2.apply_config({"symbols": ["BTC/USDT", "ETH/USDT"]}))
+    r3 = asyncio.run(eng2.apply_config({"engine_symbols": ["BTC/USDT", "ETH/USDT"]}))
     assert r3["ok"] is True
     # 持久化只落在临时配置上（生产 config.yaml 不被改写）
     assert tmp_cfg.exists()
@@ -103,7 +103,7 @@ def test_apply_config_rejects_string_false_for_bool(tmp_path):
     from core.bus import EventBus
 
     eng = EvolveEngine(_MetaDB(), EventBus(), tmp_path / "models")
-    result = asyncio.run(eng.apply_config({"cross_symbol_oos": "false"}))
+    result = asyncio.run(eng.apply_config({"risk_cross_symbol_oos": "false"}))
     assert result["ok"] is False
     assert "布尔" in result["error"]
 
@@ -125,7 +125,7 @@ def test_apply_config_rejects_boolean_for_numeric_setting(tmp_path):
     from core.bus import EventBus
 
     eng = EvolveEngine(_MetaDB(), EventBus(), tmp_path / "models")
-    result = asyncio.run(eng.apply_config({"strategy_drl_episodes": True}))
+    result = asyncio.run(eng.apply_config({"strategy_episodes": True}))
     assert result["ok"] is False
     assert "数字" in result["error"]
 
@@ -158,25 +158,25 @@ def test_strategy_drl_enabled_switch_via_config(tmp_path, monkeypatch):
     from config.settings import settings
 
     tmp_cfg = isolate_config_apply(monkeypatch, tmp_path,
-                                   "evolve_strategy_drl_enabled")
+                                   "strategy_enabled")
     eng = EvolveEngine(_MetaDB(), EventBus(), tmp_path / "models")
     # 非布尔 → 拒绝
-    r0 = asyncio.run(eng.apply_config({"strategy_drl_enabled": "yes"}))
+    r0 = asyncio.run(eng.apply_config({"strategy_enabled": "yes"}))
     assert r0["ok"] is False and "布尔" in r0["error"]
     # 关闭 → 生效并出现在 applied（持久化键）
-    r1 = asyncio.run(eng.apply_config({"strategy_drl_enabled": False}))
+    r1 = asyncio.run(eng.apply_config({"strategy_enabled": False}))
     assert r1["ok"] is True
-    assert r1["applied"].get("evolve_strategy_drl_enabled") is False
-    assert getattr(settings, "evolve_strategy_drl_enabled") is False
+    assert r1["applied"].get("strategy_enabled") is False
+    assert getattr(settings, "strategy_enabled") is False
     # config_keys 暴露（面板可见）
-    assert "strategy_drl_enabled" in eng.config_keys
+    assert "strategy_enabled" in eng.config_keys
     # 循环工厂不再注册 strategy_drl（配置关闭的核心效果）
     factories = eng._loop_factories()
     assert "evolve_strategy_drl" not in factories
     assert "evolve_factor_miner" in factories
     # 重新打开 → 恢复注册（可逆）
-    r2 = asyncio.run(eng.apply_config({"strategy_drl_enabled": True}))
+    r2 = asyncio.run(eng.apply_config({"strategy_enabled": True}))
     assert r2["ok"] is True
     assert "evolve_strategy_drl" in eng._loop_factories()
     # 持久化写进的是临时配置，生产 config.yaml 未被触碰
-    assert tmp_cfg.exists() and "strategy_drl_enabled" in tmp_cfg.read_text(encoding="utf-8")
+    assert tmp_cfg.exists() and "strategy_enabled" in tmp_cfg.read_text(encoding="utf-8")

@@ -183,7 +183,7 @@ def test_incremental_gate_invalidated_by_training_config_change(monkeypatch):
     from drl.evolve_engine import _TRAINING_CFG_KEYS, _cfg_epoch_hash
     snapshot = {k: getattr(settings, k) for k in _TRAINING_CFG_KEYS}
     h0 = _cfg_epoch_hash(snapshot)
-    snapshot["evolve_strategy_drl_seed"] = snapshot.get("evolve_strategy_drl_seed", 42) + 1
+    snapshot["strategy_seed"] = snapshot.get("strategy_seed", 42) + 1
     h1 = _cfg_epoch_hash(snapshot)
     assert h0 != h1, "训练口径配置变化必须改变指纹，从而清空增量门"
 
@@ -194,8 +194,8 @@ def test_incremental_gate_unaffected_by_irrelevant_config(monkeypatch):
     snapshot = {k: getattr(settings, k) for k in _TRAINING_CFG_KEYS}
     h0 = _cfg_epoch_hash(snapshot)
     # 与训练口径无关的键（演示）不改变指纹
-    snapshot["evolve_strategy_drl_min_trade_zone"] = snapshot.get(
-        "evolve_strategy_drl_min_trade_zone", 0.10)
+    snapshot["strategy_min_trade_zone"] = snapshot.get(
+        "strategy_min_trade_zone", 0.10)
     assert _cfg_epoch_hash(snapshot) == h0
 
 
@@ -440,7 +440,7 @@ def test_precompute_features_tolerates_missing_volume_column():
 
 def test_replay_capacity_default_upgraded(monkeypatch):
     from config.settings import settings
-    assert settings.evolve_strategy_drl_replay_capacity >= 128, \
+    assert settings.strategy_replay_capacity >= 128, \
         "默认容量应≥128（64 只留最近 1/32 轮，跨轮记忆名不副实）"
 
 

@@ -186,7 +186,7 @@ def test_evolve_train_cfg_carries_reward_and_decision():
         assert key in cfg, f"训练配置缺少 {key}"
     assert cfg["decision_interval"] >= 1
     assert cfg["decision_interval"] == max(
-        1, int(getattr(settings, "evolve_strategy_drl_decision_interval", 1) or 1))
+        1, int(getattr(settings, "strategy_decision_interval", 1) or 1))
     # 训练语义进 _training_identity：旧锚点（躺平即最优时代训出来的）不可比
     from drl.evolve_engine import _training_identity
     ident = _training_identity("strategy_drl", "ETH/USDT", "5m", state_window=4,

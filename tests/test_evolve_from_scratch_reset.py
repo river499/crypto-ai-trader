@@ -1,7 +1,7 @@
 """TDD：strategy_drl 连续拒绝 from-scratch 重置（对齐 factor_miner）。
 
 背景（诊断报告 §7 建议第 2 条）：factor_miner 已有
-evolve_factor_miner_reset_after_rejects（连续 OOS 被拒达阈值→下一轮强制从零重训，
+factor_reset_after_rejects（连续 OOS 被拒达阈值→下一轮强制从零重训，
 打破"永久连拒"）；strategy_drl 缺失同款机制，锚点锁死时只能无限续训。本改动补上，
 并保证：
 - 策略 DRL 只在冠军轮触发（挑战者轮有独立训练基线，不清除）；
@@ -44,8 +44,8 @@ def _make_strategy_engine(tmp_path, monkeypatch):
     from backtest.data_loader import generate_demo
     from config.settings import settings
     # 本组测试只验证轮次/重置/连拒逻辑：把多 seed 钉到 1，避免
-    # evolve_strategy_drl_seeds=3 让桩训练被调用 3 次、计数断言失真
-    monkeypatch.setattr(settings, "evolve_strategy_drl_seeds", 1, raising=False)
+    # strategy_seeds=3 让桩训练被调用 3 次、计数断言失真
+    monkeypatch.setattr(settings, "strategy_seeds", 1, raising=False)
     eng = EvolveEngine(_MetaDB(), EventBus(), tmp_path / "models")
     eng._rolling_window = 200
     df = generate_demo(timeframe="5m", n=500, seed=42)
@@ -65,7 +65,7 @@ async def test_strategy_champion_round_resets_to_scratch_on_reject_streak(tmp_pa
     from config.settings import settings
     import drl.evolve_engine as ev
     eng, fake_best = _make_strategy_engine(tmp_path, monkeypatch)
-    monkeypatch.setattr(settings, "evolve_strategy_drl_reset_after_rejects", 5,
+    monkeypatch.setattr(settings, "strategy_reset_after_rejects", 5,
                         raising=False)
     eng._reject_streak["strategy_drl"] = 10
     eng._strategy_drl_status["_pop_round"] = 0  # 冠军轮
@@ -86,7 +86,7 @@ async def test_strategy_champion_round_keeps_best_below_threshold(tmp_path, monk
     from config.settings import settings
     import drl.evolve_engine as ev
     eng, fake_best = _make_strategy_engine(tmp_path, monkeypatch)
-    monkeypatch.setattr(settings, "evolve_strategy_drl_reset_after_rejects", 5,
+    monkeypatch.setattr(settings, "strategy_reset_after_rejects", 5,
                         raising=False)
     eng._reject_streak["strategy_drl"] = 2
     eng._strategy_drl_status["_pop_round"] = 0
@@ -116,7 +116,7 @@ async def test_reject_trigger_clears_streak(tmp_path, monkeypatch):
     from config.settings import settings
     import drl.evolve_engine as ev
     eng, _ = _make_strategy_engine(tmp_path, monkeypatch)
-    monkeypatch.setattr(settings, "evolve_strategy_drl_reset_after_rejects", 5,
+    monkeypatch.setattr(settings, "strategy_reset_after_rejects", 5,
                         raising=False)
     eng._reject_streak["strategy_drl"] = 10
     eng._strategy_drl_status["_pop_round"] = 0  # 冠军轮
@@ -138,7 +138,7 @@ async def test_round_after_reset_resumes_from_best(tmp_path, monkeypatch):
     from config.settings import settings
     import drl.evolve_engine as ev
     eng, fake_best = _make_strategy_engine(tmp_path, monkeypatch)
-    monkeypatch.setattr(settings, "evolve_strategy_drl_reset_after_rejects", 5,
+    monkeypatch.setattr(settings, "strategy_reset_after_rejects", 5,
                         raising=False)
     eng._strategy_drl_status["_pop_round"] = 0
     seen = []
@@ -173,7 +173,7 @@ async def test_replay_buffer_rebuilt_on_symbol_switch(tmp_path, monkeypatch):
     from config.settings import settings
     from drl.agent import ReplayBuffer
     import drl.evolve_engine as ev
-    monkeypatch.setattr(settings, "evolve_strategy_drl_multi_symbol", False,
+    monkeypatch.setattr(settings, "strategy_multi_symbol", False,
                         raising=False)
     eng, _ = _make_strategy_engine(tmp_path, monkeypatch)
     monkeypatch.setattr(ev, "train_drl",
@@ -213,7 +213,7 @@ async def test_replay_buffer_shared_across_symbols_multi(tmp_path, monkeypatch):
     from config.settings import settings
     from drl.agent import ReplayBuffer
     import drl.evolve_engine as ev
-    monkeypatch.setattr(settings, "evolve_strategy_drl_multi_symbol", True,
+    monkeypatch.setattr(settings, "strategy_multi_symbol", True,
                         raising=False)
     eng, _ = _make_strategy_engine(tmp_path, monkeypatch)
     monkeypatch.setattr(ev, "train_drl",
@@ -249,7 +249,7 @@ async def test_challenger_round_reset_does_not_clear_streak(tmp_path, monkeypatc
     from config.settings import settings
     import drl.evolve_engine as ev
     eng, fake_best = _make_strategy_engine(tmp_path, monkeypatch)
-    monkeypatch.setattr(settings, "evolve_strategy_drl_reset_after_rejects", 5,
+    monkeypatch.setattr(settings, "strategy_reset_after_rejects", 5,
                         raising=False)
     eng._reject_streak["strategy_drl"] = 10
     eng._strategy_drl_status["_pop_round"] = 1  # 挑战者轮
