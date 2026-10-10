@@ -50,7 +50,7 @@
   - `editable_keys() -> set[str]` → 注册表里 `editable=True` 的短名集合（Task 2 用）
   - `registry() -> dict` → `{"groups": [{"key","label","icon","collapsed","params":[{"key",...元数据}]}]}`（UI 直接消费）
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 创建 `tests/test_ai_params_registry.py`：
 
@@ -122,12 +122,12 @@ def test_registry_shape_for_ui():
     assert total == 71
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `.\.venv\Scripts\python.exe -m pytest tests\test_ai_params_registry.py -q -p no:randomly`
 Expected: FAIL — `ModuleNotFoundError: No module named 'config.ai_params'`
 
-- [ ] **Step 3: 写实现**
+- [x] **Step 3: 写实现**
 
 创建 `config/ai_params.py`（数据即内容，逐条照抄）：
 
@@ -349,14 +349,14 @@ def registry() -> dict[str, Any]:
     return {"groups": groups}
 ```
 
-- [ ] **Step 4: 跑测试确认通过**
+- [x] **Step 4: 跑测试确认通过**
 
 Run: `.\.venv\Scripts\python.exe -m pytest tests\test_ai_params_registry.py -q -p no:randomly`
 Expected: PASS（5 passed）
 
 注：`test_editable_matches_config_whitelist` 依赖 `web/api/evolve.py::_CONFIG_KEYS`（Task 2 才改成派生）。此刻该测试应**通过**——因为现在白名单里正是这 43 个 evolve 键（`_CONFIG_KEYS` 中非 evolve 键只有 `confirm_shrink` + 5 个 `exchange_*` 费率键）。若失败，先核对 `sort` 差异而不是改白名单。
 
-- [ ] **Step 5: lint + 提交**
+- [x] **Step 5: lint + 提交**
 
 ```bash
 .\.venv\Scripts\python.exe -m ruff check config/ai_params.py tests/test_ai_params_registry.py
@@ -376,7 +376,7 @@ git commit --no-verify -m "AI 参数注册表：71 个 evolve_* 参数的分组/
 - Consumes: `config.ai_params.editable_keys()`、`config.ai_params.registry()`（Task 1）
 - Produces: GET `/api/evolve/config` 返回 `{"config": {...}, "meta": {"groups": [...]}}`（`config` 结构不变，UI 兼容）；`_CONFIG_KEYS` 仍为 49 个键（行为不变）
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 创建 `tests/test_ai_params_api.py`：
 
@@ -466,12 +466,12 @@ def test_config_post_accepts_registry_key(api):
     assert r.json()["applied"]["factor_miner_episodes"] == 16
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `.\.venv\Scripts\python.exe -m pytest tests\test_ai_params_api.py -q -p no:randomly`
 Expected: FAIL — `test_config_get_returns_registry_meta` 报 `KeyError: 'meta'`（其余 3 个应通过，因为白名单未变）
 
-- [ ] **Step 3: 写实现**
+- [x] **Step 3: 写实现**
 
 改 `web/api/evolve.py`：
 
@@ -508,12 +508,12 @@ async def get_config(request: Request):
     return {"config": evolve.config_keys, "meta": registry()}
 ```
 
-- [ ] **Step 4: 跑测试确认通过**
+- [x] **Step 4: 跑测试确认通过**
 
 Run: `.\.venv\Scripts\python.exe -m pytest tests\test_ai_params_api.py tests\test_ai_params_registry.py -q -p no:randomly`
 Expected: PASS（9 passed）
 
-- [ ] **Step 5: lint + 提交**
+- [x] **Step 5: lint + 提交**
 
 ```bash
 .\.venv\Scripts\python.exe -m ruff check web/api/evolve.py tests/test_ai_params_api.py
@@ -533,7 +533,7 @@ git commit --no-verify -m "配置 API：GET /evolve/config 附带注册表元数
 - Consumes: GET `/api/evolve/config` 的 `meta.groups[].params[]`（Task 2）
 - Produces: 新响应式 `aiMeta`、`aiGroupOpen`；新函数 `saveAiParams()`；面板由 `meta` 驱动渲染（5 组、核心展开、高级折叠、★ 推荐值、⚠ 依赖提示）
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 创建 `tests/test_ai_params_ui_contract.py`：
 
@@ -580,12 +580,12 @@ def test_save_function_and_exports():
         assert name in ret, name + " 未从 setup 导出"
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `.\.venv\Scripts\python.exe -m pytest tests\test_ai_params_ui_contract.py -q -p no:randomly`
 Expected: FAIL — `assert "AI 参数中心" in HTML`
 
-- [ ] **Step 3: 加模板（在 3591 行 `</div>` 之后、`<div class="evolve-pop-group">`（手动触发训练，3592）之前插入）**
+- [x] **Step 3: 加模板（在 3591 行 `</div>` 之后、`<div class="evolve-pop-group">`（手动触发训练，3592）之前插入）**
 
 ```html
               <div class="evolve-pop-group">
@@ -625,7 +625,7 @@ Expected: FAIL — `assert "AI 参数中心" in HTML`
               </div>
 ```
 
-- [ ] **Step 4: 加脚本（`const evolveConfig = reactive({...})`（5257-5263）之后加状态；`fetchEvolveConfig` 内补 meta 消费；`saveEvolveConfig` 之后加 `saveAiParams`）**
+- [x] **Step 4: 加脚本（`const evolveConfig = reactive({...})`（5257-5263）之后加状态；`fetchEvolveConfig` 内补 meta 消费；`saveEvolveConfig` 之后加 `saveAiParams`）**
 
 (1) 状态（紧跟 `evolveConfig` 定义之后）：
 
@@ -684,7 +684,7 @@ Expected: FAIL — `assert "AI 参数中心" in HTML`
 
 (4) setup 返回块：在已有 `evolveConfig` 导出附近补 `aiMeta, aiGroupOpen, saveAiParams`（若该块以对象字面量枚举，追加同名项）。
 
-- [ ] **Step 5: 跑 UI 契约测试 + Vue 表达式检查**
+- [x] **Step 5: 跑 UI 契约测试 + Vue 表达式检查**
 
 Run:
 ```bash
@@ -693,7 +693,7 @@ Run:
 ```
 Expected: pytest PASS（4 passed）；`check_js.py` 退出码 0（无 Vue 表达式语法错误）
 
-- [ ] **Step 6: 提交**
+- [x] **Step 6: 提交**
 
 ```bash
 git add web/static/index.html tests/test_ai_params_ui_contract.py
@@ -712,7 +712,7 @@ git commit --no-verify -m "UI：AI 参数中心（按系统 5 组折叠 / 中文
 - Consumes: `config.ai_params.PARAMS[...]["recommended"]`（Task 1）
 - Produces: settings 代码默认值与注册表推荐值一致（仅限本次校准项）
 
-- [ ] **Step 1: 写失败测试（追加到 `tests/test_ai_params_registry.py`）**
+- [x] **Step 1: 写失败测试（追加到 `tests/test_ai_params_registry.py`）**
 
 ```python
 def test_calibrated_defaults_match_registry_recommended():
@@ -731,12 +731,12 @@ def test_calibrated_defaults_match_registry_recommended():
             f"{PARAMS[short]['recommended']!r}")
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `.\.venv\Scripts\python.exe -m pytest tests\test_ai_params_registry.py::test_calibrated_defaults_match_registry_recommended -q -p no:randomly`
 Expected: FAIL — `strategy_drl_enabled: settings 默认 True != 注册表推荐 False`
 
-- [ ] **Step 3: 改 settings 默认值 + 注释**
+- [x] **Step 3: 改 settings 默认值 + 注释**
 
 (1) `evolve_strategy_drl_enabled: bool = True` → `False`，并在其上注释加依据（保留原注释行，追加）：
 
@@ -758,7 +758,7 @@ Expected: FAIL — `strategy_drl_enabled: settings 默认 True != 注册表推�
     evolve_factor_miner_cost_per_turn: float = 0.002
 ```
 
-- [ ] **Step 4: 跑测试确认通过 + 回归**
+- [x] **Step 4: 跑测试确认通过 + 回归**
 
 Run:
 ```bash
@@ -767,7 +767,7 @@ Run:
 ```
 Expected: 全 PASS
 
-- [ ] **Step 5: lint + 提交**
+- [x] **Step 5: lint + 提交**
 
 ```bash
 .\.venv\Scripts\python.exe -m ruff check config/settings.py tests/test_ai_params_registry.py
@@ -783,7 +783,7 @@ git commit --no-verify -m "settings：默认值证据校准（策略DRL 默认�
 - Modify: `docs/开发流程与工具链探索报告.md`（追加 round22e 小节）
 - Modify: `docs/superpowers/specs/2026-10-09-ai-params-redesign-design.md`（状态行改「阶段一已实施」）
 
-- [ ] **Step 1: 追加 round22e 小节**
+- [x] **Step 1: 追加 round22e 小节**
 
 在 `docs/开发流程与工具链探索报告.md` 末尾追加（沿用文件既有「## NN. 标题 + 表格 + 知识库索引」格式）：
 
@@ -804,11 +804,11 @@ git commit --no-verify -m "settings：默认值证据校准（策略DRL 默认�
 **知识库索引（新增，round22e）**：参数治理三原则——① **单一真源**：元数据（分组/标签/说明/推荐/依赖）只写在注册表，UI 与 API 都从它渲染，杜绝"代码一处、文档一处"漂移；② **覆盖率用测试锁**：注册表必须覆盖 settings 全部字段（本次 71），白名单键集合冻结断言，防悄悄增减；③ **默认值只按证据改**：改动必须在注释写明依据，注释与值矛盾视为缺陷（`train_time_budget` 注释 120s vs 实际 300s 即此类）。
 ```
 
-- [ ] **Step 2: spec 状态行更新**
+- [x] **Step 2: spec 状态行更新**
 
 `docs/superpowers/specs/2026-10-09-ai-params-redesign-design.md` 第 4 行 `状态：已批准（用户确认方案）` → `状态：阶段一已实施（见 docs/superpowers/plans/2026-10-09-ai-params-redesign.md）`
 
-- [ ] **Step 3: 收尾回归**
+- [x] **Step 3: 收尾回归**
 
 Run:
 ```bash
@@ -818,7 +818,7 @@ Run:
 ```
 Expected: 全 PASS / ruff 干净 / check_js 退出码 0
 
-- [ ] **Step 4: 提交**
+- [x] **Step 4: 提交**
 
 ```bash
 git add docs/开发流程与工具链探索报告.md docs/superpowers/specs/2026-10-09-ai-params-redesign-design.md

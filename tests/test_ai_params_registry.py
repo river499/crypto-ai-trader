@@ -1,7 +1,46 @@
-"""AI 参数注册表契约：71 个 evolve_* 字段全覆盖 + 元数据完整 + 分组有效。"""
+"""AI 参数注册表契约：71 个 evolve_* 字段全覆盖 + 元数据完整 + 分组有效
++ 与引擎的边界/键集单向一致（注册表服从 drl/evolve_engine.py）。
+"""
+import ast
 import re
+from pathlib import Path
 
 CJK = re.compile(r"[\u4e00-\u9fff]")
+
+# 引擎源码（源码契约提取用）。相对路径按仓库根解析（与其余测试一致）。
+ENGINE_SRC = Path("drl/evolve_engine.py").read_text(encoding="utf-8")
+
+
+def _engine_func(name: str) -> ast.AST:
+    """取 drl/evolve_engine.py 里的顶层/方法级函数节点（找不到直接失败）。"""
+    for node in ast.walk(ast.parse(ENGINE_SRC)):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
+            return node
+    raise AssertionError(f"drl/evolve_engine.py 里找不到 {name}()")
+
+
+def _engine_check_bounds() -> dict[str, dict[str, float]]:
+    """从 apply_config 的 `_check("短名", ..., min_v=?, max_v=?)` 调用点抽边界。
+
+    用 ast 而非正则：调用点存在跨行与嵌套括号写法（如
+    `conv=lambda v: max(1000, int(v))`），正则的非贪婪括号匹配会错位。
+    """
+    out: dict[str, dict[str, float]] = {}
+    for node in ast.walk(_engine_func("apply_config")):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id == "_check"):
+            continue
+        if not node.args or not isinstance(node.args[0], ast.Constant) \
+                or not isinstance(node.args[0].value, str):
+            continue
+        bound: dict[str, float] = {}
+        for kw in node.keywords:
+            v = kw.value
+            if kw.arg in ("min_v", "max_v") and isinstance(v, ast.Constant) \
+                    and isinstance(v.value, (int, float)) and not isinstance(v.value, bool):
+                bound[kw.arg[:3]] = v.value  # min_v -> min / max_v -> max
+        out[node.args[0].value] = bound
+    return out
 
 
 def _evolve_fields() -> set[str]:
@@ -89,3 +128,54 @@ def test_calibrated_defaults_match_registry_recommended():
         assert field.default == PARAMS[short]["recommended"], (
             f"{short}: settings 默认 {field.default!r} != 注册表推荐 "
             f"{PARAMS[short]['recommended']!r}")
+
+
+def test_registry_bounds_never_exceed_engine_bounds():
+    """注册表 min/max 只允许比引擎更窄，否则整批保存被事务性丢弃。
+
+    背景（终审 CRITICAL）：UI 输入框用注册表 min/max 做提示（index.html 的
+    :min="p.min" :max="p.max"），真正的校验权威是 apply_config 里的 _check(...)；
+    apply_config 是事务性的——任何一个越界值都会让**同批其它编辑一起丢失**且只回
+    一条错误。此测试锁死不变式：registry.min >= engine.min 且 registry.max <= engine.max
+    （任一侧缺省即该侧不约束）。
+    """
+    from config.ai_params import PARAMS
+    engine = _engine_check_bounds()
+    # 抓取失效（调用形态变化）必须显式失败，不能静默空跑变成假通过
+    assert len(engine) >= 30, f"引擎 _check 调用点只抓到 {len(engine)} 个（提取逻辑失效？）"
+    mismatched: list[str] = []
+    checked = 0
+    for short, meta in PARAMS.items():
+        declared = engine.get(short)
+        if not declared:
+            continue
+        rmin, rmax = meta.get("min"), meta.get("max")
+        if rmin is None and rmax is None:
+            continue
+        checked += 1
+        emin, emax = declared.get("min"), declared.get("max")
+        if rmin is not None and emin is not None and rmin < emin:
+            mismatched.append(f"{short}.min 注册表 {rmin} < 引擎 {emin}")
+        if rmax is not None and emax is not None and rmax > emax:
+            mismatched.append(f"{short}.max 注册表 {rmax} > 引擎 {emax}")
+    assert checked >= 9, f"注册表声明边界且引擎有 _check 边界的参数只剩 {checked} 个（提取失效？）"
+    assert not mismatched, (
+        "注册表边界超出引擎 _check 边界（会让整批保存被丢弃）: " + "; ".join(mismatched))
+
+
+def test_editable_keys_all_returned_by_engine_config_keys():
+    """UI 依赖方向锁：editable 短名必须全部是 config_keys() 返回字典的键。
+
+    面板读 evolveConfig[p.key]，引擎不返回该键 → 值恒为 undefined → 保存时被
+    `v !== undefined` 守卫静默跳过：参数"看得见、改不了、不报错"。断言的是
+    config_keys 里 return 字典字面量的**键**（比"文中出现过引号字符串"更强）。
+    """
+    from config.ai_params import editable_keys
+    keys: set[str] = set()
+    for node in ast.walk(_engine_func("config_keys")):
+        if isinstance(node, ast.Dict):
+            keys |= {k.value for k in node.keys
+                     if isinstance(k, ast.Constant) and isinstance(k.value, str)}
+    assert len(keys) >= 40, f"config_keys 返回字典只抓到 {len(keys)} 个键（提取逻辑失效？）"
+    missing = sorted(k for k in editable_keys() if k not in keys)
+    assert not missing, f"引擎 config_keys 未返回这些可热改参数（面板改不了）: {missing}"

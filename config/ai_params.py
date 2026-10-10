@@ -11,6 +11,12 @@ web/api/evolve.py::_CONFIG_KEYS、EvolveEngine.config_keys() 一致。
   desc 一句话说明（核心参数必填）/ type int|float|bool|str|list
   min/max 数值范围 / recommended 推荐值 / recommended_note 推荐依据
   core 是否默认展开 / depends 依赖提示（改它会影响什么）
+
+min/max 只是 UI 输入框的提示范围，真正的校验权威是
+drl/evolve_engine.py::EvolveEngine.apply_config 里的 _check(...) 边界：
+注册表只允许比引擎更窄（registry.min >= engine.min、registry.max <= engine.max），
+越界会让 apply_config 事务性整体拒绝、同批其它编辑一起丢失。
+该不变式由 tests/test_ai_params_registry.py 锁定，改数值必须同步。
 """
 from __future__ import annotations
 
@@ -116,16 +122,19 @@ _CORE: dict[str, dict[str, Any]] = {
         "depends": "改周期会重建训练窗口与锚点（历史模型不可比）",
     },
     "rolling_window": {
-        "type": "int", "min": 500, "max": 100000, "recommended": 5000, "core": True,
+        # min 1000：引擎 _check conv=max(1000, int(v)) / min_v=1000，低于此值只会被静默抬回
+        "type": "int", "min": 1000, "max": 100000, "recommended": 5000, "core": True,
         "recommended_note": "★ 已实测：5000 根（15m ≈52 天）",
         "depends": "窗口越大越稳但越慢；与单轮训练预算共同决定可行性",
     },
     "rollback_threshold": {
-        "type": "float", "min": 0.0, "max": 2.0, "recommended": 0.95, "core": True,
+        # max 1.0：引擎 _check max_v=1.0（超过 1.0 会被整批拒绝）
+        "type": "float", "min": 0.0, "max": 1.0, "recommended": 0.95, "core": True,
         "recommended_note": "★ 默认 0.95：新模型低于最佳 95% 才回退",
     },
     "factor_miner_episodes": {
-        "type": "int", "min": 1, "max": 512, "recommended": 8, "core": True,
+        # max 500：引擎 _check max_v=500（原先写 512 → 越界值让整批保存被丢弃）
+        "type": "int", "min": 1, "max": 500, "recommended": 8, "core": True,
         "recommended_note": "★ 已实测：连续训练取小值（8 轮起步）",
         "depends": "轮数 × 单轮耗时 应 ≤ 单轮训练预算",
     },
@@ -152,7 +161,8 @@ _CORE: dict[str, dict[str, Any]] = {
         "recommended_note": "★ 架构决策：策略DRL 已关闭（82 轮 0 接受），保留代码可逆",
     },
     "strategy_drl_episodes": {
-        "type": "int", "min": 1, "max": 2000, "recommended": 128, "core": True,
+        # max 500：引擎 _check max_v=500（原先写 2000 → 越界值让整批保存被丢弃）
+        "type": "int", "min": 1, "max": 500, "recommended": 128, "core": True,
         "recommended_note": "★ 已实测曲线：8→学不出；40→val+0.013；128~150→val+0.02",
     },
     "vol_penalty": {
@@ -160,7 +170,8 @@ _CORE: dict[str, dict[str, Any]] = {
         "recommended_note": "★ 已实测：20→40 提升",
     },
     "oos_min_bars": {
-        "type": "int", "min": 30, "max": 100000, "recommended": 250, "core": True,
+        # min 50：引擎 _check min_v=50（原先写 30 → 30~49 会被整批拒绝）
+        "type": "int", "min": 50, "max": 100000, "recommended": 250, "core": True,
         "recommended_note": "★ 默认 250：样本外证据最小样本数",
     },
 }

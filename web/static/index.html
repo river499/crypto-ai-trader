@@ -3591,7 +3591,7 @@
               </div>
               <div class="evolve-pop-group">
                 <div class="mac-label" style="display:flex;align-items:center;gap:6px">AI 参数中心
-                  <span style="font-weight:400;color:var(--muted);font-size:var(--fs-caption)">按系统分组 · ★=已实测推荐值 · ⚠=依赖提示</span>
+                  <span style="font-weight:400;color:var(--muted);font-size:var(--fs-caption)">按系统分组 · ★=已实测推荐值 · 核心=默认展开项 · ⚠=依赖提示</span>
                 </div>
                 <div v-for="g in aiMeta.groups" :key="g.key" style="margin-top:8px;border:1px solid var(--border);border-radius:8px;overflow:hidden">
                   <button class="mac-input" style="width:100%;display:flex;align-items:center;gap:6px;border:0;border-radius:0;text-align:left"
@@ -3603,7 +3603,7 @@
                   <div v-if="aiGroupOpen[g.key]" style="padding:6px 9px 9px">
                     <div v-for="p in g.params" :key="p.key" class="mac-field-row" style="margin-top:6px">
                       <label class="fr-label" :title="p.desc">
-                        {{p.label}}<span v-if="p.core" style="color:var(--accent);margin-left:3px" title="核心参数">★</span>
+                        {{p.label}}<span v-if="p.recommended != null" style="color:var(--accent);margin-left:3px" title="已实测推荐值">★</span><span v-if="p.core" style="margin-left:3px;font-weight:400;color:var(--muted);font-size:var(--fs-caption)" title="核心参数（默认展开）">核心</span>
                       </label>
                       <div class="fr-ctrl">
                         <template v-if="p.editable">
@@ -3617,8 +3617,17 @@
                         </template>
                         <span v-else style="color:var(--muted);font-size:var(--fs-caption)" title="改 config/config.yaml 后重启生效">仅配置文件</span>
                       </div>
-                      <div v-if="p.depends" style="margin-top:4px;color:#f59e0b;font-size:var(--fs-caption)">⚠ {{p.depends}}</div>
-                      <div v-if="p.recommended_note" style="margin-top:2px;color:var(--muted);font-size:var(--fs-caption)">{{p.recommended_note}}</div>
+                      <!-- 推荐值行 + 一键采用：★ 的语义 = 已实测推荐值（图例一致）。
+                           recommended 可以是 false（如 strategy_drl_enabled），故用 != null 判定。
+                           行内元素跨两列（grid-column:1 / -1）：标签列上限 120px + nowrap/ellipsis，
+                           写在标签里会被截断，等于又看不见。 -->
+                      <div v-if="p.recommended != null" style="grid-column:1 / -1;margin-top:3px;font-size:var(--fs-caption);display:flex;align-items:center;gap:6px;color:var(--muted)">
+                        <span>推荐 <b style="color:var(--accent)">{{p.recommended === false ? '关' : p.recommended === true ? '开' : p.recommended}}</b></span>
+                        <button v-if="p.editable" class="mac-btn btn-sm" style="padding:1px 8px;font-size:var(--fs-caption)" title="把已实测推荐值填入输入框（保存后生效）" @click="useRecommended(p)">采用推荐值</button>
+                      </div>
+                      <div style="grid-column:1 / -1;margin-top:3px;color:var(--muted);font-size:var(--fs-caption)">{{p.desc}}</div>
+                      <div v-if="p.depends" style="grid-column:1 / -1;margin-top:4px;color:#f59e0b;font-size:var(--fs-caption)">⚠ {{p.depends}}</div>
+                      <div v-if="p.recommended_note" style="grid-column:1 / -1;margin-top:2px;color:var(--muted);font-size:var(--fs-caption)">{{p.recommended_note}}</div>
                     </div>
                   </div>
                 </div>
@@ -5289,20 +5298,29 @@ const app = createApp({
       } catch(e) { toast('锚点重置失败：' + (e.message || e), 'error'); }
     }
     // ---- 持续进化：可编辑训练参数（P2-12，含「指定品种+时间周期」） ----
+    // 种子值 = 校准后的 settings 当前默认值（仅在 /evolve/config 拉取失败时兜底显示；
+    // 与后端真值不符时面板会显示非引擎值并被保存回写）。vol_penalty 40.0 /
+    // strategy_drl_episodes 128 / min_new_bars 2 见 config/settings.py 同名默认值。
     const evolveConfig = reactive({
       symbols:["BTC/USDT","ETH/USDT","SOL/USDT"],
       timeframe:'', factor_miner_interval:60, strategy_drl_interval:60,
       rolling_window:5000, rollback_threshold:0.95,
-      factor_miner_episodes:8, strategy_drl_episodes:8,
-      vol_penalty:20, oos_min_bars:250, cross_symbol_oos:true, min_new_bars:50,
+      factor_miner_episodes:8, strategy_drl_episodes:128,
+      vol_penalty:40.0, oos_min_bars:250, cross_symbol_oos:true, min_new_bars:2,
     });
     // AI 参数中心（2026-10 重设计）：分组元数据来自 /evolve/config 的 meta
     const aiMeta = reactive({groups:[]});
     const aiGroupOpen = reactive({});   // 每组折叠态；首次按 meta.collapsed 初始化
+    // 最近一次从 /evolve/config 拿到的后端真值（增量保存的比对基线）
+    let aiConfigSnapshot = {};
     async function fetchEvolveConfig() {
       try {
         const d = await api('/evolve/config');
-        if (d && d.config) Object.assign(evolveConfig, d.config);
+        if (d && d.config) {
+          Object.assign(evolveConfig, d.config);
+          // 深拷贝快照：面板只提交与后端不同的键（防把页面加载时的旧值整体回写）
+          aiConfigSnapshot = JSON.parse(JSON.stringify(d.config));
+        }
         if (d && d.meta && d.meta.groups) {
           aiMeta.groups = d.meta.groups;
           for (const g of aiMeta.groups) {
@@ -5331,30 +5349,62 @@ const app = createApp({
         await fetchEvolveStatus();
       } catch(e) { toast('配置保存失败：'+(e.message||e),'error'); }
     }
-    // 保存 AI 参数中心：提交全部「可热改」参数（含标的池/周期/降池确认位）。
-    // 与 saveEvolveConfig 的区别：后者只动标的池+周期，本函数动全量可热改项。
+    // 保存 AI 参数中心：只提交「与后端当前值不同」的可热改参数（增量），
+    // 外加标的池/周期/降池确认位（后者与 saveEvolveConfig 同路径，行为不变）。
+    // 2026-10 终审修复：此前无条件提交全部 41 个可热改项 —— (a) 把页面加载时的
+    // 快照整体回写，会静默覆盖别处的改动（lost update）；(b) apply_config 会
+    // 持久化每个提交键，toast 报「41 项生效」误导用户以为改了 41 个参数；
+    // (c) _TRAINING_CFG_KEYS 里的键每次都让增量门失效 → 白跑一轮重训。
     async function saveAiParams() {
       const _raw = Array.isArray(evolveConfig.symbols) ? evolveConfig.symbols
                   : (typeof evolveConfig.symbols === 'string' ? evolveConfig.symbols.split(',') : []);
+      const _symbols = _raw.map(s=>String(s).trim().toUpperCase()).filter(Boolean);
+      const _timeframe = evolveConfig.timeframe || null;
       const changes = {
-        symbols: _raw.map(s=>String(s).trim().toUpperCase()).filter(Boolean),
-        timeframe: evolveConfig.timeframe || null,
+        symbols: _symbols,
+        timeframe: _timeframe,
         confirm_shrink: true,
       };
+      const changed = [];
       for (const g of aiMeta.groups) {
         for (const p of g.params) {
           if (!p.editable) continue;
           if (p.key === 'symbols' || p.key === 'timeframe') continue;  // 上面已处理
           const v = evolveConfig[p.key];
-          if (v !== undefined && v !== null) changes[p.key] = v;
+          if (v === undefined || v === null) continue;
+          // JSON.stringify 统一比对 number/string/bool/list；快照缺该键（后端没返回）
+          // 时按"有改动"提交，保持旧行为不丢编辑。
+          const had = Object.prototype.hasOwnProperty.call(aiConfigSnapshot, p.key);
+          if (had && JSON.stringify(v) === JSON.stringify(aiConfigSnapshot[p.key])) continue;
+          changes[p.key] = v;
+          changed.push(p.key);
         }
       }
+      const _snapSym = Array.isArray(aiConfigSnapshot.symbols)
+        ? JSON.stringify(aiConfigSnapshot.symbols.map(s=>String(s).trim().toUpperCase())) : null;
+      const symChanged = JSON.stringify(_symbols) !== _snapSym;
+      const tfChanged = String(_timeframe || '') !== String(aiConfigSnapshot.timeframe || '');
+      if (!changed.length && !symChanged && !tfChanged) {
+        toast('AI 参数无改动（与后端当前值一致），未提交','info');
+        return;
+      }
+      const parts = [];
+      if (changed.length) parts.push(changed.length + ' 项：' + changed.join('、'));
+      if (symChanged) parts.push('标的池');
+      if (tfChanged) parts.push('训练周期');
       try {
-        const d = await api('/evolve/config', {method:'POST', body:JSON.stringify(changes)});
-        toast('AI 参数已保存'+(d.applied ? '（'+Object.keys(d.applied).length+' 项生效）' : ''),'ok');
+        await api('/evolve/config', {method:'POST', body:JSON.stringify(changes)});
+        toast('AI 参数已保存（' + parts.join('，') + '）','ok');
         await fetchEvolveConfig();
         await fetchEvolveStatus();
       } catch(e) { toast('AI 参数保存失败：'+(e.message||e),'error'); }
+    }
+    // 「采用推荐值」：把注册表里的已实测推荐值填回输入框（保存后才生效）。
+    // recommended 可以是 false（如 strategy_drl_enabled），判定必须用 != null。
+    function useRecommended(p) {
+      if (!p || !p.editable) return;
+      if (p.recommended === undefined || p.recommended === null) return;
+      evolveConfig[p.key] = p.recommended;
     }
     // ---- 程序日志（/api/logs/*）：程序自身的 WARNING/ERROR + 内存分级告警 ----
     // 默认只列 WARNING 及以上——INFO 会把告警淹掉；需要全量时把「最低级别」切到 INFO。
@@ -8705,7 +8755,7 @@ const app = createApp({
       evolveEnable, evolveDisable, triggerFactorMiner, triggerStrategyDrl,
       evolveAnchorIssues, evolveAnchorLocked, resetEvolveAnchor,
       evolveConfig, fetchEvolveConfig, saveEvolveConfig,
-      aiMeta, aiGroupOpen, saveAiParams,
+      aiMeta, aiGroupOpen, saveAiParams, useRecommended,
       evolveFailStreak, evolveRoundsErr,
       evolveRounds, evolveCurveModel, evolveCurveHasData, evolveCurveStat, fetchEvolveRounds, renderEvolveCurve, setEvolveCurveModel, setEvolveRange, evolveCurveNote, evolveExtra,
       // 2026-10 谱系隔离：曲线谱系切换（/evolve/lineages）
