@@ -11,7 +11,7 @@
 设计：独立于 config/settings.py（该文件可能被并行工作流编辑）。schema 分两段：
 非注册表键（交易所/网络/AI 间隔/风控开关…）在此手写；注册表参数
 （factor_/strategy_/engine_/risk_/obs_ 五组）由 build_evolve_schema() 从
-config/ai_params.py::PARAMS 派生——参数名/类型/范围只保留注册表一份真源。
+config/ai_params.py::PARAMS 派生——参数名/类型/范围/枚举只保留注册表一份真源。
 校验点：类型 / 数值范围 / 枚举 / 常见格式。
 """
 import argparse
@@ -26,6 +26,7 @@ CONFIG = ROOT / "config" / "config.yaml"
 
 # ---- 内置 schema：字段 -> (期望类型, 校验规则 dict) ----
 # 规则: min/max 数值范围；enum 允许值；pattern 正则（字符串）
+# 注册表参数的 enum 不在此手写——由注册表的 choices 经 build_evolve_schema() 翻译。
 # 本 dict 只放**非注册表键**；注册表键（五组前缀）在下方 SCHEMA.update() 处合并，
 # 不要在此重复手写——重复即为第二份真源（改名后会把新名键误判为"未知键"）。
 SCHEMA: dict[str, tuple[type, dict]] = {
@@ -59,8 +60,13 @@ def build_evolve_schema() -> dict[str, tuple[type, dict]]:
     """从注册表派生 evolve 段 schema（注册表是参数元数据的唯一真源）。
 
     注册表键（factor_/strategy_/engine_/risk_/obs_ 五组）的类型由
-    config/ai_params.py::PARAMS 的 ``type`` 决定、范围由其 ``min``/``max`` 决定，
-    本文件不再手写第二份——历史上正是这份副本在改名后把 4 个新名键误判为"未知键"。
+    config/ai_params.py::PARAMS 的 ``type`` 决定、范围由其 ``min``/``max`` 决定、
+    枚举由其 ``choices`` 决定（本文件认 ``enum``，故此处翻译），本文件不再手写第二份
+    ——历史上正是这份副本在改名后把 4 个新名键误判为"未知键"。
+
+    注意（Task 4b）：Task 4 派生时只翻了 min/max，而注册表当时也只有 9 个参数带边界，
+    手写的另外 37 组约束就此丢失（校验强度静默下降）。现已并回注册表，并由
+    tests/test_validate_config.py 的约束覆盖数断言锁死，防止再次静默丢约束。
     """
     sys.path.insert(0, str(ROOT))     # 直接运行本脚本时 sys.path[0] 是 scripts/
     from config.ai_params import PARAMS
@@ -72,6 +78,8 @@ def build_evolve_schema() -> dict[str, tuple[type, dict]]:
             rules["min"] = meta["min"]
         if "max" in meta:
             rules["max"] = meta["max"]
+        if meta.get("choices"):
+            rules["enum"] = list(meta["choices"])   # 注册表惯例 choices → 本校验器的 enum
         out[name] = (type_map.get(meta.get("type", "str"), str), rules)
     return out
 

@@ -120,3 +120,96 @@ def test_show_schema_prints_json(tmp_path, monkeypatch, capsys):
     schema = {k: [t.__name__, r] for k, (t, r) in vc.SCHEMA.items()}
     assert json.loads(json.dumps(schema))  # 可序列化
     assert "default_timeframe" in vc.SCHEMA
+
+
+# ---- Task 4b：注册表派生 schema 的约束覆盖回归（防"再次静默丢约束"）----
+#
+# N 的来源：`git show ac50bd3:scripts/validate_config.py` 的 evolve 段是手写的 55 项，
+# 其中 41 项带规则（38 个 min / 13 个 max / 2 个 allowed / 1 个 enum）。Task 4 改成从
+# 注册表派生时，注册表只有 9 个参数声明了边界、派生逻辑也没翻译枚举 → 37 组约束被静默
+# 丢掉（净变化 −37/+9，校验强度下降）。Task 4b 把 37 组并回注册表：
+#   · _LIMITS 36 组（34 数值 + strategy_backbone/strategy_reward_mode 两个 choices）
+#   · engine_timeframe 的 choices 1 组（随其核心元数据放 _CORE）
+# 另有 4 项的边界注册表本来就有（engine_rolling_window / factor_episodes /
+# factor_interval / strategy_episodes），加注册表原有的 5 组数值边界
+# （engine_rollback_threshold / factor_train_time_budget / factor_cost_per_turn /
+#   risk_vol_penalty / risk_oos_min_bars）与 factor_fitness_mode 的 choices →
+# 派生 schema 应覆盖 37 + 10 = 47 个参数的数值/枚举约束（数值 43 + 枚举 4）。
+MERGED_LIMIT_GROUPS = 37        # Task 4b 从旧手写 schema 并回注册表的约束组数
+PREEXISTING_LIMIT_GROUPS = 10   # 注册表原有：9 组 min/max + factor_fitness_mode.choices
+MIN_CONSTRAINED_PARAMS = MERGED_LIMIT_GROUPS + PREEXISTING_LIMIT_GROUPS   # 47
+MIN_NUMERIC_PARAMS = 43         # 47 减去 4 个枚举参数
+MIN_ENUM_PARAMS = 4             # factor_fitness_mode + engine_timeframe + 2 个旧 allowed
+
+
+def test_derived_evolve_schema_keeps_merged_constraints():
+    """派生 schema 必须覆盖 ≥47 条数值/枚举约束（并入后基线，只允许更严）。
+
+    Task 4 的教训：派生逻辑漏翻一个字段、或注册表边界被误删，校验强度就会静默下降
+    且没有任何测试变红。此测试把覆盖数钉死（含数值/枚举分项）；"引擎与旧 schema 冲突"
+    的 6 个决策值由 test_engine_bounds_win_over_wider_legacy_rules 逐条锁定。
+    """
+    from config.ai_params import PARAMS
+    from scripts.validate_config import build_evolve_schema
+    derived = build_evolve_schema()
+    assert set(derived) == set(PARAMS)
+    constrained = {k: r for k, (t, r) in derived.items() if r}
+    numeric = [k for k, r in constrained.items() if "min" in r or "max" in r]
+    enums = [k for k, r in constrained.items() if "enum" in r]
+    assert len(constrained) >= MIN_CONSTRAINED_PARAMS, (
+        f"派生 schema 只覆盖 {len(constrained)} 条约束（基线 {MIN_CONSTRAINED_PARAMS}）"
+        f"——是否又漏翻了注册表的 min/max/choices？")
+    assert len(numeric) >= MIN_NUMERIC_PARAMS, f"数值约束 {len(numeric)} < {MIN_NUMERIC_PARAMS}"
+    assert len(enums) >= MIN_ENUM_PARAMS, f"枚举约束 {len(enums)} < {MIN_ENUM_PARAMS}"
+    # 枚举必须由注册表 choices 翻译而来（不是本文件手写第二份）
+    assert set(enums) >= {"engine_timeframe", "strategy_backbone", "strategy_reward_mode"}
+
+
+def test_engine_bounds_win_over_wider_legacy_rules():
+    """旧手写规则比引擎宽 → 以引擎 _check 为准（6 条冲突的锁定值）。
+
+    这些值都是 ac50bd3 手写 schema 与 drl/evolve_engine.py::apply_config 本来就矛盾的
+    地方（详见 task-4b-report.md），照搬会让注册表宽于引擎 → 整批保存被事务性丢弃。
+    """
+    from config.ai_params import PARAMS
+    from tests.test_ai_params_registry import _engine_check_bounds
+    engine = _engine_check_bounds()
+    cases = {                      # 参数: (字段, 采用值, 引擎 _check 出处)
+        "engine_rolling_window": ("min", 1000, "conv=max(1000,…) + min_v=1000"),
+        "obs_walkforward_bars": ("min", 2000, "min_v=2000"),
+        "obs_gap01_bars": ("min", 2000, "min_v=2000"),
+        "obs_longwindow_30d_bars": ("min", 1000, "min_v=1000"),
+        "obs_longwindow_90d_bars": ("min", 1000, "min_v=1000"),
+        "strategy_min_trade_zone": ("max", 0.5, "max_v=0.5"),
+    }
+    for name, (side, value, src) in cases.items():
+        assert PARAMS[name][side] == value, f"{name}.{side} 应取引擎值 {value}（{src}）"
+        assert engine[name][side] == value, f"{name}.{side} 引擎边界变了（{src}）"
+
+
+def test_registry_limit_blocks_are_consistent():
+    """并入的边界块自身一致：不与 _CORE 重复；engine_timeframe 白名单 == 引擎白名单。"""
+    from backtest.data_loader import _BINANCE_TF
+    from config.ai_params import _CORE, _LIMITS, PARAMS
+    assert not (set(_CORE) & set(_LIMITS)), (
+        f"同一参数在两处声明边界（_LIMITS 会静默覆盖 _CORE）: {sorted(set(_CORE) & set(_LIMITS))}")
+    assert len(_LIMITS) == MERGED_LIMIT_GROUPS - 1, (
+        f"_LIMITS 应为 36 条（37 组里 engine_timeframe 的 choices 放 _CORE），实为 {len(_LIMITS)}")
+    # 引擎唯一白名单 + 空串（settings 默认值 = 跟随 default_timeframe，面板可选）
+    assert set(PARAMS["engine_timeframe"]["choices"]) == set(_BINANCE_TF) | {""}, (
+        "engine_timeframe 允许值必须等于 backtest/data_loader.py::_BINANCE_TF ∪ {''}")
+
+
+def test_registry_bounds_enforced_end_to_end(tmp_path):
+    """越界值必须被拦下；边界内 + 默认/面板合法值必须放行（防过度收紧）。"""
+    from scripts.validate_config import validate
+    p = _write_yaml(tmp_path, "factor_episodes: 99999\n")
+    errs = validate(p)
+    assert any("factor_episodes" in e and "超过最大值" in e for e in errs), errs
+    p = _write_yaml(tmp_path, "factor_episodes: 500\nengine_timeframe: 30m\n"
+                              "strategy_min_trade_zone: 0.5\nstrategy_backbone: gru\n"
+                              "obs_walkforward_bars: 2000\n")
+    assert validate(p) == [], f"边界内的合法值不该报错: {validate(p)}"
+    # 枚举首次真正生效（旧 schema 的 allowed 规则键，_check_value 从未解释 → 死规则）
+    p = _write_yaml(tmp_path, "strategy_backbone: rnn\n")
+    assert any("strategy_backbone" in e for e in validate(p)), "strategy_backbone 枚举未生效"

@@ -9,14 +9,17 @@ web/api/evolve.py::_CONFIG_KEYS、EvolveEngine.config_keys() 一致。
 元数据字段：
   group 分组键 / label 中文标签 / editable 可否经 API 热改（False=仅配置文件）
   desc 一句话说明（核心参数必填）/ type int|float|bool|str|list
-  min/max 数值范围 / recommended 推荐值 / recommended_note 推荐依据
+  min/max 数值范围 / choices 枚举允许值 / recommended 推荐值 / recommended_note 推荐依据
   core 是否默认展开 / depends 依赖提示（改它会影响什么）
 
-min/max 只是 UI 输入框的提示范围，真正的校验权威是
-drl/evolve_engine.py::EvolveEngine.apply_config 里的 _check(...) 边界：
-注册表只允许比引擎更窄（registry.min >= engine.min、registry.max <= engine.max），
-越界会让 apply_config 事务性整体拒绝、同批其它编辑一起丢失。
-该不变式由 tests/test_ai_params_registry.py 锁定，改数值必须同步。
+min/max/choices 有三处消费者，改前必须一起看：
+  1) UI 输入框提示（web/static/index.html 的 :min="p.min" :max="p.max"）；
+  2) 配置门禁 scripts/validate_config.py::build_evolve_schema()——它把注册表的
+     min/max/choices 翻成校验规则（choices → enum），注册表是配置边界的唯一真源；
+  3) 真正的运行期校验权威是 drl/evolve_engine.py::EvolveEngine.apply_config 里的
+     _check(...) 边界：注册表只允许比引擎更窄（registry.min >= engine.min、
+     registry.max <= engine.max），越界会让 apply_config 事务性整体拒绝、同批其它编辑
+     一起丢失。该不变式由 tests/test_ai_params_registry.py 锁定，改数值必须同步。
 """
 from __future__ import annotations
 
@@ -119,6 +122,13 @@ _CORE: dict[str, dict[str, Any]] = {
     },
     "engine_timeframe": {
         "type": "str", "core": True,
+        # Task 4b 并入：允许值 = 引擎唯一白名单 backtest/data_loader.py::_BINANCE_TF
+        # （evolve_engine.py 就用它拦截）+ 空串（settings 默认值，语义="跟随
+        # default_timeframe"，面板"跟随默认"选项即它）。旧手写 enum 只有 6 个周期且不含
+        # 空串——照搬会把默认值和面板可选的 30m 判成非法（见 task-4b-report 第 7 条）。
+        # data_loader 白名单若变，此处同步（test_validate_config.py 有一致性断言）。
+        "choices": ["", "1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h",
+                    "6h", "8h", "12h", "1d", "3d", "1w", "1M"],
         "depends": "改周期会重建训练窗口与锚点（历史模型不可比）",
     },
     "engine_rolling_window": {
@@ -177,6 +187,79 @@ _CORE: dict[str, dict[str, Any]] = {
 }
 
 
+# 非核心参数的边界与枚举（Task 4b）。
+#
+# 来历：`scripts/validate_config.py` 的 evolve 段在 ac50bd3 之前是**手写**的 55 项，
+# 其中 41 项带校验规则（38 个 min / 13 个 max / 2 个 allowed / 1 个 enum）。Task 4 把
+# 该段改为从注册表派生——但注册表当时只有 9 个参数声明了 min/max，等于校验强度被
+# 静默削掉（spec §架构 的原意是"把 min/max 并入注册表，注册表成为边界的唯一真源"）。
+# 本 dict 就是那次并入的结果：37 组约束（41 项减去 4 项边界注册表早已声明的
+# engine_rolling_window / factor_episodes / factor_interval / strategy_episodes，
+# 那 4 项保留在 _CORE 里）——其中 36 组在此（34 组数值 + strategy_backbone /
+# strategy_reward_mode 两组枚举），第 37 组（engine_timeframe 的 choices）随其核心
+# 元数据放在 _CORE。
+#
+# 取值原则（改任一条前先读）：
+#   1) 不得超出引擎 _check 的 min_v/max_v（注册表只允许更窄）；
+#   2) 旧手写规则**比引擎宽**时以引擎为准——共 6 条，逐条见
+#      .superpowers/sdd/2026-10-10-param-rename/task-4b-report.md；
+#   3) 旧手写规则比引擎窄时取更严的一条（安全方向）；
+#   4) 枚举统一写 choices（与 factor_fitness_mode 同惯例）；旧 schema 用的 `allowed`
+#      规则键在校验器里**从未被解释过**（_check_value 只认 min/max/enum/pattern），
+#      属死规则——并入后经 build_evolve_schema 翻成 enum，首次真正生效。
+#   5) 键不得与 _CORE 重复（重复会静默覆盖 _CORE，由 test_validate_config.py 锁定）。
+_LIMITS: dict[str, dict[str, Any]] = {
+    # ---- strategy（23）----
+    "strategy_interval": {"min": 1},                        # 引擎 min_v=1（无上限）
+    "strategy_n_episodes": {"min": 1, "max": 256},          # 引擎 1..256
+    "strategy_ppo_epochs": {"min": 1, "max": 64},           # 引擎 1..64
+    "strategy_collect_workers": {"min": 0, "max": 64},      # 引擎 0..64
+    "strategy_curriculum_start": {"min": 0.0, "max": 1.0},  # 引擎 0.0..1.0
+    # 旧手写 max=1.0 > 引擎 max_v=0.5 → 冲突，以引擎为准
+    "strategy_min_trade_zone": {"min": 0.0, "max": 0.5},
+    "strategy_replay_capacity": {"min": 0, "max": 100000},  # 引擎 0..100000
+    "strategy_replay_mix_ratio": {"min": 0.0, "max": 1.0},  # 引擎 0.0..1.0
+    # 引擎 0..100000，旧手写 min=1 更严 → 取 1
+    "strategy_reset_after_rejects": {"min": 1, "max": 100000},
+    # drl/agent.py:312 只认这两个（其余回落 mlp）
+    "strategy_backbone": {"choices": ["mlp", "gru"]},
+    # drl/env.py:141 只认这两个（其余回落 absolute）
+    "strategy_reward_mode": {"choices": ["absolute", "excess"]},
+    "strategy_benchmark_position": {"min": 0.0, "max": 1.0},   # 引擎无 _check（配置面）
+    "strategy_risk_coef": {"min": 0.0, "max": 1000.0},
+    "strategy_decision_interval": {"min": 1, "max": 1440},
+    "strategy_history_bars": {"min": 0},
+    "strategy_episode_window": {"min": 0},
+    "strategy_deploy_min_oos_turnover": {"min": 0.0},
+    "strategy_deploy_min_positive_fraction": {"min": 0.0, "max": 1.0},
+    "strategy_seed": {"min": 0},
+    "strategy_seeds": {"min": 1, "max": 8},
+    "strategy_gru_hidden": {"min": 4, "max": 256},
+    "strategy_state_window": {"min": 1, "max": 16},
+    "strategy_multi_mix_ratio": {"min": 0.0, "max": 1.0},
+    # ---- 进化引擎（1）----
+    "engine_max_versions": {"min": 1},
+    # engine_timeframe 的 choices 随其核心元数据放在 _CORE（核心参数元数据不拆两处）
+    # ---- 观测（12）----
+    "obs_walkforward_folds": {"min": 1, "max": 10},         # 引擎 1..10
+    # 旧手写 min=100 < 引擎 min_v=2000 → 冲突，以引擎为准
+    "obs_walkforward_bars": {"min": 2000, "max": 100000},
+    # 引擎 0..1000，旧手写 min=1 更严 → 取 1
+    "obs_walkforward_min_trades": {"min": 1, "max": 1000},
+    "obs_gap01_folds": {"min": 1, "max": 10},               # 引擎 1..10
+    # 旧手写 min=100 < 引擎 min_v=2000 → 冲突，以引擎为准
+    "obs_gap01_bars": {"min": 2000, "max": 100000},
+    "obs_gap01_min_trades": {"min": 1, "max": 1000},        # 引擎 0..1000，取更严的 1
+    "obs_gap01_cost_multiplier": {"min": 1.0, "max": 10.0},  # 引擎 1.0..10.0
+    "obs_gap01_fail_reset_after": {"min": 1, "max": 100000},     # 引擎 0..，取更严的 1
+    "obs_gap01_stable_pass_required": {"min": 1, "max": 100000},  # 引擎 0..，取更严的 1
+    # 旧手写 min=100 < 引擎 min_v=1000 → 冲突，以引擎为准
+    "obs_longwindow_30d_bars": {"min": 1000, "max": 200000},
+    "obs_longwindow_90d_bars": {"min": 1000, "max": 400000},
+    "obs_longwindow_every_n": {"min": 1, "max": 100000},    # 引擎 1..100000
+}
+
+
 def _infer_type(short: str) -> str:
     """从 pydantic 字段注解推断 UI 控件类型（键名即字段名）。"""
     from config.settings import Settings
@@ -200,6 +283,7 @@ for _short, (_group, _label, _editable, _desc) in _TABLE.items():
         "type": _infer_type(_short), "core": False,
     }
     _meta.update(_CORE.get(_short, {}))
+    _meta.update(_LIMITS.get(_short, {}))
     PARAMS[_short] = _meta
 
 
