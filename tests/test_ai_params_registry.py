@@ -63,3 +63,13 @@ def test_registry_shape_for_ui():
                 assert key in p, f"{g['key']}.{p.get('key')} 缺 {key}"
         total += len(g["params"])
     assert total == 71
+
+
+def test_list_annotations_get_list_type():
+    """annotation 含 list 的字段必须注册为 list（防 _infer_type 顺序回归）。"""
+    from config.ai_params import PARAMS
+    from config.settings import Settings
+    for name in Settings.model_fields:
+        if name.startswith("evolve_") and "list" in str(Settings.model_fields[name].annotation):
+            short = name[len("evolve_"):]
+            assert PARAMS[short]["type"] == "list", f"{short} 应为 list 实为 {PARAMS[short]['type']}"

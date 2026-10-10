@@ -176,14 +176,14 @@ def _infer_type(short: str) -> str:
     from config.settings import Settings
     field = Settings.model_fields.get(settings_field(short))
     ann = str(getattr(field, "annotation", "str"))
+    if "list" in ann:
+        return "list"
     if "bool" in ann:
         return "bool"
     if "int" in ann:
         return "int"
     if "float" in ann:
         return "float"
-    if "list" in ann:
-        return "list"
     return "str"
 
 
