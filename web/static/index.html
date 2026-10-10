@@ -3590,6 +3590,41 @@
                 <button class="mac-btn primary" style="width:100%;margin-top:10px;justify-content:center" @click="saveEvolveConfig()"><svg width="13" height="13"><use href="#i-check"/></svg>保存配置（热更新）</button>
               </div>
               <div class="evolve-pop-group">
+                <div class="mac-label" style="display:flex;align-items:center;gap:6px">AI 参数中心
+                  <span style="font-weight:400;color:var(--muted);font-size:var(--fs-caption)">按系统分组 · ★=已实测推荐值 · ⚠=依赖提示</span>
+                </div>
+                <div v-for="g in aiMeta.groups" :key="g.key" style="margin-top:8px;border:1px solid var(--border);border-radius:8px;overflow:hidden">
+                  <button class="mac-input" style="width:100%;display:flex;align-items:center;gap:6px;border:0;border-radius:0;text-align:left"
+                    :aria-expanded="aiGroupOpen[g.key]?'true':'false'" @click.stop="aiGroupOpen[g.key]=!aiGroupOpen[g.key]">
+                    <span style="flex:1">{{g.icon}} {{g.label}}</span>
+                    <span style="color:var(--muted);font-size:var(--fs-caption)">{{g.params.length}} 项</span>
+                    <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path :d="aiGroupOpen[g.key]?'M18 15l-6-6-6 6':'M6 9l6 6 6-6'"/></svg>
+                  </button>
+                  <div v-if="aiGroupOpen[g.key]" style="padding:6px 9px 9px">
+                    <div v-for="p in g.params" :key="p.key" class="mac-field-row" style="margin-top:6px">
+                      <label class="fr-label" :title="p.desc">
+                        {{p.label}}<span v-if="p.core" style="color:var(--accent);margin-left:3px" title="核心参数">★</span>
+                      </label>
+                      <div class="fr-ctrl">
+                        <template v-if="p.editable">
+                          <select v-if="p.type==='bool'" v-model="evolveConfig[p.key]" class="mac-input" style="padding:2px 6px">
+                            <option :value="true">开</option><option :value="false">关</option>
+                          </select>
+                          <input v-else-if="p.type==='int'||p.type==='float'" v-model.number="evolveConfig[p.key]" class="mac-input"
+                            type="number" :step="p.type==='float'?0.01:1" :min="p.min" :max="p.max"/>
+                          <input v-else-if="p.type==='list'" v-model="evolveConfig[p.key]" class="mac-input" type="text" placeholder="逗号分隔"/>
+                          <input v-else v-model="evolveConfig[p.key]" class="mac-input" type="text"/>
+                        </template>
+                        <span v-else style="color:var(--muted);font-size:var(--fs-caption)" title="改 config/config.yaml 后重启生效">仅配置文件</span>
+                      </div>
+                    </div>
+                    <div v-if="p.depends" style="margin-top:4px;color:#f59e0b;font-size:var(--fs-caption)">⚠ {{p.depends}}</div>
+                    <div v-if="p.recommended_note" style="margin-top:2px;color:var(--muted);font-size:var(--fs-caption)">{{p.recommended_note}}</div>
+                  </div>
+                </div>
+                <button class="mac-btn primary" style="width:100%;margin-top:10px;justify-content:center" @click="saveAiParams()"><svg width="13" height="13"><use href="#i-check"/></svg>保存 AI 参数（热更新）</button>
+              </div>
+              <div class="evolve-pop-group">
                 <div class="mac-label">手动触发训练</div>
                 <div class="evolve-trigger-stack">
                   <button class="mac-btn cyan" @click="triggerFactorMiner()" :disabled="!evolveStatus.running || !evolveStatus.enabled || evolveStatus.factor_miner?.active"><svg width="13" height="13"><use href="#i-dna"/></svg>{{evolveStatus.factor_miner?.active ? '因子挖掘中…' : '立即因子挖掘'}}</button>
@@ -5261,10 +5296,19 @@ const app = createApp({
       factor_miner_episodes:8, strategy_drl_episodes:8,
       vol_penalty:20, oos_min_bars:250, cross_symbol_oos:true, min_new_bars:50,
     });
+    // AI 参数中心（2026-10 重设计）：分组元数据来自 /evolve/config 的 meta
+    const aiMeta = reactive({groups:[]});
+    const aiGroupOpen = reactive({});   // 每组折叠态；首次按 meta.collapsed 初始化
     async function fetchEvolveConfig() {
       try {
         const d = await api('/evolve/config');
         if (d && d.config) Object.assign(evolveConfig, d.config);
+        if (d && d.meta && d.meta.groups) {
+          aiMeta.groups = d.meta.groups;
+          for (const g of aiMeta.groups) {
+            if (aiGroupOpen[g.key] === undefined) aiGroupOpen[g.key] = !g.collapsed;
+          }
+        }
       } catch(e) { console.warn('[evolve] 配置加载失败', e); }
     }
     async function saveEvolveConfig() {
@@ -5286,6 +5330,31 @@ const app = createApp({
         await fetchEvolveConfig();
         await fetchEvolveStatus();
       } catch(e) { toast('配置保存失败：'+(e.message||e),'error'); }
+    }
+    // 保存 AI 参数中心：提交全部「可热改」参数（含标的池/周期/降池确认位）。
+    // 与 saveEvolveConfig 的区别：后者只动标的池+周期，本函数动全量可热改项。
+    async function saveAiParams() {
+      const _raw = Array.isArray(evolveConfig.symbols) ? evolveConfig.symbols
+                  : (typeof evolveConfig.symbols === 'string' ? evolveConfig.symbols.split(',') : []);
+      const changes = {
+        symbols: _raw.map(s=>String(s).trim().toUpperCase()).filter(Boolean),
+        timeframe: evolveConfig.timeframe || null,
+        confirm_shrink: true,
+      };
+      for (const g of aiMeta.groups) {
+        for (const p of g.params) {
+          if (!p.editable) continue;
+          if (p.key === 'symbols' || p.key === 'timeframe') continue;  // 上面已处理
+          const v = evolveConfig[p.key];
+          if (v !== undefined && v !== null) changes[p.key] = v;
+        }
+      }
+      try {
+        const d = await api('/evolve/config', {method:'POST', body:JSON.stringify(changes)});
+        toast('AI 参数已保存'+(d.applied ? '（'+Object.keys(d.applied).length+' 项生效）' : ''),'ok');
+        await fetchEvolveConfig();
+        await fetchEvolveStatus();
+      } catch(e) { toast('AI 参数保存失败：'+(e.message||e),'error'); }
     }
     // ---- 程序日志（/api/logs/*）：程序自身的 WARNING/ERROR + 内存分级告警 ----
     // 默认只列 WARNING 及以上——INFO 会把告警淹掉；需要全量时把「最低级别」切到 INFO。
@@ -8636,6 +8705,7 @@ const app = createApp({
       evolveEnable, evolveDisable, triggerFactorMiner, triggerStrategyDrl,
       evolveAnchorIssues, evolveAnchorLocked, resetEvolveAnchor,
       evolveConfig, fetchEvolveConfig, saveEvolveConfig,
+      aiMeta, aiGroupOpen, saveAiParams,
       evolveFailStreak, evolveRoundsErr,
       evolveRounds, evolveCurveModel, evolveCurveHasData, evolveCurveStat, fetchEvolveRounds, renderEvolveCurve, setEvolveCurveModel, setEvolveRange, evolveCurveNote, evolveExtra,
       // 2026-10 谱系隔离：曲线谱系切换（/evolve/lineages）
