@@ -34,7 +34,7 @@ AI_PARAM_GROUPS = {
             "evolve_factor_miner_episodes": {
                 "label": "每轮训练轮数",
                 "desc": "每轮进化训练的回合数；越大越稳但越慢",
-                "type": "int", "min": 1, "max": 512,
+                "type": "int", "min": 1, "max": 500,
                 "recommended": 8, "recommended_note": "★ 已实测（连续训练取小值）",
                 "core": True,
                 "depends": "evolve_train_time_budget: 训练预算需 ≥ 轮数×单轮耗时",

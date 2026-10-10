@@ -35,7 +35,7 @@ def test_config_get_returns_registry_meta(api):
     assert d["config"]["factor_episodes"] == 8
     groups = d["meta"]["groups"]
     assert [g["key"] for g in groups] == ["factor", "strategy", "evolve", "risk", "advanced"]
-    assert sum(len(g["params"]) for g in groups) == 71
+    assert sum(len(g["params"]) for g in groups) == 74  # 71→74：3 个死设置补字段
     adv = next(g for g in groups if g["key"] == "advanced")
     assert adv["collapsed"] is True
 
@@ -62,6 +62,7 @@ def test_config_whitelist_frozen_contract():
         "strategy_ppo_epochs", "strategy_min_trade_zone",
         "strategy_replay_capacity", "strategy_replay_mix_ratio",
         "engine_reject_downshift_after",
+        "engine_stall_rounds", "engine_rounds_keep", "engine_stop_training_grace",
         "exchange_spot_maker_fee", "exchange_spot_taker_fee",
         "exchange_contract_maker_fee", "exchange_contract_taker_fee",
         "exchange_contract_funding_rate",

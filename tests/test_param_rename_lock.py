@@ -27,7 +27,8 @@ _PREFIXES = ("factor_", "strategy_", "engine_", "risk_", "obs_")
 # 既有死引用（改名前后都不存在对应字段 → 引擎永远走内联兜底值，无法配置）：
 #   engine_stall_rounds / engine_rounds_keep / engine_stop_training_grace
 # 本次改名顺带发现，属遗留缺陷，另行处理；此处显式记录以免锁失效。
-_KNOWN_DEAD_REFS = {"engine_stall_rounds", "engine_rounds_keep", "engine_stop_training_grace"}
+# 2026-10 遗留清理后无死引用；保留空豁免集（注释历史）以防误删结构。
+_KNOWN_DEAD_REFS: set[str] = set()
 
 
 def _short_map() -> dict[str, str]:
@@ -137,15 +138,13 @@ def test_no_settings_field_accessor_left():
 def test_getattr_settings_names_exist_in_model():
     """③ AST 契约：每个 getattr(settings, "X", ...) 的 X 必须是真实字段。
 
-    改名后不存在任何 evolve_* 字段名，故按 5 组新前缀判定"该是字段名"，
-    并显式记录 3 个既有死引用（见 _KNOWN_DEAD_REFS），不静默放过。
+    改名后不存在任何 evolve_* 字段名，故按 5 组新前缀判定"该是字段名"。
+    注：2026-10 遗留清理已把原先 3 个死引用（engine_stall_rounds/
+    engine_rounds_keep/engine_stop_training_grace）补成真实字段并移出豁免集——
+    它们现在由本测试的正常路径覆盖。
     """
     from config.settings import Settings
     fields = set(Settings.model_fields)
-    # 死引用豁免集自身必须真的"死"：若哪天补上了字段，这里会先红，
-    # 避免豁免集把真实字段名掩蔽成永久盲区。
-    resurrected = sorted(_KNOWN_DEAD_REFS & fields)
-    assert not resurrected, f"_KNOWN_DEAD_REFS 中的名字已变成真实字段，请移出豁免集: {resurrected}"
     bad: list[str] = []
     for rel, p in _iter_files({".py"}):
         if rel.startswith(("tests/", "scripts/")):

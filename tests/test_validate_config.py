@@ -134,11 +134,14 @@ def test_show_schema_prints_json(tmp_path, monkeypatch, capsys):
 # factor_interval / strategy_episodes），加注册表原有的 5 组数值边界
 # （engine_rollback_threshold / factor_train_time_budget / factor_cost_per_turn /
 #   risk_vol_penalty / risk_oos_min_bars）与 factor_fitness_mode 的 choices →
-# 派生 schema 应覆盖 37 + 10 = 47 个参数的数值/枚举约束（数值 43 + 枚举 4）。
-MERGED_LIMIT_GROUPS = 37        # Task 4b 从旧手写 schema 并回注册表的约束组数
+# 派生 schema 覆盖 47 个参数的数值/枚举约束（数值 43 + 枚举 4）。
+# 2026-10 遗留清理追加 8 组约束：5 个"引擎有 _check 边界而注册表未声明"的
+# 参数补齐 + 3 个原"死设置"字段（engine_stall_rounds / engine_rounds_keep /
+# engine_stop_training_grace）的 min → 覆盖 55 个参数（数值 51 + 枚举 4）。
+MERGED_LIMIT_GROUPS = 45        # _LIMITS 44 组 + engine_timeframe.choices 1 组（放 _CORE）
 PREEXISTING_LIMIT_GROUPS = 10   # 注册表原有：9 组 min/max + factor_fitness_mode.choices
-MIN_CONSTRAINED_PARAMS = MERGED_LIMIT_GROUPS + PREEXISTING_LIMIT_GROUPS   # 47
-MIN_NUMERIC_PARAMS = 43         # 47 减去 4 个枚举参数
+MIN_CONSTRAINED_PARAMS = MERGED_LIMIT_GROUPS + PREEXISTING_LIMIT_GROUPS   # 55
+MIN_NUMERIC_PARAMS = 51         # 55 减去 4 个枚举参数
 MIN_ENUM_PARAMS = 4             # factor_fitness_mode + engine_timeframe + 2 个旧 allowed
 
 

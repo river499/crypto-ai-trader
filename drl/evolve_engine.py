@@ -1892,6 +1892,11 @@ class EvolveEngine(EvolveObservationsMixin):
             "strategy_enabled": bool(getattr(settings, "strategy_enabled", False)),
             "engine_rolling_window": int(self._rolling_window),
             "engine_rollback_threshold": float(self._rollback_threshold),
+            # 2026-10 遗留清理（项 1）：3 个原"死设置"补字段后成为可热改项
+            "engine_stall_rounds": int(getattr(settings, "engine_stall_rounds", 10)),
+            "engine_rounds_keep": int(getattr(settings, "engine_rounds_keep", 500)),
+            "engine_stop_training_grace": float(getattr(
+                settings, "engine_stop_training_grace", 120.0) or 0.0),
             "factor_episodes": int(getattr(settings, "factor_episodes", 8)),
             # 因子挖掘训练目标口径（2026-09-29 成本对齐修复）：net=扣成本净收益
             "factor_fitness_mode": str(getattr(
@@ -2066,6 +2071,14 @@ class EvolveEngine(EvolveObservationsMixin):
                    conv=lambda v: max(1000, int(v)), min_v=1000)
             _check("engine_rollback_threshold", "engine_rollback_threshold", "_rollback_threshold",
                    conv=float, min_v=0.0, max_v=1.0)
+            # 2026-10 遗留清理（项 1）：3 个原"死设置"补字段后可热改；min_v 与
+            # 引擎内联兜底的抬升下限一致（_stall_rounds max(2,…) / keep max(100,…)）
+            _check("engine_stall_rounds", "engine_stall_rounds", "_stall_rounds",
+                   conv=int, min_v=2)
+            _check("engine_rounds_keep", "engine_rounds_keep",
+                   conv=int, min_v=100)
+            _check("engine_stop_training_grace", "engine_stop_training_grace",
+                   conv=float, min_v=0.0)
             _check("factor_episodes", "factor_episodes", conv=int, min_v=1, max_v=500)
             _check("strategy_episodes", "strategy_episodes", conv=int, min_v=1, max_v=500)
             _check("risk_vol_penalty", "risk_vol_penalty", conv=float, min_v=0.0, max_v=1000.0)

@@ -58,7 +58,9 @@ def test_registry_covers_all_param_fields():
     from config.ai_params import PARAMS
     covered = set(PARAMS)
     fields = _param_fields()
-    assert len(fields) == 71, f"settings 参数字段数变化: {len(fields)}"
+    assert len(fields) == 74, f"settings 参数字段数变化: {len(fields)}"
+    # （71→74：2026-10 遗留清理把 3 个原"死设置" engine_stall_rounds/
+    #  engine_rounds_keep/engine_stop_training_grace 补成可配置字段）
     assert covered == fields, f"缺: {sorted(fields - covered)} 多: {sorted(covered - fields)}"
 
 
@@ -105,7 +107,7 @@ def test_registry_shape_for_ui():
             for key in ("key", "label", "type", "editable"):
                 assert key in p, f"{g['key']}.{p.get('key')} 缺 {key}"
         total += len(g["params"])
-    assert total == 71
+    assert total == 74  # 71→74：见 test_registry_covers_all_param_fields 的说明
 
 
 def test_list_annotations_get_list_type():

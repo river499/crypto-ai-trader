@@ -205,6 +205,13 @@ class Settings(BaseSettings):
     strategy_enabled: bool = False
     strategy_interval: int = 60      # 策略 DRL 训练间隔：60s（连续训练）
     engine_rolling_window: int = 5000             # 滚动窗口K线数
+    # 2026-10 遗留清理（阶段二「参数全层重命名」遗留缺陷项 1）：以下 3 个字段此前只是
+    # evolve_engine.py 里 `getattr(settings, "<名>", <兜底>)` 的内联兜底，settings 从未
+    # 声明对应字段 → 永远无法配置（恒走兜底）。补为真实字段，默认值 = 原兜底值（行为
+    # 零变化，仅让它们可配置/可热改）。
+    engine_stall_rounds: int = 10        # 停滞判定轮数阈值（连续未接受达此轮数判定停滞/真锁死预警）
+    engine_rounds_keep: int = 500        # 每条谱系保留的最近轮次数（防 evolve_rounds 表无界增长）
+    engine_stop_training_grace: float = 120.0   # 停止/禁用时等待训练收尾的宽限秒数
     factor_episodes: int = 8         # 每轮因子挖掘训练轮数（连续训练取小值）
     # E-EXP（2026-09 实验落地）：因子挖掘连续 OOS 被拒达到此阈值后，下一轮强制
     # from-scratch 重训（base_agent=None）。证据：生产 9/13-9/14 连续 15+ 轮被拒

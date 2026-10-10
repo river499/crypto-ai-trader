@@ -1,4 +1,4 @@
-"""AI 参数注册表：71 个参数的唯一元数据源（UI 分组/标签/说明/推荐值/依赖）。
+"""AI 参数注册表：74 个参数的唯一元数据源（UI 分组/标签/说明/推荐值/依赖）。
 
 分组按系统：factor 因子挖掘 / strategy 策略DRL / evolve 进化引擎 / risk 风控门 /
 advanced 高级与观测（观测类走查，默认折叠）。
@@ -61,11 +61,14 @@ _TABLE: dict[str, tuple[str, str, bool, str]] = {
     "strategy_multi_symbol": ("strategy", "多标混样训练", False, "跨标的混样训练策略模型"),
     "strategy_multi_mix_ratio": ("strategy", "多标混合比", False, "每批中其它标的样本占比"),
     "strategy_short_enabled": ("strategy", "允许做空", False, "动作空间是否含做空档（需合约内核）"),
-    # ---- 进化引擎（11：9 可改 + 2 内部）----
+    # ---- 进化引擎（14：12 可改 + 2 内部）----
     "engine_symbols": ("evolve", "训练标的池", True, "参与训练的交易对列表（单标=固定品种训练）"),
     "engine_timeframe": ("evolve", "训练时间周期", True, "留空则跟随默认周期"),
     "engine_rolling_window": ("evolve", "滚动窗口(K线)", True, "训练使用的历史 K 线根数"),
     "engine_rollback_threshold": ("evolve", "回退阈值", True, "新模型低于最佳模型此比例时回退"),
+    "engine_stall_rounds": ("evolve", "停滞判定轮数", True, "连续未接受达此轮数判定停滞（真锁死预警）"),
+    "engine_rounds_keep": ("evolve", "轮次保留数", True, "每条谱系保留的最近轮次数（防表无界增长）"),
+    "engine_stop_training_grace": ("evolve", "停止宽限(秒)", True, "停止/禁用时等待训练收尾的宽限秒数"),
     "engine_min_new_bars": ("evolve", "增量触发根数", True, "新增 K 线达此根数才训练"),
     "engine_min_train_gap_sec": ("evolve", "最小训练间隔(秒)", True, "两轮训练之间的最小间隔"),
     "engine_reject_downshift_after": ("evolve", "连续被拒降频阈值", True, "连续 N 轮被拒后自动降频"),
@@ -149,11 +152,13 @@ _CORE: dict[str, dict[str, Any]] = {
         "depends": "轮数 × 单轮耗时 应 ≤ 单轮训练预算",
     },
     "factor_interval": {
-        "type": "int", "min": 5, "max": 3600, "recommended": 60, "core": True,
+        # min 1：引擎 _check min_v=1（原先写 5 → 4~1 会被校验器拒掉但引擎接受，已放宽对齐）
+        "type": "int", "min": 1, "max": 3600, "recommended": 60, "core": True,
         "recommended_note": "★ 连续训练：60s",
     },
     "factor_train_time_budget": {
-        "type": "float", "min": 0.0, "max": 3600.0, "recommended": 300.0, "core": True,
+        # max 86400.0：引擎 _check max_v=86400.0（原先写 3600 → 3601~86400 被误拒，已放宽对齐）
+        "type": "float", "min": 0.0, "max": 86400.0, "recommended": 300.0, "core": True,
         "recommended_note": "★ 已实测：128 轮策略 DRL ≈57s，300s 预算留足余量",
         "depends": "预算本身就是 CPU 上限；调小会让训练提前收尾",
     },
@@ -163,7 +168,8 @@ _CORE: dict[str, dict[str, Any]] = {
         "depends": "改口径触发锚点不可比 → 自动重建基线",
     },
     "factor_cost_per_turn": {
-        "type": "float", "min": 0.0, "max": 0.02, "recommended": 0.002, "core": True,
+        # max 0.1：引擎 _check max_v=0.1（原先写 0.02 → 0.02~0.1 被误拒，已放宽对齐）
+        "type": "float", "min": 0.0, "max": 0.1, "recommended": 0.002, "core": True,
         "recommended_note": "★ 现货 taker 0.1% × 2（保守口径）；OKX 合约 taker 0.05% × 2 = 0.001",
     },
     "strategy_enabled": {
@@ -176,7 +182,8 @@ _CORE: dict[str, dict[str, Any]] = {
         "recommended_note": "★ 已实测曲线：8→学不出；40→val+0.013；128~150→val+0.02",
     },
     "risk_vol_penalty": {
-        "type": "float", "min": 0.0, "max": 500.0, "recommended": 40.0, "core": True,
+        # max 1000.0：引擎 _check max_v=1000.0（原先写 500 → 500~1000 被误拒，已放宽对齐）
+        "type": "float", "min": 0.0, "max": 1000.0, "recommended": 40.0, "core": True,
         "recommended_note": "★ 已实测：20→40 提升",
     },
     "risk_oos_min_bars": {
@@ -199,8 +206,15 @@ _CORE: dict[str, dict[str, Any]] = {
 # strategy_reward_mode 两组枚举），第 37 组（engine_timeframe 的 choices）随其核心
 # 元数据放在 _CORE。
 #
+# 2026-10 遗留清理（阶段二遗留缺陷项 2）：引擎 `_check` 声明了 min_v/max_v 的参数，
+# 注册表必须声明**相同**边界——此前 5 组更严（会被校验器误拒、引擎却接受）已放宽到
+# 引擎值，5 个引擎有边界而注册表未声明的参数已补齐，另有 3 个原"死设置"字段
+# （engine_stall_rounds / engine_rounds_keep / engine_stop_training_grace）补字段后
+# 随 apply_config 新增的 _check 一并声明了最小边界。本 dict 现有 44 组
+# （42 组数值 + 2 组枚举）。
+#
 # 取值原则（改任一条前先读）：
-#   1) 不得超出引擎 _check 的 min_v/max_v（注册表只允许更窄）；
+#   1) 不得超出引擎 _check 的 min_v/max_v（注册表只允许更窄；本次已全部对齐到引擎值）；
 #   2) 旧手写规则**比引擎宽**时以引擎为准——共 6 条，逐条见
 #      .superpowers/sdd/2026-10-10-param-rename/task-4b-report.md；
 #   3) 旧手写规则比引擎窄时取更严的一条（安全方向）；
@@ -209,6 +223,9 @@ _CORE: dict[str, dict[str, Any]] = {
 #      属死规则——并入后经 build_evolve_schema 翻成 enum，首次真正生效。
 #   5) 键不得与 _CORE 重复（重复会静默覆盖 _CORE，由 test_validate_config.py 锁定）。
 _LIMITS: dict[str, dict[str, Any]] = {
+    # ---- 因子（1）----
+    # 引擎 _check 1.0..100000.0（原未声明 → 补齐引擎值）
+    "factor_net_fitness_scale": {"min": 1.0, "max": 100000.0},
     # ---- strategy（23）----
     "strategy_interval": {"min": 1},                        # 引擎 min_v=1（无上限）
     "strategy_n_episodes": {"min": 1, "max": 256},          # 引擎 1..256
@@ -219,8 +236,8 @@ _LIMITS: dict[str, dict[str, Any]] = {
     "strategy_min_trade_zone": {"min": 0.0, "max": 0.5},
     "strategy_replay_capacity": {"min": 0, "max": 100000},  # 引擎 0..100000
     "strategy_replay_mix_ratio": {"min": 0.0, "max": 1.0},  # 引擎 0.0..1.0
-    # 引擎 0..100000，旧手写 min=1 更严 → 取 1
-    "strategy_reset_after_rejects": {"min": 1, "max": 100000},
+    # 引擎 0..100000（min=1 比引擎更严 → 0=关闭会被误拒，已放宽对齐引擎）
+    "strategy_reset_after_rejects": {"min": 0, "max": 100000},
     # drl/agent.py:312 只认这两个（其余回落 mlp）
     "strategy_backbone": {"choices": ["mlp", "gru"]},
     # drl/env.py:141 只认这两个（其余回落 absolute）
@@ -237,22 +254,36 @@ _LIMITS: dict[str, dict[str, Any]] = {
     "strategy_gru_hidden": {"min": 4, "max": 256},
     "strategy_state_window": {"min": 1, "max": 16},
     "strategy_multi_mix_ratio": {"min": 0.0, "max": 1.0},
-    # ---- 进化引擎（1）----
+    # ---- 进化引擎（8）----
     "engine_max_versions": {"min": 1},
+    # 引擎 _check min_v=2（停滞判定必须 ≥2 轮；低于只在引擎侧被 max(2,…) 抬升）
+    "engine_stall_rounds": {"min": 2},
+    # 引擎 _check min_v=100（保留轮数下限；低于只在引擎侧被 max(100,…) 抬升）
+    "engine_rounds_keep": {"min": 100},
+    # 引擎 _check min_v=0.0
+    "engine_stop_training_grace": {"min": 0.0},
+    # 以下 4 组引擎 _check 曾声明边界但注册表未声明 → 补齐引擎值
+    "engine_min_new_bars": {"min": 0, "max": 100000},
+    "engine_min_train_gap_sec": {"min": 0, "max": 604800},
+    "engine_reject_downshift_after": {"min": 0, "max": 100000},
+    "engine_anchor_max_fitness": {"min": 0.0, "max": 1e9},
     # engine_timeframe 的 choices 随其核心元数据放在 _CORE（核心参数元数据不拆两处）
     # ---- 观测（12）----
     "obs_walkforward_folds": {"min": 1, "max": 10},         # 引擎 1..10
     # 旧手写 min=100 < 引擎 min_v=2000 → 冲突，以引擎为准
     "obs_walkforward_bars": {"min": 2000, "max": 100000},
-    # 引擎 0..1000，旧手写 min=1 更严 → 取 1
-    "obs_walkforward_min_trades": {"min": 1, "max": 1000},
+    # 引擎 0..1000（min=1 比引擎更严 → 0=无下限会被误拒，已放宽对齐引擎）
+    "obs_walkforward_min_trades": {"min": 0, "max": 1000},
     "obs_gap01_folds": {"min": 1, "max": 10},               # 引擎 1..10
     # 旧手写 min=100 < 引擎 min_v=2000 → 冲突，以引擎为准
     "obs_gap01_bars": {"min": 2000, "max": 100000},
-    "obs_gap01_min_trades": {"min": 1, "max": 1000},        # 引擎 0..1000，取更严的 1
+    # 引擎 0..1000（min=1 比引擎更严 → 0=无下限会被误拒，已放宽对齐引擎）
+    "obs_gap01_min_trades": {"min": 0, "max": 1000},
     "obs_gap01_cost_multiplier": {"min": 1.0, "max": 10.0},  # 引擎 1.0..10.0
-    "obs_gap01_fail_reset_after": {"min": 1, "max": 100000},     # 引擎 0..，取更严的 1
-    "obs_gap01_stable_pass_required": {"min": 1, "max": 100000},  # 引擎 0..，取更严的 1
+    # 引擎 0..100000（min=1 比引擎更严 → 0=关闭会被误拒，已放宽对齐引擎）
+    "obs_gap01_fail_reset_after": {"min": 0, "max": 100000},
+    # 引擎 0..100000（min=1 比引擎更严 → 0=关闭会被误拒，已放宽对齐引擎）
+    "obs_gap01_stable_pass_required": {"min": 0, "max": 100000},
     # 旧手写 min=100 < 引擎 min_v=1000 → 冲突，以引擎为准
     "obs_longwindow_30d_bars": {"min": 1000, "max": 200000},
     "obs_longwindow_90d_bars": {"min": 1000, "max": 400000},

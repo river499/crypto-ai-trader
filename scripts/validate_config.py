@@ -109,9 +109,16 @@ def _check_value(field: str, value, expected: type, rules: dict) -> list[str]:
         errs.append(f"{field}: 低于最小值 {rules['min']}（实际 {value}）")
     if "max" in rules and isinstance(value, (int, float)) and value > rules["max"]:
         errs.append(f"{field}: 超过最大值 {rules['max']}（实际 {value}）")
-    # 枚举
-    if "enum" in rules and value not in rules["enum"]:
-        errs.append(f"{field}: 不在允许值 {rules['enum']}（实际 {value!r}）")
+    # 枚举：一般精确匹配（default_timeframe 的 "1H" 必须拒绝——防笔误）；
+    # 仅 factor_fitness_mode 例外——引擎 _fitness_mode_conv 做 strip().lower()，
+    # 校验器须与之一致（否则 "NET" 被误拒而引擎接受）。
+    if "enum" in rules and isinstance(value, str):
+        if field == "factor_fitness_mode":
+            _ok = str(value).strip().lower() in [c.lower() for c in rules["enum"]]
+        else:
+            _ok = value in rules["enum"]
+        if not _ok:
+            errs.append(f"{field}: 不在允许值 {rules['enum']}（实际 {value!r}）")
     # 正则
     if "pattern" in rules and isinstance(value, str):
         import re
