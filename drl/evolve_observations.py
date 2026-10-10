@@ -161,8 +161,8 @@ class EvolveObservationsMixin:
         """
         if not getattr(settings, "obs_gap01_enabled", True):
             return None
-        folds = max(1, int(getattr(settings, "obs_gap01_folds", 2) or 0))
-        bars = max(2000, int(getattr(settings, "obs_gap01_bars", 6000) or 0))
+        folds = max(1, int(getattr(settings, "obs_gap01_folds", 4) or 0))
+        bars = max(2000, int(getattr(settings, "obs_gap01_bars", 15000) or 0))
         min_trades = max(1, int(getattr(settings, "obs_gap01_min_trades", 8) or 0))
         mult = max(1.0, float(getattr(settings, "obs_gap01_cost_multiplier", 2.0) or 0.0))
         # 2026-10 谱系隔离：GAP-01 观测按当前配置谱系（与训练/部署同源）
@@ -387,7 +387,7 @@ class EvolveObservationsMixin:
         （v50/52/53/55 类长窗 -10%~-56%）顶替长窗稳健模型。数据不足/异常/
         门槛关闭 → 放行（保守，不阻断进化）。
         """
-        if not getattr(settings, "strategy_deploy_requires_longwindow", False):
+        if not getattr(settings, "strategy_deploy_requires_longwindow", True):
             return True, ""
         try:
             from backtest.data_loader import load_klines_cached

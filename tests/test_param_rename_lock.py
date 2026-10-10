@@ -166,6 +166,40 @@ def test_getattr_settings_names_exist_in_model():
     assert not bad, f"getattr 引用了不存在的 settings 字段: {bad}"
 
 
+def test_getattr_inline_fallbacks_match_field_defaults():
+    """⑤ 兜底值锁：内联兜底必须等于字段默认值。
+
+    `getattr(settings, "<字段>", <字面量>)` 的兜底值在 pydantic 字段恒存在时永不生效，
+    所以它与真实默认值漂移**不会报错、只在漏改调用点时静默取错值**（如 strategy_enabled
+    兜底 True 而默认 False → 已关闭的策略DRL 会静默复活）。故此处锁死二者一致。
+    非字面量兜底（表达式）与显式豁免的死引用不参与。
+    """
+    from config.settings import Settings
+    bad: list[str] = []
+    for rel, p in _iter_files({".py"}):
+        if rel.startswith(("tests/", "scripts/")):
+            continue
+        try:
+            tree = ast.parse(p.read_text(encoding="utf-8", errors="replace"))
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                    and node.func.id == "getattr" and len(node.args) >= 3):
+                continue
+            a0, a1, a2 = node.args[0], node.args[1], node.args[2]
+            if not (isinstance(a0, ast.Name) and a0.id == "settings"
+                    and isinstance(a1, ast.Constant) and isinstance(a1.value, str)):
+                continue
+            name = a1.value
+            field = Settings.model_fields.get(name)
+            if field is None or not isinstance(a2, ast.Constant):
+                continue
+            if a2.value != field.default:
+                bad.append(f"{rel}:{node.lineno} {name} 兜底={a2.value!r} 默认={field.default!r}")
+    assert not bad, "兜底值与默认值不一致（漏改时会静默取错值）:\n" + "\n".join(bad)
+
+
 def test_registry_covers_all_prefixed_fields():
     """④ 注册表覆盖全部 5 组前缀字段 + settings 不再有 evolve_* 字段。"""
     from config.ai_params import PARAMS

@@ -96,10 +96,10 @@ def _strategy_drl_train_cfg(episodes: int) -> dict:
         "benchmark_position": float(getattr(settings, "strategy_benchmark_position", 1.0)),
         "risk_coef": float(getattr(settings, "strategy_risk_coef", 0.5)),
         "decision_interval": max(1, int(getattr(
-            settings, "strategy_decision_interval", 1) or 1)),
+            settings, "strategy_decision_interval", 8) or 1)),
         # 经验量：单条 episode 的时间窗长度（0=整段训练段）。>0 时走标的池采样，
         # 每条轨迹随机取一个年代切片（配合 history_bars 拉满多年历史）。
-        "episode_window": max(0, int(getattr(settings, "strategy_episode_window", 0) or 0)),
+        "episode_window": max(0, int(getattr(settings, "strategy_episode_window", 3000) or 0)),
         # 做空（2026-10）：动作空间 −1~+1。默认关闭——执行内核（撮合/纸面/实盘）
         # 当前为现货语义、无法建立负仓位，开启只用于**离线实验/评估**；
         # 含做空档的模型会被部署门显式阻断（见 _strategy_deploy_gate）。
@@ -156,8 +156,8 @@ def _strategy_drl_identity_config(train_cfg: dict, multi_names: list) -> dict:
     与新目标下的产出不可比，必须触发锚点重建。
     """
     return {
-        "episodes": int(getattr(settings, "strategy_episodes", 8)),
-        "vol_penalty": float(getattr(settings, "risk_vol_penalty", 20.0)),
+        "episodes": int(getattr(settings, "strategy_episodes", 128)),
+        "vol_penalty": float(getattr(settings, "risk_vol_penalty", 40.0)),
         "oos_min_bars": int(getattr(settings, "risk_oos_min_bars", 250)),
         # 2026-10 审计修复（HIGH-3）：**不能**把"本轮实际取到数据的额外标的名单"
         # 混入身份指纹——任一额外标的瞬时 fetch 失败（429/网络抖动）都会让同一配置
@@ -197,7 +197,7 @@ def _strategy_drl_identity_config(train_cfg: dict, multi_names: list) -> dict:
             settings, "strategy_deploy_requires_benchmark", True)),
         # 分段稳健性入闸同样属于**部署门口径**：验收语义变了 → 旧锚点不能用于回退比较
         "deploy_min_positive_fraction": float(getattr(
-            settings, "strategy_deploy_min_positive_fraction", 0.0) or 0.0),
+            settings, "strategy_deploy_min_positive_fraction", 0.6666666666666666) or 0.0),
         # 动作空间（做空开关）改变了策略能做什么，与长仓产出不可互比
         "short_enabled": bool(train_cfg.get("short_enabled", False)),
     }
@@ -441,7 +441,7 @@ def _strategy_deploy_gate(result: dict) -> tuple[bool, str]:
             # = 择时能力并不存在，只是运气在两个小段上微赚。要求正超额子段达比例。
             # 缺逐段字段（老模型/精简报告）或 fraction<=0（关闭）时跳过，向前兼容。
             _frac = float(getattr(settings, "strategy_deploy_min_positive_fraction",
-                                  0.0) or 0.0)
+                                  0.6666666666666666) or 0.0)
             if _frac > 0.0:
                 _segs = oos.get("oos_excess_segments") or []
                 _n = int(oos.get("oos_segments", 0) or 0) or len(_segs)
@@ -612,7 +612,7 @@ def _make_cross_oos_env(df, *, state_window: int, decision_interval: int,
         df,
         start_cash=float(getattr(settings, "default_start_cash", 10000.0)),
         fee_rate=0.001,
-        vol_penalty=float(getattr(settings, "risk_vol_penalty", 20.0)),
+        vol_penalty=float(getattr(settings, "risk_vol_penalty", 40.0)),
         slippage=0.0005,
         min_trade_zone=float(min_trade_zone),
         extra_factors=None,
@@ -640,7 +640,7 @@ def _build_multi_factor_matrix(df, syms, bars) -> Optional[Any]:
         import pandas as pd
         from backtest import kline_store
         from factors.engine import compute_factor_matrix
-        tf = getattr(settings, "engine_timeframe", None) or settings.default_timeframe
+        tf = getattr(settings, "engine_timeframe", '') or settings.default_timeframe
         dfs: dict = {}
         mats: list = []
         used: list[str] = []
@@ -958,7 +958,7 @@ class EvolveEngine(EvolveObservationsMixin):
         register_dynamic 幂等覆盖）。model_path 指向谱系 flat 文件。
         """
         lineage_name = lineage_name or self._strategy_lineage_for(self._next_symbol())
-        episodes = getattr(settings, "strategy_episodes", 8)
+        episodes = getattr(settings, "strategy_episodes", 128)
         # Pine 导出是同步文件读 + 字符串拼装（潜在几百 KB），放线程池防阻塞事件循环
         pine_code, pine_note = await asyncio.to_thread(self._export_rl_evolve_pine, lineage_name)
         if pine_note:
@@ -1889,7 +1889,7 @@ class EvolveEngine(EvolveObservationsMixin):
             "factor_interval": int(self._factor_miner_interval),
             "strategy_interval": int(self._strategy_drl_interval),
             # 2026-10 架构决策：策略DRL 配置开关（false=训练循环/观测/门链不触发）
-            "strategy_enabled": bool(getattr(settings, "strategy_enabled", True)),
+            "strategy_enabled": bool(getattr(settings, "strategy_enabled", False)),
             "engine_rolling_window": int(self._rolling_window),
             "engine_rollback_threshold": float(self._rollback_threshold),
             "factor_episodes": int(getattr(settings, "factor_episodes", 8)),
@@ -1900,12 +1900,12 @@ class EvolveEngine(EvolveObservationsMixin):
                 settings, "factor_cost_per_turn", 0.002) or 0.0),
             "factor_net_fitness_scale": float(getattr(
                 settings, "factor_net_fitness_scale", 500.0) or 1.0),
-            "strategy_episodes": int(getattr(settings, "strategy_episodes", 8)),
-            "risk_vol_penalty": float(getattr(settings, "risk_vol_penalty", 20.0)),
+            "strategy_episodes": int(getattr(settings, "strategy_episodes", 128)),
+            "risk_vol_penalty": float(getattr(settings, "risk_vol_penalty", 40.0)),
             "risk_oos_min_bars": int(getattr(settings, "risk_oos_min_bars", 250)),
             "risk_cross_symbol_oos": bool(getattr(settings, "risk_cross_symbol_oos", True)),
             "engine_min_new_bars": int(getattr(settings, "engine_min_new_bars", 2)),
-            "factor_train_time_budget": float(getattr(settings, "factor_train_time_budget", 0.0) or 0.0),
+            "factor_train_time_budget": float(getattr(settings, "factor_train_time_budget", 300.0) or 0.0),
             "engine_min_train_gap_sec": int(getattr(settings, "engine_min_train_gap_sec", 0) or 0),
             # 第2项完善：连续 OOS 被拒降频阈值（可热调，0=关闭）
             "engine_reject_downshift_after": int(getattr(settings, "engine_reject_downshift_after", 6) or 0),
@@ -1923,7 +1923,7 @@ class EvolveEngine(EvolveObservationsMixin):
             "strategy_min_trade_zone": float(getattr(settings, "strategy_min_trade_zone", 0.10)),
             # 经验回放（跨轮存活，对抗遗忘）
             "strategy_replay_capacity": int(getattr(
-                settings, "strategy_replay_capacity", 0) or 0),
+                settings, "strategy_replay_capacity", 128) or 0),
             "strategy_replay_mix_ratio": float(getattr(
                 settings, "strategy_replay_mix_ratio", 0.3) or 0.0),
             # walk-forward 多折观测（同品种，不改接受逻辑）
@@ -1933,14 +1933,14 @@ class EvolveEngine(EvolveObservationsMixin):
             "obs_walkforward_min_trades": int(getattr(settings, "obs_walkforward_min_trades", 8)),
             # 连续拒绝 from-scratch 重置（0=关闭）
             "strategy_reset_after_rejects": int(getattr(
-                settings, "strategy_reset_after_rejects", 0) or 0),
+                settings, "strategy_reset_after_rejects", 3) or 0),
             # GAP-01 实盘验收观测（同品种单标的，两档成本）
             "obs_gap01_enabled": bool(getattr(settings, "obs_gap01_enabled", True)),
-            "obs_gap01_folds": int(getattr(settings, "obs_gap01_folds", 2)),
-            "obs_gap01_bars": int(getattr(settings, "obs_gap01_bars", 6000)),
+            "obs_gap01_folds": int(getattr(settings, "obs_gap01_folds", 4)),
+            "obs_gap01_bars": int(getattr(settings, "obs_gap01_bars", 15000)),
             "obs_gap01_min_trades": int(getattr(settings, "obs_gap01_min_trades", 8)),
             "obs_gap01_cost_multiplier": float(getattr(settings, "obs_gap01_cost_multiplier", 2.0)),
-            "obs_gap01_fail_reset_after": int(getattr(settings, "obs_gap01_fail_reset_after", 0) or 0),
+            "obs_gap01_fail_reset_after": int(getattr(settings, "obs_gap01_fail_reset_after", 3) or 0),
             "obs_gap01_stable_pass_required": int(getattr(settings, "obs_gap01_stable_pass_required", 3) or 0),
             # 长窗回放观测（30/90 天）
             "obs_longwindow_enabled": bool(getattr(settings, "obs_longwindow_enabled", True)),
@@ -2218,7 +2218,7 @@ class EvolveEngine(EvolveObservationsMixin):
         """
         return _strategy_lineage_name(
             symbol, self._effective_timeframe(),
-            _strategy_drl_train_cfg(getattr(settings, "strategy_episodes", 8)),
+            _strategy_drl_train_cfg(getattr(settings, "strategy_episodes", 128)),
             list(getattr(settings, "engine_symbols", []) or []))
 
     # ---- 通用训练循环模板 ----
@@ -2448,7 +2448,7 @@ class EvolveEngine(EvolveObservationsMixin):
         out = {
             "evolve_factor_miner": self._factor_miner_loop,
         }
-        if getattr(settings, "strategy_enabled", True):
+        if getattr(settings, "strategy_enabled", False):
             out["evolve_strategy_drl"] = self._strategy_drl_loop
         return out
 
@@ -2620,7 +2620,7 @@ class EvolveEngine(EvolveObservationsMixin):
         # 被拒（|rank_ic|0.004~0.028<0.03）而同窗口 masked from-scratch 过门槛率 44%，
         # 重置后约 2-3 轮可重新产出一版通过安检的组合因子。
         _reject_streak = int(self._factor_miner_status.get("_reject_streak", 0))
-        _reset_after = int(getattr(settings, "factor_reset_after_rejects", 0) or 0)
+        _reset_after = int(getattr(settings, "factor_reset_after_rejects", 5) or 0)
         if _reset_after > 0 and _reject_streak >= _reset_after:
             best_agent = None
             log.warning("[evolve] 因子挖掘连续 %d 轮 OOS 被拒，本轮 from-scratch 重训"
@@ -2686,7 +2686,7 @@ class EvolveEngine(EvolveObservationsMixin):
                     "cost_per_turn": float(getattr(settings, "factor_cost_per_turn", 0.002) or 0.0),
                     "net_fitness_scale": float(getattr(settings, "factor_net_fitness_scale", 500.0) or 1.0),
                     "base_agent": best_agent,   # 续训起点（None=首轮从零）
-                    "time_budget": float(getattr(settings, "factor_train_time_budget", 0.0) or 0.0),
+                    "time_budget": float(getattr(settings, "factor_train_time_budget", 300.0) or 0.0),
                     # 2026-10 架构决策（限本标挖掘）：传入主标 → 因子选择空间只
                     # 保留本标列，配方 100% 单标可部署（曾混入他标列致单标部署
                     # 权重丢失 combo 大亏 -34%）
@@ -2907,7 +2907,7 @@ class EvolveEngine(EvolveObservationsMixin):
             # 宽历史用**已部署配方**复算组合因子后落盘；拉取/复算失败回退旧长度对齐。
             _factor_series = composite_series
             _save_df = df
-            _sdrl_hist = max(0, int(getattr(settings, "strategy_history_bars", 0) or 0))
+            _sdrl_hist = max(0, int(getattr(settings, "strategy_history_bars", 30000) or 0))
             _hist_bars = _sdrl_hist if _sdrl_hist > 0 else int(self._rolling_window)
             if _hist_bars > len(df):
                 try:
@@ -3006,7 +3006,7 @@ class EvolveEngine(EvolveObservationsMixin):
         # 经验量修复（2026-10）：策略 DRL 按 strategy_history_bars 拉取多年
         # 历史（0=沿用 engine_rolling_window 的旧行为）。旧行为只取最近 5000 根
         # （5m≈17 天）并在同一段上每 60s 重训——"人类几年的学习量"在数据维度就被挡死。
-        _sdrl_history = max(0, int(getattr(settings, "strategy_history_bars", 0) or 0))
+        _sdrl_history = max(0, int(getattr(settings, "strategy_history_bars", 30000) or 0))
         _keep_bars = _sdrl_history if _sdrl_history > 0 else int(self._rolling_window)
         df = await self._fetch_latest_data(
             symbol=symbol, bars=_sdrl_history if _sdrl_history > 0 else 0)
@@ -3155,17 +3155,17 @@ class EvolveEngine(EvolveObservationsMixin):
         if not is_challenger:
             _reset_by_rejects = _should_from_scratch_reset(
                 self._reject_streak.get("strategy_drl", 0),
-                getattr(settings, "strategy_reset_after_rejects", 0))
+                getattr(settings, "strategy_reset_after_rejects", 3))
             _reset_by_gap01 = _should_from_scratch_reset(
                 self._gap01_streak.get("strategy_drl", 0),
-                getattr(settings, "obs_gap01_fail_reset_after", 0))
+                getattr(settings, "obs_gap01_fail_reset_after", 3))
             if _reset_by_rejects or _reset_by_gap01:
                 best_agent = None
                 if _reset_by_gap01:
                     log.warning("[evolve] 策略DRL 连续 %d 轮 GAP-01 未通过"
                                 "（FAIL/INCONCLUSIVE），本轮 from-scratch 重训（阈值=%d）",
                                 self._gap01_streak.get("strategy_drl", 0),
-                                int(getattr(settings, "obs_gap01_fail_reset_after", 0)))
+                                int(getattr(settings, "obs_gap01_fail_reset_after", 3)))
                     self._strategy_drl_status["last_error"] = (
                         f"连续 {self._gap01_streak.get('strategy_drl', 0)} 轮 "
                         "GAP-01 未通过，已触发 from-scratch 重训")
@@ -3177,7 +3177,7 @@ class EvolveEngine(EvolveObservationsMixin):
                     log.warning("[evolve] 策略DRL 连续 %d 轮未接受，本轮 from-scratch 重训"
                                 "（打破连拒，阈值=%d）",
                                 self._reject_streak.get("strategy_drl", 0),
-                                int(getattr(settings, "strategy_reset_after_rejects", 0)))
+                                int(getattr(settings, "strategy_reset_after_rejects", 3)))
                     self._strategy_drl_status["last_error"] = (
                         f"连续 {self._reject_streak.get('strategy_drl', 0)} 轮被拒，"
                         "已触发 from-scratch 重训")
@@ -3198,7 +3198,7 @@ class EvolveEngine(EvolveObservationsMixin):
         # 训练配置提升到函数作用域：跨标传导 OOS（下方）需要复用 state_window，
         # 曾定义在 _train 闭包内导致成功路径必然 NameError
         train_cfg = _strategy_drl_train_cfg(
-            getattr(settings, "strategy_episodes", 8))
+            getattr(settings, "strategy_episodes", 128))
 
         # 经验回放缓冲区（跨轮存活）：capacity>0 时持有实例并每轮透传，
         # 让上一轮/更早窗口的轨迹参与本轮更新。
@@ -3211,7 +3211,7 @@ class EvolveEngine(EvolveObservationsMixin):
         # 与"多标的混合"的目的相悖。多标模式开启时跳过 (b) 条件，只在容量变更时重建。
         _multi_on = bool(getattr(settings, "strategy_multi_symbol", True))
         _replay_cap = max(0, int(getattr(
-            settings, "strategy_replay_capacity", 0) or 0))
+            settings, "strategy_replay_capacity", 128) or 0))
         if _replay_cap > 0:
             if (self._strategy_drl_replay is None
                     or int(self._strategy_drl_replay.capacity) != _replay_cap
@@ -3271,7 +3271,7 @@ class EvolveEngine(EvolveObservationsMixin):
                 log.info("[evolve] 已注入级联组合因子到策略 DRL 训练（含复算配方 %s）",
                          "有" if cascade_recipe is not None else "无")
             train_cfg["base_agent"] = best_agent   # 续训起点（None=首轮从零）
-            train_cfg["time_budget"] = float(getattr(settings, "factor_train_time_budget", 0.0) or 0.0)
+            train_cfg["time_budget"] = float(getattr(settings, "factor_train_time_budget", 300.0) or 0.0)
             # 回放缓冲区透传：跨轮复用（本轮 push 的轨迹留给下一轮）。
             # from-scratch 轮（best_agent=None）同样透传——此时回放正是唯一的
             # 历史经验来源，丢弃它会让"重置"退化为彻底的信息清零。
@@ -3610,7 +3610,7 @@ class EvolveEngine(EvolveObservationsMixin):
         # 防高换手短窗模型（v50/52/53/55 类长窗 -10%~-56%）顶替长窗稳健模型。
         # 挑战者未晋升（只更新谱系不部署）跳过本门。
         _champion_round = bool(not is_challenger or promote)
-        if _champion_round and getattr(settings, "strategy_deploy_requires_longwindow", False):
+        if _champion_round and getattr(settings, "strategy_deploy_requires_longwindow", True):
             _lw_ok, _lw_reason = await self._candidate_longwindow_gate(
                 result["agent"], symbol, train_cfg,
                 factor_composite=(result or {}).get("factor_composite"),
@@ -3847,7 +3847,7 @@ class EvolveEngine(EvolveObservationsMixin):
                         # history_bars 30000）而非滚动窗（5000）——元数据曾与真实
                         # 训练窗口口径不符，评估/审计据此误解模型见过的数据量。
                         "limit": _keep_bars,
-                        "episodes": getattr(settings, "strategy_episodes", 8),
+                        "episodes": getattr(settings, "strategy_episodes", 128),
                         "best_ret": result.get("best_ret"),
                         "best_val_ret": result.get("best_val_ret"),
                         "oos_report": result.get("oos_report"),
