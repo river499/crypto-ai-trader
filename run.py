@@ -148,6 +148,10 @@ def cmd_backfill(args: argparse.Namespace) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Crypto AI Trader")
+    # 根级 --host/--port：裸 `python run.py` 走 else 分支启动 Web 服务时用到
+    # （默认 None → 回退 settings.web_host/web_port；`web` 子命令另有同名参数）
+    parser.add_argument("--host", default=None)
+    parser.add_argument("--port", type=int, default=None)
     sub = parser.add_subparsers(dest="cmd")
 
     web = sub.add_parser("web", help="启动 Web 服务")
