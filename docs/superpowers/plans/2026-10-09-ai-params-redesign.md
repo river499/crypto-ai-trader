@@ -843,3 +843,48 @@ git commit --no-verify -m "docs: AI 参数重设计 round22e 留档 + spec 状�
 **占位符扫描：** 无 TBD/TODO；每个代码步骤含可直接粘贴的完整实现与数据表（71 参数逐条列出）。
 
 **类型一致性：** 短名约定（`evolve_` + short）在 Task 1/2/4 一致；`registry()` 返回结构在 Task 1 定义、Task 2 透传、Task 3 消费（`meta.groups[].params[].{key,label,type,editable,core,depends,recommended,recommended_note}`）一致；`editable_keys()` 在 Task 1 定义、Task 2 使用一致。
+
+---
+
+## 执行记录（阶段一已实施，2026-10-09）
+
+**提交链**（本地 main，按用户要求未推送）：
+
+| 提交 | 内容 |
+|---|---|
+| `724c4f8` | spec（设计文档） |
+| `f544599` | 本计划 |
+| `f7c9fa4` | Task 1 参数注册表 `config/ai_params.py`（71 参数覆盖） |
+| `82f4f87` | Task 1 修复：`_infer_type` 先判 `list`（`strategy_drl_hidden` 类型判错） |
+| `2b8bd7f` | Task 2 配置 API 暴露 `meta` + 白名单由注册表派生（49 键冻结契约） |
+| `f4f475c` | Task 3 UI「AI 参数中心」 |
+| `eb21a45` | Task 3 修复：依赖提示/推荐说明移入 `v-for` 行内（越界引用致渲染 TypeError） |
+| `0c24a20` | Task 4 默认值证据校准（策略DRL 默认关）+ 注释纠错 |
+| `95284d2` | Task 5 文档 round22e + spec 状态更新 |
+| `307e435` | 终审修复波（9 项） |
+| `cb41885` | 终审修复：视图内 `⚠` 文本字符改 SVG 图标（满足仓库既有约定） |
+
+**终审（全分支 `724c4f8..95284d2`）结论：Ready to merge? With fixes** → 修复波后复审：全部 findings ADDRESSED、无新 Critical/Important 破坏。终审修复波内容：
+
+1. **边界对齐引擎**（Critical）：注册表 `min/max` 必须落在 `EvolveEngine.apply_config` 的 `_check` 界内——修 `strategy_drl_episodes` 2000→500、`factor_miner_episodes` 512→500、`rollback_threshold` 2.0→1.0；新增的不变式测试另抓出同类 2 处：`oos_min_bars` 30→50、`rolling_window` 500→1000。测试从引擎源码解析边界并断言注册表不得更宽（含反空跑守卫），是这类缺陷的长期防线。
+2. **推荐值渲染**（Critical）：★ 由 `p.core` 改绑 `p.recommended != null`（图例与实现自此一致），渲染 `推荐 {{p.recommended}}`，新增「采用推荐值」按钮 + `useRecommended(p)`（仅 `p.editable`；`false` 用 `!= null` 判定，避免 `strategy_drl_enabled` 被漏）。
+3. **`desc` 可见**（Important）：71 个参数的中文说明从"仅 hover tooltip"改为行内 muted 说明——直接对应"不知道这参数影响什么"的原始痛点。
+4. **增量保存**（Important）：`saveAiParams()` 改为快照比对、只提交真正变化的键（`symbols`/`timeframe`/`confirm_shrink` 仍恒定提交），toast 报变更数——消除"整页快照写回"的丢失更新面与误导计数。
+5. **反向锁**（Important）：新增 `editable_keys() ⊆ EvolveEngine.config_keys` 测试（43/43），防止参数在面板上"静默不可保存"。
+6. **测试假阳性**（Minor）：UI 契约测试原先靠 `p.recommended_note` 子串偶然通过，改为断言真实标记 + 行内包含关系（`_param_row()` 深度计数）。
+7. **初始种子**（Minor）：`evolveConfig` 种子值对齐校准默认（`vol_penalty` 20→40、`strategy_drl_episodes` 8→128、`min_new_bars` 50→2）。
+8. **计划复选框**：25 步全勾。
+9. **字形约定**：图例与依赖行的 `⚠` 文本字符改为 `<use href="#i-alert">` SVG（仓库既有测试 `test_no_text_warning_glyph_in_view` 强制）。
+
+**验证终值**：计划相关 6 个测试文件 **64 passed** / `ruff` 干净 / `scripts/check_js.py` 通过 / 工作树干净。
+
+## 阶段二输入（终审 park 的裁定，按优先级）
+
+1. **共享边界表（最高优先）**：目前仅 9 个参数在注册表声明 `min/max`；其余可改参数在 UI 无范围约束，输入超界值仍会触发 `apply_config` 的事务性整批拒绝（与终审 Critical #1 同一失效机制，只是范围更窄）。收敛做法：以引擎 `_check` 为唯一真源，让注册表为**全部 43 个可改参数**派生边界（或让引擎从注册表取边界）。
+2. `advanced` 组拆分：`advanced`（可调高级项）与 `observation`（walk-forward / gap01 / 长窗走查归档），更贴合 spec 的"归档"意图。
+3. `_infer_type` 改注解驱动（现为子串匹配，今日 71 字段全对，但风格脆）。
+4. `saveEvolveConfig()` 的 "N 项生效" 仍取 `Object.keys(d.applied).length`（误导计数），应与 `saveAiParams` 对齐。
+5. `timeframe` 每次保存都被显式钉住，失去"留空跟随默认"语义（保存路径需区分"未改"与"清空"）。
+6. spec `:37` 示例里的 `max: 512` 与新注册表不一致（示例文字，需同步）。
+7. `registry()` 浅拷贝使 `choices` 列表与 `PARAMS` 共享引用（当前无写入路径，属防御性）。
+8. **阶段二正文**：字段级全量重命名（`evolve_*` → 分组前缀）+ `config.yaml` 迁移映射，单独 spec/plan。
