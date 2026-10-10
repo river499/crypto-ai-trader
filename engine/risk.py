@@ -501,20 +501,9 @@ class RiskManager:
         # 0) 更新价格历史（用于闪崩检测）
         self._add_price_sample(price)
 
-        # 0.1) 闪崩/暴涨保护
-        if self._flash_cooldown_until > time.time() and not closing:
-            remaining = int(self._flash_cooldown_until - time.time())
-            return False, f"闪崩冷却中，剩余 {remaining}s"
-        flash_reason = self._check_flash_crash(rules)
-        if flash_reason and not closing:
-            # P1-BUGFIX：曾用 int() 截断冷却时长——0.5 分钟被截成 0，冷却区间为
-            # 空（风控静默失效），而日志仍打印"触发 0.5 分钟冷却"。
-            # _RULE_BOUNDS 明确放行 (0.0, 1440.0) 的小数，故此处必须保留小数。
-            cooldown_min = self._arm_flash_cooldown(rules)
-            log.warning("[risk] %s，触发 %g 分钟冷却", flash_reason, cooldown_min)
-            await self._notify_safe("风控熔断：闪崩保护",
-                                    f"{flash_reason}，触发 {cooldown_min} 分钟冷却")
-            return False, flash_reason + f"，触发 {cooldown_min} 分钟冷却"
+        flash_reason = await self._flash_guard(closing, rules)
+        if flash_reason:
+            return False, flash_reason
 
         # 0.2) 成交量异常保护
         vol_reason = self._check_vol_spike(vol_ratio, rules)
@@ -531,38 +520,9 @@ class RiskManager:
         else:
             order_value = cash * float(signal.size_pct or 0.5)
 
-        # 2) 连续亏损冷却保护（仅限新开仓）
-        # closing（平仓豁免）：止损/止盈单即使处于冷却或人工确认模式也绝不拦截
-        if not closing and self._cooldown_until > 0:
-            remaining = int(self._cooldown_until - time.time())
-            if remaining > 0:
-                return False, f"连续亏损冷却中，剩余 {remaining}s（暂停新开仓）"
-            # 冷却时长已到：开启人工确认模式时等待 clear_cooldown()，否则自动恢复
-            if self._manual_recovery:
-                return False, "连续亏损冷却已到期，等待人工确认解除（暂停新开仓）"
-            self._manual_recovery = False
-        losses = self._consecutive_losses()
-        # 连亏被打破（出现盈利平仓/人工解除）→ 清掉"本连亏已触发过冷却"标记，
-        # 下一次连亏达标时仍能正常触发冷却
-        if losses < self._armed_streak:
-            self._armed_streak = 0
-        # losses > _armed_streak：同一段连亏只触发一次冷却——否则冷却一到期
-        # 就被下一根 K 线的 check 立刻重新武装（见 _armed_streak 注释）
-        if (losses >= int(rules.get("max_consecutive_losses", 3)) and not closing
-                and losses > self._armed_streak):
-            self._armed_streak = losses
-            # P1-BUGFIX：同上——int() 会把 <1 分钟的冷却截断为 0 秒（风控静默失效），
-            # 且日志仍按原始值打印"触发冷却 0.5 分钟"，与实际生效区间矛盾。
-            self._cooldown_until = time.time() + float(rules.get("cooldown_minutes", 15)) * 60
-            self._manual_recovery = bool(rules.get("risk_manual_recovery", False))
-            log.warning("[risk] 连续 %d 笔亏损，触发 %s 分钟冷却%s",
-                        losses, rules.get("cooldown_minutes", 15),
-                        "（人工确认模式）" if self._manual_recovery else "")
-            await self._notify_safe(
-                "风控熔断：连续亏损",
-                f"连续 {losses} 笔亏损，冷却 {rules.get('cooldown_minutes', 15)} 分钟"
-                + ("（需人工确认解除）" if self._manual_recovery else ""))
-            return False, f"连续 {losses} 笔亏损，触发冷却 {rules.get('cooldown_minutes', 15)} 分钟"
+        loss_reason = await self._loss_cooldown_guard(closing, rules)
+        if loss_reason:
+            return False, loss_reason
 
         # 3) 最小订单金额（仅限新开仓：小仓位止损单必须能离场）
         if order_value < rules["min_order_value_usd"] and not closing:
@@ -595,6 +555,71 @@ class RiskManager:
         if signal.side == "buy" and position_value + order_value > (cash + position_value) * rules["max_position_pct"]:
             return False, "超过最大仓位比例"
 
+        drop24_reason = await self._check_24h_drop_guard(closing, rules)
+        if drop24_reason:
+            return False, drop24_reason
+
+        return True, ""
+
+
+    async def _flash_guard(self, closing: bool, rules: dict) -> Optional[str]:
+        """闪崩/暴涨保护：冷却中拦截 + 触发时武装冷却并通知（拆分自 _check）。"""
+        # 0.1) 闪崩/暴涨保护
+        if self._flash_cooldown_until > time.time() and not closing:
+            remaining = int(self._flash_cooldown_until - time.time())
+            return f"闪崩冷却中，剩余 {remaining}s"
+        flash_reason = self._check_flash_crash(rules)
+        if flash_reason and not closing:
+            # P1-BUGFIX：曾用 int() 截断冷却时长——0.5 分钟被截成 0，冷却区间为
+            # 空（风控静默失效），而日志仍打印"触发 0.5 分钟冷却"。
+            # _RULE_BOUNDS 明确放行 (0.0, 1440.0) 的小数，故此处必须保留小数。
+            cooldown_min = self._arm_flash_cooldown(rules)
+            log.warning("[risk] %s，触发 %g 分钟冷却", flash_reason, cooldown_min)
+            await self._notify_safe("风控熔断：闪崩保护",
+                                    f"{flash_reason}，触发 {cooldown_min} 分钟冷却")
+            return flash_reason + f"，触发 {cooldown_min} 分钟冷却"
+        return None
+
+
+    async def _loss_cooldown_guard(self, closing: bool, rules: dict) -> Optional[str]:
+        """连续亏损冷却保护（仅限新开仓）：冷却中/人工确认拦截 + 达标触发武装并通知。"""
+        # 2) 连续亏损冷却保护（仅限新开仓）
+        # closing（平仓豁免）：止损/止盈单即使处于冷却或人工确认模式也绝不拦截
+        if not closing and self._cooldown_until > 0:
+            remaining = int(self._cooldown_until - time.time())
+            if remaining > 0:
+                return f"连续亏损冷却中，剩余 {remaining}s（暂停新开仓）"
+            # 冷却时长已到：开启人工确认模式时等待 clear_cooldown()，否则自动恢复
+            if self._manual_recovery:
+                return "连续亏损冷却已到期，等待人工确认解除（暂停新开仓）"
+            self._manual_recovery = False
+        losses = self._consecutive_losses()
+        # 连亏被打破（出现盈利平仓/人工解除）→ 清掉"本连亏已触发过冷却"标记，
+        # 下一次连亏达标时仍能正常触发冷却
+        if losses < self._armed_streak:
+            self._armed_streak = 0
+        # losses > _armed_streak：同一段连亏只触发一次冷却——否则冷却一到期
+        # 就被下一根 K 线的 check 立刻重新武装（见 _armed_streak 注释）
+        if (losses >= int(rules.get("max_consecutive_losses", 3)) and not closing
+                and losses > self._armed_streak):
+            self._armed_streak = losses
+            # P1-BUGFIX：同上——int() 会把 <1 分钟的冷却截断为 0 秒（风控静默失效），
+            # 且日志仍按原始值打印"触发冷却 0.5 分钟"，与实际生效区间矛盾。
+            self._cooldown_until = time.time() + float(rules.get("cooldown_minutes", 15)) * 60
+            self._manual_recovery = bool(rules.get("risk_manual_recovery", False))
+            log.warning("[risk] 连续 %d 笔亏损，触发 %s 分钟冷却%s",
+                        losses, rules.get("cooldown_minutes", 15),
+                        "（人工确认模式）" if self._manual_recovery else "")
+            await self._notify_safe(
+                "风控熔断：连续亏损",
+                f"连续 {losses} 笔亏损，冷却 {rules.get('cooldown_minutes', 15)} 分钟"
+                + ("（需人工确认解除）" if self._manual_recovery else ""))
+            return f"连续 {losses} 笔亏损，触发冷却 {rules.get('cooldown_minutes', 15)} 分钟"
+        return None
+
+
+    async def _check_24h_drop_guard(self, closing: bool, rules: dict) -> Optional[str]:
+        """24 小时跌幅检测（仅限新开仓）：跨度校验 + 触发冷却并通知。"""
         # 7) 24小时跌幅检测（仅限新开仓）
         now = time.time()
         cutoff_24h = now - 86400
@@ -616,6 +641,5 @@ class RiskManager:
                 await self._notify_safe(
                     "风控熔断：24小时跌幅",
                     f"24h 跌幅 {drop_24h:.1%} ≥ {threshold_24h:.0%}，触发 {cooldown_min} 分钟冷却")
-                return False, f"24小时跌幅 {drop_24h:.1%}，触发 {cooldown_min} 分钟冷却"
-
-        return True, ""
+                return f"24小时跌幅 {drop_24h:.1%}，触发 {cooldown_min} 分钟冷却"
+        return None
