@@ -1,7 +1,7 @@
 # AI 参数重设计 · 阶段二：参数全层重命名 + 配置迁移（设计）
 
 日期：2026-10-10
-状态：已批准（用户逐节确认）
+状态：已实施（见 docs/superpowers/plans/2026-10-10-param-rename.md）
 前置：`2026-10-09-ai-params-redesign-design.md`（阶段一：注册表 + UI + 默认值校准，已实施）
 
 ## 背景与动机
