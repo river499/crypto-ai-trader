@@ -51,27 +51,9 @@ class FactorMiningEnv:
                  cost_per_turn: float = 0.0,
                  net_fitness_scale: float = 500.0,
                  symbol: str = "") -> None:
-        # 2026-10 架构决策（限本标挖掘）：symbol 非空时动作空间只保留
-        # {symbol}/ 前缀列（剥前缀取裸因子名）——配方 100% 可单标部署。
-        # 曾全列可选 → 配方混入他标列（实测 BTC 配方 66% 权重是他标）→
-        # 单标部署剥前缀丢弃 → 组合因子只剩 1/3 权重 → combo 大亏（-34%）。
-        # 多标矩阵仍用于训练（跨标正则化/rel 列），但选择空间限本标。
-        # 2026-10 未来函数审计修复②同批：预计算 IC/ICIR/z 随 mat 同步过滤，
-        # 否则列索引错位。
-        if symbol:
-            sym = str(symbol).strip().upper()
-            pref = f"{sym}/"
-            keep = [c for c in mat.columns if str(c).startswith(pref)]
-            if keep:
-                rename = {c: str(c).split(pref, 1)[1] for c in keep}
-                mat = mat[keep].rename(columns=rename)
-                if precomputed_ics is not None:
-                    precomputed_ics = precomputed_ics[keep].rename(columns=rename)
-                if precomputed_icir is not None:
-                    precomputed_icir = precomputed_icir[keep].rename(columns=rename)
-                if precomputed_z is not None:
-                    precomputed_z = {rename[c]: v for c, v in precomputed_z.items()
-                                     if c in keep}
+        # 限本标挖掘：动作空间只保留本标列（预计算 IC/ICIR/z 随 mat 同步过滤）
+        mat, precomputed_ics, precomputed_icir, precomputed_z = _filter_symbol_cols(
+            mat, precomputed_ics, precomputed_icir, precomputed_z, symbol)
         self.mat = mat
         self.close = close
         self.h = max(1, int(h))
@@ -103,6 +85,37 @@ class FactorMiningEnv:
         self._rng = np.random.default_rng(seed)
 
         # ---- 无前视的因子表现特征（预计算） ----
+        self._precompute_ics(mat, close, n, ic_window, precomputed_ics, precomputed_icir)
+        # 换手率（全量，静态）
+        from factors.analysis import factor_turnover
+        self._turnover = np.asarray([factor_turnover(mat[c]) for c in self.cols])
+        # 因子相关矩阵（训练段，冗余惩罚用）
+        self._corr = mat.iloc[:self.n_train].corr().to_numpy()
+
+        self._precompute_z(mat, precomputed_z)
+
+        # run4 E5：_ics/_icir 预转 numpy 数组——_state_feats 每步 2 次
+        # DataFrame.iloc[t].to_numpy(float) 行提取（pandas 行索引调度开销，profile
+        # _state_feats 619 次 cumtime 1.33s），数组行索引与 iloc 行逐位一致
+        # （.optim/verify_fm_e5_state.py PASS）。_ics/_icir DataFrame 保留给
+        # 外部 API（factor_miner 等用 .iloc），内部热路径一律走数组。
+        self._ics_arr = self._ics.to_numpy(dtype=float)
+        self._icir_arr = self._icir.to_numpy(dtype=float)
+
+        # ---- 账户状态 ----
+        self._t = 0            # 决策时点（训练段内的随机位置）
+        self._steps = 0        # 已执行步数（重复选择也推进，保证 episode 必终止）
+        self._selected: list[int] = []  # 已选因子索引
+        self._done = False
+        # P2-12：fitness 缓存 {(t, tuple(sorted(selected))): fitness}——
+        # 同一步内 old/new fitness 与状态构造会重复计算同一集合，直接命中
+        self._fitness_cache: dict[tuple, float] = {}
+
+
+    def _precompute_ics(self, mat, close, n: int, ic_window: int,
+                       precomputed_ics, precomputed_icir) -> None:
+        """无前视因子表现特征预计算（支持传入预计算 IC/ICIR，避免并行收集重复计算）。"""
+        # ---- 无前视的因子表现特征（预计算） ----
         # 支持传入预计算的 IC/ICIR（避免并行收集时 8 路重复计算 _rolling_ic）
         if precomputed_ics is not None:
             # 2026-10 未来函数审计修复②：预计算路径必须与自建路径同式——
@@ -125,12 +138,9 @@ class FactorMiningEnv:
             self._ics = pd.DataFrame(ics, index=mat.index).shift(self.h).ffill()
             self._icir = self._ics.rolling(ic_window * 5, min_periods=ic_window * 2).mean() / (
                 self._ics.rolling(ic_window * 5, min_periods=ic_window * 2).std() + 1e-12)
-        # 换手率（全量，静态）
-        from factors.analysis import factor_turnover
-        self._turnover = np.asarray([factor_turnover(mat[c]) for c in self.cols])
-        # 因子相关矩阵（训练段，冗余惩罚用）
-        self._corr = mat.iloc[:self.n_train].corr().to_numpy()
 
+    def _precompute_z(self, mat, precomputed_z) -> None:
+        """组合因子 z-score 统计量预计算（expanding 口径与 composite_factor 逐位一致，无前视）。"""
         # P2-12：组合因子 z-score 统计量预计算一次（expanding 口径与 composite_factor
         # 逐位一致：只用截至当期的 mean/std，无前视）。fitness 每步直接从预计算 z
         # 加权求和，不再每步全量重算各列 expanding 统计量（O(n×k) → O(k)）。
@@ -145,23 +155,6 @@ class FactorMiningEnv:
             for c in self.cols:
                 s = mat[c]
                 self._z_exp[c] = ((s - s.expanding().mean()) / (s.expanding().std() + 1e-12)).fillna(0.0)
-
-        # run4 E5：_ics/_icir 预转 numpy 数组——_state_feats 每步 2 次
-        # DataFrame.iloc[t].to_numpy(float) 行提取（pandas 行索引调度开销，profile
-        # _state_feats 619 次 cumtime 1.33s），数组行索引与 iloc 行逐位一致
-        # （.optim/verify_fm_e5_state.py PASS）。_ics/_icir DataFrame 保留给
-        # 外部 API（factor_miner 等用 .iloc），内部热路径一律走数组。
-        self._ics_arr = self._ics.to_numpy(dtype=float)
-        self._icir_arr = self._icir.to_numpy(dtype=float)
-
-        # ---- 账户状态 ----
-        self._t = 0            # 决策时点（训练段内的随机位置）
-        self._steps = 0        # 已执行步数（重复选择也推进，保证 episode 必终止）
-        self._selected: list[int] = []  # 已选因子索引
-        self._done = False
-        # P2-12：fitness 缓存 {(t, tuple(sorted(selected))): fitness}——
-        # 同一步内 old/new fitness 与状态构造会重复计算同一集合，直接命中
-        self._fitness_cache: dict[tuple, float] = {}
 
     # ---- 兼容 ACAgent.collect_episode（max_steps 取环境上限） ----
     @property
@@ -333,3 +326,33 @@ class FactorMiningEnv:
             info["selected"] = [self.cols[i] for i in self._selected]
             info["final_fitness"] = self._composite_fitness()
         return self._build_state(), float(reward), self._done, info
+
+
+def _filter_symbol_cols(mat, precomputed_ics, precomputed_icir, precomputed_z, symbol):
+    """限本标挖掘：symbol 非空时动作空间只保留 {symbol}/ 前缀列（剥前缀取裸因子名）。
+
+    预计算 IC/ICIR/z 随 mat 同步过滤（未来函数审计修复②，否则列索引错位）。
+    返回过滤后的 (mat, ics, icir, z)。
+    """
+    # 2026-10 架构决策（限本标挖掘）：symbol 非空时动作空间只保留
+    # {symbol}/ 前缀列（剥前缀取裸因子名）——配方 100% 可单标部署。
+    # 曾全列可选 → 配方混入他标列（实测 BTC 配方 66% 权重是他标）→
+    # 单标部署剥前缀丢弃 → 组合因子只剩 1/3 权重 → combo 大亏（-34%）。
+    # 多标矩阵仍用于训练（跨标正则化/rel 列），但选择空间限本标。
+    # 2026-10 未来函数审计修复②同批：预计算 IC/ICIR/z 随 mat 同步过滤，
+    # 否则列索引错位。
+    if symbol:
+        sym = str(symbol).strip().upper()
+        pref = f"{sym}/"
+        keep = [c for c in mat.columns if str(c).startswith(pref)]
+        if keep:
+            rename = {c: str(c).split(pref, 1)[1] for c in keep}
+            mat = mat[keep].rename(columns=rename)
+            if precomputed_ics is not None:
+                precomputed_ics = precomputed_ics[keep].rename(columns=rename)
+            if precomputed_icir is not None:
+                precomputed_icir = precomputed_icir[keep].rename(columns=rename)
+            if precomputed_z is not None:
+                precomputed_z = {rename[c]: v for c, v in precomputed_z.items()
+                                 if c in keep}
+    return mat, precomputed_ics, precomputed_icir, precomputed_z
