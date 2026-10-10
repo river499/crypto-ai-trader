@@ -3617,9 +3617,9 @@
                         </template>
                         <span v-else style="color:var(--muted);font-size:var(--fs-caption)" title="改 config/config.yaml 后重启生效">仅配置文件</span>
                       </div>
+                      <div v-if="p.depends" style="margin-top:4px;color:#f59e0b;font-size:var(--fs-caption)">⚠ {{p.depends}}</div>
+                      <div v-if="p.recommended_note" style="margin-top:2px;color:var(--muted);font-size:var(--fs-caption)">{{p.recommended_note}}</div>
                     </div>
-                    <div v-if="p.depends" style="margin-top:4px;color:#f59e0b;font-size:var(--fs-caption)">⚠ {{p.depends}}</div>
-                    <div v-if="p.recommended_note" style="margin-top:2px;color:var(--muted);font-size:var(--fs-caption)">{{p.recommended_note}}</div>
                   </div>
                 </div>
                 <button class="mac-btn primary" style="width:100%;margin-top:10px;justify-content:center" @click="saveAiParams()"><svg width="13" height="13"><use href="#i-check"/></svg>保存 AI 参数（热更新）</button>
