@@ -1927,6 +1927,15 @@
     </div>
     <div class="tb-spacer"></div>
     <div class="tb-meta">
+      <!-- 持续进化二级菜单（2026-10-11）：一级=顶栏「持续进化」按钮，二级=菜单项；点某项开对应单段面板 -->
+      <span class="evolve-menu-holder" @click.stop>
+        <button class="tb-chip" data-form-key="evolveTopMenu" :class="{open:evolveMenuOpen}"
+          @click="toggleEvolveTopMenu($event)" aria-haspopup="true" :aria-expanded="evolveMenuOpen?'true':'false'"
+          title="持续进化：配置与手动触发" style="cursor:pointer">
+          <svg aria-hidden="true"><use href="#i-settings"/></svg><span>持续进化</span>
+          <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" style="margin-left:2px;flex:none"><path :d="evolveMenuOpen?'M18 15l-6-6-6 6':'M6 9l6 6 6-6'"/></svg>
+        </button>
+      </span>
       <span class="tb-chip hide-narrow" title="当前生效策略"><svg aria-hidden="true"><use href="#i-brain"/></svg><span>策略</span><b>{{currentStrategy||'-'}}</b></span>
       <span class="tb-chip hide-narrow" title="当前分析与行情订阅标的"><svg aria-hidden="true"><use href="#i-coins"/></svg><span>标的</span><b>{{wsSymbolText}}</b></span>
       <span class="tb-chip hide-narrow" title="当前 K 线周期"><svg aria-hidden="true"><use href="#i-clock"/></svg><span>周期</span><b>{{wsTimeframeText}}</b></span>
@@ -1944,6 +1953,17 @@
       <span class="pill hide-narrow" :class="liveStatus?.mode==='live'?'red':liveStatus?.mode==='simulated'?'purple':'blue'">{{liveStatus?.mode==='live'?'实盘':liveStatus?.mode==='simulated'?'模拟实盘':'纸面模拟'}}</span>
     </div>
   </header>
+
+  <!-- 持续进化二级菜单（2026-10-11）：一级=顶栏「持续进化」，二级=菜单项；点某项开对应单段面板 -->
+  <Teleport to="body">
+    <div v-if="evolveMenuOpen" class="menu-sub evolve-menu-pop" :style="evolveMenuStyle" @click.stop role="menu"
+      style="min-width:200px;padding:5px">
+      <button class="menu-item" role="menuitem" @click="openEvolveSection('pool')"><svg width="12" height="12" style="flex:none"><use href="#i-coins"/></svg><span>训练标的池</span></button>
+      <button class="menu-item" role="menuitem" @click="openEvolveSection('ai')"><svg width="12" height="12" style="flex:none"><use href="#i-settings"/></svg><span>AI 参数</span></button>
+      <button class="menu-item" role="menuitem" @click="openEvolveSection('trigger')"><svg width="12" height="12" style="flex:none"><use href="#i-play"/></svg><span>手动触发训练</span></button>
+      <button v-if="evolveAnchorIssues.length" class="menu-item" role="menuitem" @click="openEvolveSection('anchor')"><svg width="12" height="12" style="flex:none"><use href="#i-alert"/></svg><span>回退基线（锚点）</span><span class="pill" :class="evolveAnchorLocked?'red':'amber'" style="margin-left:auto">{{evolveAnchorIssues.length}}</span></button>
+    </div>
+  </Teleport>
 
   <!-- 主流交易对候选（datalist：可打字 + 下拉选择主流币种，避免纯手输） -->
   <datalist id="popularSymbolList">
@@ -3556,11 +3576,11 @@
         <button class="mac-btn primary" v-else @click="evolveResume()" :disabled="!evolveStatus.running || !evolveStatus.engine_enabled" title="恢复持续训练"><svg width="13" height="13"><use href="#i-play"/></svg>恢复</button>
         <button class="mac-btn" v-if="!evolveStatus.engine_enabled" @click="evolveEnable()" :disabled="!evolveStatus.running" title="启用自动进化"><svg width="13" height="13"><use href="#i-power"/></svg>启用</button>
         <span class="evolve-panel" @click.stop>
-          <button class="mac-btn evolve-panel-btn" :class="{open:evolvePanelOpen}" data-form-key="evolvePanel" aria-haspopup="true" :aria-expanded="evolvePanelOpen?'true':'false'" @click.stop="toggleEvolvePanel()"><svg width="13" height="13"><use href="#i-settings"/></svg>配置 / 触发</button>
+          <!-- 2026-10-11：页头「配置 / 触发」按钮已移除，改由顶栏「持续进化」二级菜单进入 -->
           <Teleport to="body">
             <div v-if="evolvePanelOpen" class="menu-sub evolve-panel-pop" :style="evolvePanelStyle" @click.stop>
-              <div class="evolve-pop-head"><span>配置 / 触发</span><span style="flex:1"></span><button class="mac-btn btn-sm" style="padding:2px 9px" @click="toggleEvolvePanel()">收起</button></div>
-              <div class="evolve-pop-group">
+              <div class="evolve-pop-head"><span>{{evolvePanelSectionTitle}}</span><span style="flex:1"></span><button class="mac-btn btn-sm" style="padding:2px 9px" @click="toggleEvolvePanel()">收起</button></div>
+              <div class="evolve-pop-group" v-if="evolvePanelSection==='pool'">
                 <div class="mac-label">训练标的池</div>
               <div class="menu-drop" :class="{open: formDrop==='evolveSymbols'}" style="width:100%">
                 <button class="mac-input" style="width:100%;display:flex;align-items:center;gap:6px" :data-form-key="'evolveSymbols'"
@@ -3589,7 +3609,7 @@
                 <mac-select v-model="evolveConfig.engine_timeframe" :options="evolveTfOptions" style="width:100%"></mac-select>
                 <button class="mac-btn primary" style="width:100%;margin-top:10px;justify-content:center" @click="saveEvolveConfig()"><svg width="13" height="13"><use href="#i-check"/></svg>保存配置（热更新）</button>
               </div>
-              <div class="evolve-pop-group">
+              <div class="evolve-pop-group" v-if="evolvePanelSection==='ai'">
                 <div class="mac-label" style="display:flex;align-items:center;gap:6px">AI 参数中心
                   <span style="font-weight:400;color:var(--muted);font-size:var(--fs-caption)">按系统分组 · ★=已实测推荐值 · 核心=默认展开项 · <svg width="11" height="11" style="vertical-align:-1px"><use href="#i-alert"/></svg>=依赖提示</span>
                 </div>
@@ -3640,14 +3660,14 @@
                 </div>
                 <button class="mac-btn primary" style="width:100%;margin-top:10px;justify-content:center" @click="saveAiParams()"><svg width="13" height="13"><use href="#i-check"/></svg>保存 AI 参数（热更新）</button>
               </div>
-              <div class="evolve-pop-group">
+              <div class="evolve-pop-group" v-if="evolvePanelSection==='trigger'">
                 <div class="mac-label">手动触发训练</div>
                 <div class="evolve-trigger-stack">
                   <button class="mac-btn cyan" @click="triggerFactorMiner()" :disabled="!evolveStatus.running || !evolveStatus.engine_enabled || evolveStatus.factor_miner?.active"><svg width="13" height="13"><use href="#i-dna"/></svg>{{evolveStatus.factor_miner?.active ? '因子挖掘中…' : '立即因子挖掘'}}</button>
                   <button class="mac-btn purple" @click="triggerStrategyDrl()" :disabled="!evolveStatus.running || !evolveStatus.engine_enabled || evolveStatus.strategy_drl?.active"><svg width="13" height="13"><use href="#i-brain"/></svg>{{evolveStatus.strategy_drl?.active ? '策略训练中…' : '立即策略训练'}}</button>
                 </div>
               </div>
-              <div class="evolve-pop-group evolve-pop-anchor" v-if="evolveAnchorIssues.length" :style="{borderColor: evolveAnchorLocked ? 'rgba(245,71,94,.45)' : 'rgba(245,158,10,.3)'}">
+              <div class="evolve-pop-group evolve-pop-anchor" v-if="evolvePanelSection==='anchor' && evolveAnchorIssues.length" :style="{borderColor: evolveAnchorLocked ? 'rgba(245,71,94,.45)' : 'rgba(245,158,10,.3)'}">
                 <div class="mac-label">回退基线（锚点）</div>
           <div v-for="a in evolveAnchorIssues" :key="a.model" class="evolve-anchor-item"><div class="flex items-center gap-2"><span class="pill" :class="a.tone">{{a.tag}}</span><strong class="text-[length:var(--fs-caption)]">{{a.label}}</strong></div><div class="text-[length:var(--fs-caption)] text-slate-500">fitness={{a.fitness}} · 来源 {{a.source}} · 未接受 {{a.streak}}/{{a.stallRounds}} 轮</div><div class="text-[length:var(--fs-caption)]" style="color:var(--muted)">{{a.reason}}</div><button v-if="a.resettable" class="mac-btn text-[length:var(--fs-caption)] btn-sm" style="padding:3px 10px" @click="resetEvolveAnchor(a.model)">重置锚点</button></div>
               </div>
@@ -4761,6 +4781,7 @@ const app = createApp({
       if (except !== 'menu') openMenu.value = '';
       if (except !== 'form') formDrop.value = '';
       if (except !== 'lineage') evolveLineageOpen.value = false;
+      if (except !== 'evolveMenu') evolveMenuOpen.value = false;
       // 注意：toggleEvolvePanel(false) 内部会顺带清 formDrop —— 因此它必须在
       // 打开新浮层之前调用（各 opener 先 appPopupOpen、后置自己的 open 标志）
       if (except !== 'evolve') toggleEvolvePanel(false);
@@ -5612,6 +5633,32 @@ const app = createApp({
     // ---- 配置/触发页头浮层（2026-09-27 重设计）：菜单按钮点开，点外部收起 ----
     const evolvePanelOpen = ref(false);
     const evolvePanelStyle = ref({ zIndex: 95 });
+    // 2026-10-11 二级菜单：顶栏「持续进化」一级 → 二级菜单项；点某项开对应单段面板
+    const evolveMenuOpen = ref(false);
+    const evolveMenuStyle = ref({ zIndex: 95 });
+    const evolvePanelSection = ref('pool');
+    const evolvePanelSectionTitle = computed(() =>
+      ({ pool: '训练标的池', ai: 'AI 参数', trigger: '手动触发训练', anchor: '回退基线（锚点）' }[evolvePanelSection.value] || '配置'));
+    function toggleEvolveTopMenu(ev) {
+      if (evolveMenuOpen.value) { closeAppPopups('evolveMenu'); return; }
+      closeAppPopups('evolveMenu');
+      popupOpen(APP_POPUP_ID);
+      evolveMenuOpen.value = true;
+      const btn = (ev && ev.currentTarget) || document.querySelector('[data-form-key="evolveTopMenu"]');
+      if (!btn) return;
+      const r = btn.getBoundingClientRect();
+      evolveMenuStyle.value = Object.assign(popPos(null, r), { left: Math.round(r.left) + 'px' });
+      nextTick(() => {
+        const el = document.querySelector('.evolve-menu-pop');
+        if (el && evolveMenuOpen.value) evolveMenuStyle.value = Object.assign(popPos(el, r), { left: Math.round(r.left) + 'px' });
+      });
+    }
+    function openEvolveSection(sec) {
+      evolvePanelSection.value = sec;
+      evolveMenuOpen.value = false;
+      _appFollowStop();
+      toggleEvolvePanel(true, sec === 'anchor' ? 'anchor' : undefined);
+    }
     // 浮层锚定：按钮下方 + 右对齐（popPos 负责 top/翻向/maxHeight/视口钳制，
     // left 用本式覆盖为按按钮右缘对齐，与 CSS width:min(330px,92vw) 同口径）
     const _evolvePanelLeft = (r) => {
@@ -5671,7 +5718,8 @@ const app = createApp({
       if (!next) { _evolvePanelOffEsc(); _evolvePanelDetachSync(); return; }
       _evolvePanelOnEsc();
       _evolvePanelAttachSync();
-      const btn = document.querySelector('[data-form-key="evolvePanel"]');
+      const btn = document.querySelector('[data-form-key="evolvePanel"]')
+        || document.querySelector('[data-form-key="evolveTopMenu"]');
       if (!btn) return;
       const r = btn.getBoundingClientRect();
       evolvePanelStyle.value = Object.assign(popPos(null, r), { left: _evolvePanelLeft(r) });
@@ -5691,7 +5739,7 @@ const app = createApp({
     //    onDocClick（此时 evolvePanelOpen 刚变 true）会把浮层立刻关掉，表现为"点了打不开"。
     function kpiTileClick(t, ev) {
       if (t.model) { setEvolveCurveModel(t.model); return; }
-      if (t.anchor) { ev.stopPropagation(); toggleEvolvePanel(true, 'anchor'); }
+      if (t.anchor) { ev.stopPropagation(); evolvePanelSection.value = 'anchor'; toggleEvolvePanel(true, 'anchor'); }
     }
     // ---- KPI 磁贴数据层：8 磁贴全部由现有数据前端计算，后端零改动 ----
     // 轮次口径与曲线红点同源（evolveVisual / EVOLVE_STOP_STATUS），杜绝"文本与图不符"。
@@ -8777,7 +8825,9 @@ const app = createApp({
       evolveRounds, evolveCurveModel, evolveCurveHasData, evolveCurveStat, fetchEvolveRounds, renderEvolveCurve, setEvolveCurveModel, setEvolveRange, evolveCurveNote, evolveExtra,
       // 2026-10 谱系隔离：曲线谱系切换（/evolve/lineages）
       evolveLineages, evolveLineageOpen, fetchEvolveLineages, setEvolveLineage, toggleEvolveLineageMenu,
-      evolvePanelOpen, evolvePanelStyle, toggleEvolvePanel, kpiTileClick, evolveKpiTiles, evolveAccentModel,
+      evolvePanelOpen, evolvePanelStyle, toggleEvolvePanel, evolveMenuOpen, evolveMenuStyle,
+                evolvePanelSection, evolvePanelSectionTitle, toggleEvolveTopMenu, openEvolveSection,
+                kpiTileClick, evolveKpiTiles, evolveAccentModel,
       formDrop, formDropStyle, formDropMenu, toggleFormDrop, normSymbols,
       evolveSymbolOptions, evolveSymbolManual, evolveSymbolsLabel, toggleEvolveSymbol, addEvolveSymbolManual,
       exchangeOptions, livePoolOptions, livePoolArr, livePoolManual, livePoolLabel,
