@@ -303,6 +303,8 @@ def run_matching_loop(
             return trade
         return None
 
+    # R8：资金费结算时间戳（上上次/上次 8h 边界；None=首个有持仓的K线起点）
+    _last_fund_ts: object = None
     for i in range(n):
         price_open, price_close = float(opens[i]), float(closes[i])
         bar_volume = float(volumes[i]) if volumes is not None else 0.0
@@ -396,11 +398,20 @@ def run_matching_loop(
             pending_signal = signal
             pending_tries = 0
 
-        # 3) P0-3 资金费率：每根K线按持仓价值收取（永续合约成本，默认 0 关闭）
-        if funding_rate and position > 0:
-            fund = position * price_close * funding_rate
-            cash -= fund
-            stats["total_fees"] += fund
+        # 3) P0-3 资金费率：永续合约成本（默认 0 关闭）。
+        # R8 修复：① 每 8h 结算周期只收一次——此前每根 K 线按 8h 档费率收取，
+        # 15m 即约 32× 超收；② 空头对称计费（OKX 正资金费=多头付、空头收），
+        # 此前 `position > 0` 只对多头收费、空头完全豁免。方向按持仓符号。
+        if funding_rate and position != 0:
+            _bar_ts = data.index[i]
+            if _last_fund_ts is None:
+                _last_fund_ts = _bar_ts
+            elif (_bar_ts - _last_fund_ts).total_seconds() >= 28800.0:
+                fund = abs(position) * price_close * funding_rate
+                cash -= fund if position > 0 else -fund
+                if position > 0:
+                    stats["total_fees"] += fund  # 空头收进不计费用（收益）
+                _last_fund_ts = _bar_ts
 
         equity = cash + position * price_close
         equity_curve.append(round(equity, 4))
