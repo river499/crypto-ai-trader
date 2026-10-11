@@ -6,8 +6,14 @@ advanced 高级与观测（观测类走查，默认折叠）。
 键名即 settings 字段名（一名到底：字段名 = yaml 键 = API 键 = 注册表键），与
 web/api/evolve.py::_CONFIG_KEYS、EvolveEngine.config_keys() 一致。
 
+**2026-10 软件强制（用户拍板）**：参数太杂乱，可编辑面收窄到「品种 / 周期」两把
+钥匙（见 EDITABLE_KEYS）——其余 72 项一律为**软件强制内置值**：注册表条目全部保留
+（作为强制默认值的文档 + scripts/validate_config.py 的派生依据 + 前端只读展示），
+但 UI 不再暴露输入框、API 不再接受修改（web/api/evolve.py::_CONFIG_KEYS 由
+editable_keys() 派生，POST 非白名单键直接 422）。改回可编辑 = 把键加回 EDITABLE_KEYS。
+
 元数据字段：
-  group 分组键 / label 中文标签 / editable 可否经 API 热改（False=仅配置文件）
+  group 分组键 / label 中文标签 / editable 可否经 API 热改（**由 EDITABLE_KEYS 判定**）
   desc 一句话说明（核心参数必填）/ type int|float|bool|str|list
   min/max 数值范围 / choices 枚举允许值 / recommended 推荐值 / recommended_note 推荐依据
   core 是否默认展开 / depends 依赖提示（改它会影响什么）
@@ -34,7 +40,18 @@ GROUPS: list[dict[str, Any]] = [
     {"key": "advanced", "label": "高级 / 观测", "icon": "🔬", "collapsed": True},
 ]
 
-# short: (组, 中文标签, 可热改, 一句话说明)
+# 2026-10 软件强制（用户拍板）：**可编辑面收窄的唯一真源**。
+# 只有「品种 / 周期」两把钥匙留给用户；其余 72 项是软件强制内置值（注册表条目
+# 全部保留，但 UI 不再暴露、API 不再接受修改）。
+# 下方 _TABLE 第 3 列保留参数**注册时的历史标记**（文档/沿革用），**不再参与判定**
+# ——若两者冲突，一律以本集合为准（editable_keys()/PARAMS[...]["editable"]/
+# registry() 三者都从这里派生，API 白名单也由 editable_keys() 派生）。
+EDITABLE_KEYS: frozenset[str] = frozenset({
+    "engine_symbols",    # 训练标的池（品种）
+    "engine_timeframe",  # 训练时间周期
+})
+
+# short: (组, 中文标签, 可热改(历史标记, 见 EDITABLE_KEYS), 一句话说明)
 _TABLE: dict[str, tuple[str, str, bool, str]] = {
     # ---- 因子挖掘（8：6 可改 + 2 内部）----
     "factor_episodes": ("factor", "每轮训练轮数", True, "每轮进化的训练回合数，越大越稳越慢"),
@@ -308,10 +325,14 @@ def _infer_type(short: str) -> str:
 
 
 PARAMS: dict[str, dict[str, Any]] = {}
-for _short, (_group, _label, _editable, _desc) in _TABLE.items():
+for _short, (_group, _label, _registered_editable, _desc) in _TABLE.items():
     _meta: dict[str, Any] = {
-        "group": _group, "label": _label, "editable": _editable, "desc": _desc,
-        "type": _infer_type(_short), "core": False,
+        "group": _group, "label": _label,
+        # 2026-10 软件强制：editable 以 EDITABLE_KEYS 为唯一真源（上面 _TABLE 第 3 列
+        # 只是历史标记）——否则 registry() 仍会把这些软件强制值标成可编辑，
+        # 前端渲染出输入框、用户改完保存才吃 422。
+        "editable": _short in EDITABLE_KEYS,
+        "desc": _desc, "type": _infer_type(_short), "core": False,
     }
     _meta.update(_CORE.get(_short, {}))
     _meta.update(_LIMITS.get(_short, {}))
@@ -319,12 +340,22 @@ for _short, (_group, _label, _editable, _desc) in _TABLE.items():
 
 
 def editable_keys() -> set[str]:
-    """可经 API 热改的参数名集合（= settings 字段名，Task 2 的白名单来源）。"""
+    """可经 API 热改的参数名集合（= settings 字段名，Task 2 的白名单来源）。
+
+    2026-10 软件强制：口径已收窄为 EDITABLE_KEYS（品种 / 周期 2 项）。本函数与
+    registry() 都读 PARAMS[...]["editable"]，而该标记由 EDITABLE_KEYS 判定——
+    三处口径同源，不会出现"注册表说可改、白名单说不行"的分裂。
+    """
     return {k for k, m in PARAMS.items() if m["editable"]}
 
 
 def registry() -> dict[str, Any]:
-    """给 API/UI 的注册表：按组聚合，组内核心参数排前、其余按名排序。"""
+    """给 API/UI 的注册表：按组聚合，组内核心参数排前、其余按名排序。
+
+    每组条目**全量返回**（软件强制后共 74 项，作为强制默认值的文档与只读展示），
+    其中 editable 仅对 EDITABLE_KEYS（品种/周期）为 True —— 前端据此把其余项渲染成
+    只读（index.html: `v-if="p.editable"` 才出输入框），与 API 白名单严格一致。
+    """
     groups: list[dict[str, Any]] = []
     for g in GROUPS:
         items = [

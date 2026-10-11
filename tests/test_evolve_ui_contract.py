@@ -1,12 +1,22 @@
-"""持续进化页 KPI 仪表盘重设计（2026-09-27）UI 契约。
+"""持续进化页精简契约（2026-10-11）。
 
-规范：docs/superpowers/specs/2026-09-27-continuous-evolution-kpi-dashboard-design.md
+用户裁定：**彻底放弃 DRL 策略训练，全力投入 DRL 因子挖掘**；配置参数不再由用户配置
+（软件强制）。本页只剩三样——训练标的/周期选择、训练轮次曲线、只读运行状态标识。
+
+本文件覆盖两面，缺一不可：
+  ① 正面：曲线窗口 / 曲线渲染 / 品种-周期选择 / 只读状态 必须存在且接线正确；
+  ② 反面：被删掉的区块（KPI 磁贴、模型状态卡、手动 DRL 实验台、配置分区、版本弹层、
+     侧边栏二级菜单、策略训练触发入口）**不得复活**——这是本次精简的核心诉求。
+
 模式与 tests/test_backtest_ui_contract.py 同款：读 index.html 断言结构。
 """
 from pathlib import Path
 
 
 HTML = Path("web/static/index.html").read_text(encoding="utf-8")
+
+VIEW_START = "<!-- ========== 持续进化引擎 =========="
+VIEW_END = "<!-- ========== 历史战绩 =========="
 
 
 def _setup_return() -> str:
@@ -17,94 +27,161 @@ def _setup_return() -> str:
 
 
 def _evolve_view() -> str:
-    start = HTML.find("<!-- ========== 持续进化引擎 ========== -->")
+    """持续进化视图模板（到「历史战绩」注释为止）。"""
+    start = HTML.find(VIEW_START)
     assert start != -1, "持续进化视图模板起点丢失"
-    return HTML[start:HTML.find("</section>", start)]
+    end = HTML.find(VIEW_END, start)
+    assert end != -1, "持续进化视图模板终点丢失"
+    return HTML[start:end]
 
 
-def test_kpi_tiles_computed_defined():
-    assert "const evolveKpiTiles = computed" in HTML
-
-
-def test_kpi_computed_exported_from_setup():
-    assert "evolveKpiTiles" in _setup_return()
-
-
-def test_loop_kpi_uses_supervisor_loops_alive():
-    start = HTML.find("const evolveKpiLoops = computed")
-    assert start != -1, "三循环 KPI computed 缺失"
-    body = HTML[start:HTML.find("const evolveKpiTiles", start)]
-    assert "loops_alive" in body
-    assert "supervisor" in body
-
-
-def test_rounds_kpi_uses_pipeline_rounds_total():
-    start = HTML.find("const evolveKpiTiles = computed")
-    body = HTML[start:HTML.find("const evolveAccentModel", start)]
-    assert "rounds_total" in body, "累计轮次必须用 _pipeline_view.rounds_total（零额外请求）"
-
-
-def test_oos_kpi_shares_curve_stop_status():
-    # 通过率与曲线红点必须同源：同一 EVOLVE_STOP_STATUS + evolveVisual
-    start = HTML.find("const evolveKpiTiles = computed")
-    body = HTML[start:HTML.find("const evolveAccentModel", start)]
-    assert "EVOLVE_STOP_STATUS" in body
-    assert "evolveVisual(" in body
-
-
-def test_panel_state_exported():
-    assert "evolvePanelOpen" in _setup_return()
-    assert "toggleEvolvePanel" in _setup_return()
-    assert "kpiTileClick" in _setup_return()
-
-
-def test_accent_model_defined_and_exported():
-    assert "const evolveAccentModel = computed" in HTML
-    assert "evolveAccentModel" in _setup_return()
-
-
-def test_kpi_stale_state_fallback():
-    # §5 空态：连续轮询失败时 KPI 必须置灰，不能拿陈旧数据当实时
-    start = HTML.find("const evolveKpiTiles = computed")
-    body = HTML[start:HTML.find("const evolveAccentModel", start)]
-    assert "evolveFailStreak" in body
-
-
-def test_kpi_grid_rendered_in_evolve_view():
+def _evolve_head() -> str:
+    """页头（状态标识所在块）：从 page-head 到唯一编辑区窗口之前。"""
     v = _evolve_view()
-    assert 'class="evolve-kpis"' in v
-    assert 'v-for="t in evolveKpiTiles"' in v
-    assert "kpiTileClick(t, $event)" in v
+    start = v.find('class="page-head evolve-page-head"')
+    assert start != -1, "持续进化页头丢失"
+    end = v.find('<div class="mac-window evolve-config-bar">', start)
+    assert end != -1, "品种/周期窗口丢失"
+    return v[start:end]
 
 
-def test_header_has_panel_button():
+def _sidebar() -> str:
+    start = HTML.find('<div class="sb-body">')
+    assert start != -1, "侧边栏模板丢失"
+    end = HTML.find('<div class="sb-foot">', start)
+    assert end != -1, "侧边栏 foot 丢失"
+    return HTML[start:end]
+
+
+# ────────────────────────────── ① 保留项 ──────────────────────────────
+
+def test_curve_window_present():
+    """训练轮次曲线窗口整块保留（画布挂载点 + 空态 + 统计 + 图例）。"""
     v = _evolve_view()
-    # 2026-10-11：页头「配置 / 触发」按钮已移除 → 改由左侧导航「持续进化」二级菜单进入
-    assert "evolvePanelSectionTitle" in v
-    assert "goEvolveSection('overview')" in v
+    assert '<div class="mac-window evolve-main-curve">' in v
+    assert 'id="evolveCurveChart"' in v
+    assert "evolveCurveHasData" in v
+    assert 'class="evolve-curve-stats"' in v and "{{evolveCurveStat}}" in v
+    assert 'class="evolve-curve-foot"' in v
+    assert "evolve-legend-dot" in v
 
 
-def test_header_keeps_existing_actions():
+def test_curve_render_function_wired():
+    """曲线渲染函数存在且绑到同一画布 id（防"窗口还在、代码没了"）。"""
+    start = HTML.find("function renderEvolveCurve")
+    assert start != -1, "renderEvolveCurve 丢失"
+    body = HTML[start:HTML.find("function setEvolveRange", start)]
+    assert "document.getElementById('evolveCurveChart')" in body, "渲染函数未绑画布 id"
+    assert "initChart('evolveCurveChart'" in body, "渲染函数未初始化画布实例"
+    assert "evolveVisual(evolveCurveModel.value)" in body, "渲染函数未取轮次数据"
+
+
+def test_curve_fixed_to_factor_miner():
+    """曲线固定因子挖掘：默认模型 = factor_miner，模板里没有模型/谱系切换 seg。"""
+    assert "const evolveCurveModel = ref('factor_miner')" in HTML
     v = _evolve_view()
-    for call in ("evolvePause()", "evolveResume()", "evolveEnable()", "fetchEvolveStatus()"):
-        assert call in v
-    assert 'disabled title="进化日志导出尚未提供接口"' in v
+    for token in ("setEvolveCurveModel", "evolveCurveModel===", "evolveLineageOpen", "谱系"):
+        assert token not in v, token + " 不得出现在视图（曲线切换 seg 已删）"
 
 
-def test_section_and_overview_are_mutually_exclusive():
-    """二级分区与总览互斥：进分区时总览区块不渲染，回总览时分区区块不渲染。
+def test_red_dot_track_is_main_grid():
+    """红点语义（拦截/回退）仍画在主图事件轨上——曲线保留项的核心可读性。"""
+    start = HTML.find("function renderEvolveCurve")
+    body = HTML[start:HTML.find("function setEvolveRange", start)]
+    assert "{type:'scatter', name:'拦截/回退', yAxisIndex:1" in body
 
-    否则"子项即入口"会退化成"分区块叠在整页总览上"，且菜单收起后面板仍留在屏上。
-    """
+
+def test_curve_legend_is_factor_only():
+    """图例只描述因子曲线：挑战者是策略 DRL 谱系概念，已随策略训练一并退场。"""
     v = _evolve_view()
-    for cls in ("evolve-kpis", "mac-window evolve-main-curve",
-                "mac-window evolve-main-models", "mac-window evolve-lab"):
-        assert f'<div class="{cls}" v-if="evolvePanelSection===\'overview\'">' in v, cls
-    # 父项语义：停在分区时点父项 = 回总览（不再只是收起菜单）；从其它视图进来重置为总览
-    assert "const onEvolve = view.value === 'evolve';" in HTML
-    assert "evolvePanelSection.value = 'overview';\n        evolveNavOpen.value = true;\n        return;" in HTML
-    # 锚点磁贴切分区时同步展开二级菜单（否则子项高亮不可见）
-    assert "evolvePanelSection.value = 'anchor'; evolveNavOpen.value = true;" in HTML
+    assert "挑战者" not in v, "挑战者图例/统计不得复活（策略 DRL 概念）"
+    assert "fitness（每轮训练目标）" in v and "拦截 / 回退轮次" in v
+
+
+def test_symbol_selector_present_and_exported():
+    """品种多选下拉（原训练标的池）保留，且 setup 导出齐全。"""
+    v = _evolve_view()
+    assert "{{evolveSymbolsLabel}}" in v
+    assert "formDrop==='evolveSymbols'" in v
+    assert "toggleEvolveSymbol(s)" in v
+    assert "evolveSymbolOptions" in v
+    assert "addEvolveSymbolManual()" in v
+    assert "normSymbols(evolveConfig.engine_symbols)" in v
+    ret = _setup_return()
+    for name in ("evolveSymbolOptions", "evolveSymbolManual", "evolveSymbolsLabel",
+                 "toggleEvolveSymbol", "addEvolveSymbolManual", "normSymbols"):
+        assert name in ret, name + " 未从 setup 导出"
+
+
+def test_timeframe_selector_present():
+    v = _evolve_view()
+    assert 'v-model="evolveConfig.engine_timeframe"' in v
+    assert ':options="evolveTfOptions"' in v
+    assert "evolveTfOptions" in _setup_return()
+
+
+def test_save_config_button_and_payload():
+    """保存入口只提交「标的池 + 周期」（其余参数由软件强制，页面不再可配）。"""
+    v = _evolve_view()
+    assert "@click=\"saveEvolveConfig()\"" in v, "保存按钮丢失"
+    start = HTML.find("async function saveEvolveConfig()")
+    assert start != -1, "saveEvolveConfig 丢失"
+    end = HTML.find("// 保存 AI 参数（面板已下线", start)
+    assert end > start, "saveEvolveConfig 片段终点锚点丢失"
+    body = HTML[start:end]
+    assert "engine_symbols" in body and "engine_timeframe" in body
+    assert "confirm_shrink" in body, "缺降池确认位"
+    assert "'/evolve/config'" in body and "POST" in body
+    assert "changes[" not in body, "只允许提交标的池+周期，不得夹带其它参数键"
+
+
+def test_readonly_status_present():
+    """页头只读状态标识：运行中 / 已暂停 / 已停用，依据 running/paused/engine_enabled。"""
+    v = _evolve_view()
+    assert 'class="evolve-run-state"' in v
+    assert "evolveRunState.label" in v and "evolveRunState.tone" in v
+    start = HTML.find("const evolveRunState = computed")
+    assert start != -1, "evolveRunState computed 丢失"
+    body = HTML[start:start + 700]
+    for token in ("'运行中'", "'已暂停'", "'已停用'",
+                  "evolveStatus.running", "evolveStatus.paused", "evolveStatus.engine_enabled"):
+        assert token in body, "状态判定缺 " + token
+    assert "evolveRunState" in _setup_return(), "evolveRunState 未从 setup 导出"
+
+
+def test_head_has_no_action_buttons():
+    """页头除状态标识外不得有任何按钮（暂停/恢复/启用/导出/刷新/配置触发全删）。"""
+    head = _evolve_head()
+    assert "<button" not in head, "页头不得再有按钮"
+    for call in ("evolvePause()", "evolveResume()", "evolveEnable()", "fetchEvolveStatus()",
+                 "evolveDisable()", "toggleEvolvePanel", "toggleEvolveTopMenu"):
+        assert call not in head, call + " 不得出现在页头"
+
+
+def test_page_head_status_css():
+    """状态标识有样式（三态各有色），断点保留一项防回归。"""
+    assert ".evolve-run-state.on-running" in HTML
+    assert ".evolve-run-state.on-paused" in HTML
+    assert ".evolve-run-state.on-off" in HTML
+    assert "@media (max-width:700px){" in HTML
+    assert ".evolve-page-head .page-actions{flex:none;flex-wrap:wrap;justify-content:flex-end}" in HTML
+
+
+def test_curve_canvas_texture():
+    # 用户验收反馈：图表画布按方案稿 v4 补紫渐变底+虚线描边
+    assert "linear-gradient(180deg,rgba(125,59,237,.05)" in HTML
+    assert "border:1px dashed var(--border);border-radius:var(--r-md)" in HTML
+
+
+def test_chart_height_260():
+    v = _evolve_view()
+    assert v.count("height:260px") >= 2
+    assert "height:220px" not in v
+
+
+def test_dual_column_layout_retired():
+    for cls in (".evolve-layout", ".evolve-main-column", ".evolve-side-column"):
+        assert cls not in HTML, cls + " 不得复活"
 
 
 def test_evolve_view_has_no_emoji():
@@ -114,154 +191,55 @@ def test_evolve_view_has_no_emoji():
     assert not any(ch in v for ch in blocked)
 
 
-def test_kpi_glow_css_present():
-    assert ".evolve-kpi.on-green{border-color:rgba(13,204,130,.45)" in HTML
-    assert ".evolve-kpi.on-amber" in HTML
-    assert ".evolve-kpi.on-red" in HTML
-
-
-def test_sections_contain_all_functionality():
-    v = _evolve_view()
-    # 2026-10-11：配置/触发内容内嵌为持续进化页各分区块（不再浮层）
-    assert 'class="evolve-sections"' in v
-    assert "保存配置（热更新）" in v
-    assert "triggerFactorMiner()" in v
-    assert "triggerStrategyDrl()" in v
-    # 元策略训练已移除（2026-09-28）：不得再出现手动训练入口
-    assert "triggerMetaController()" not in v
-    assert "resetEvolveAnchor(a.model)" in v
-    assert "formDrop==='evolveSymbols'" in v
-
-
-def test_old_side_cards_removed_from_view():
-    v = _evolve_view()
-    assert "evolve-side-config" not in v
-    assert "evolve-side-trigger" not in v
-    assert "evolve-side-anchor" not in v
-
-
-def test_doc_click_closes_panel():
-    start = HTML.find("onDocClick = (e)")
-    end = HTML.find("document.addEventListener('click', onDocClick)")
-    assert start != -1 and end > start
-    body = HTML[start:end]
-    assert "evolvePanelOpen" in body and ".evolve-panel" in body
-
-
-def test_sections_inline_not_floating():
-    # 2026-10-11：配置/触发内容内嵌为持续进化页分区（不再浮层锚定）
-    v = _evolve_view()
-    assert 'class="evolve-sections"' in v
-    assert ':style="evolvePanelStyle"' not in v
-    assert "evolvePanelSection!=='overview'" in v
-
-
-def test_dual_column_layout_retired():
-    assert ".evolve-layout" not in HTML
-    assert ".evolve-main-column" not in HTML
-    assert ".evolve-side-column" not in HTML
-    v = _evolve_view()
-    assert "evolve-layout" not in v
-    assert "evolve-main-column" not in v
-    assert "evolve-side-column" not in v
-
-
-def test_curve_stats_row_standalone():
-    v = _evolve_view()
-    assert 'class="evolve-curve-stats"' in v
-    assert "{{evolveCurveStat}}" in v
-    # 统计文案不得再挤在标题栏里
-    titlebar = v[v.find("训练轮次曲线"):v.find("evolve-curve-tabs")]
-    assert "evolveCurveStat" not in titlebar
-
-
-def test_chart_height_260():
-    v = _evolve_view()
-    assert v.count("height:260px") >= 2
-    assert "height:220px" not in v
-
-
-def test_model_section_label_present():
-    assert "模型状态 · 部署与成果" in _evolve_view()
-
-
-def test_accent_binding_on_model_card():
-    v = _evolve_view()
-    assert "evolveAccentModel" in v
-    assert "evolve-accent" in v
-
-
 def test_no_text_warning_glyph_in_view():
+    # 仓库约定：视图内不得出现文本告警字符（用文字 + 颜色）
     assert "⚠" not in _evolve_view()
 
 
-def test_lab_mode_pills_clickable():
+# ────────────────────────────── ② 反向断言（防复活） ──────────────────────────────
+
+def test_kpi_tiles_removed_everywhere():
+    """KPI 磁贴（markup + CSS + 数据层）整块退场。"""
+    for token in ("evolve-kpi", "kpiTileClick", "evolveKpiTiles", "evolveKpiLoops",
+                  "evolveAccentModel"):
+        assert token not in HTML, token + " 不得复活"
+
+
+def test_deleted_windows_and_sections_removed():
+    """模型状态卡 / 手动 DRL 实验台 / 配置分区（含 AI 参数中心）/ 版本弹层：全部退场。"""
     v = _evolve_view()
-    assert 'class="evolve-lab-modes"' in v
-    assert "drlMode='factor';drlPanelOpen=true" in v
+    for token in ("evolve-main-models", "evolve-lab", "evolve-sections"):
+        assert token not in HTML, token + " 不得复活"
+    for token in ("AI 参数中心", "立即策略训练", "立即因子挖掘", "手动 DRL 实验台",
+                  "模型状态", "手动触发训练", "回退基线", "保存 AI 参数"):
+        assert token not in v, token + " 不得回到持续进化页"
 
 
-def test_kpi_breakpoints():
-    assert ".evolve-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}" in HTML
-    assert ".evolve-kpis{grid-template-columns:1fr}" in HTML
+def test_versions_overlay_removed_everywhere():
+    for token in ("evolveVersionsOpen", "evolveVersionTitle", "evolveVersions",
+                  "showEvolveVersions", "evolveRollback", "closeEvolveVersions"):
+        assert token not in HTML, token + " 不得复活"
 
 
-def test_section_label_styled():
-    # Task 4 执行期发现：计划定义了 .lab 类却没给样式，本任务补录
-    assert ".evolve-page .lab::after" in HTML
+def test_secondary_nav_and_panel_sections_removed_everywhere():
+    for token in ("evolveNavOpen", "EVOLVE_NAV_CHILDREN", "toggleEvolveNav", "goEvolveSection",
+                  "evolvePanelSection", "evolvePanelSectionTitle", "openEvolveSection"):
+        assert token not in HTML, token + " 不得复活（二级菜单/浮层分区已撤销）"
 
 
-def test_doc_click_closes_panel_full_selector():
-    # 三类内部选择器必须完整，防回归时被掏空
-    start = HTML.find("onDocClick = (e)")
-    end = HTML.find("document.addEventListener('click', onDocClick)")
-    body = HTML[start:end]
-    assert "'.evolve-panel, .evolve-panel-pop, .evolve-symbols-pop'" in body
+def test_anchor_and_trigger_markup_removed():
+    v = _evolve_view()
+    for token in ("evolveAnchorIssues", "resetEvolveAnchor", "evolve-pop-anchor",
+                  "triggerFactorMiner", "triggerStrategyDrl", "drlMode", "drlPanelOpen",
+                  "deployEvolveFactor", "goEvolveComboBacktest"):
+        assert token not in v, token + " 不得回到持续进化页"
 
 
-def test_final_review_fixes_present():
-    assert ".evolve-panel-btn{border-color:rgba(125,59,237,.5)" in HTML
-    assert "evolve-pop-anchor" in HTML
-    assert "evolvePanelSection.value = 'anchor'" in HTML
-    assert "_evolvePanelOffEsc" in HTML and "'Escape'" in HTML
-    assert ".evolve-kpi-dot.purple" in HTML
-    assert ".evolve-kpi.clickable" in HTML
-
-
-def test_curve_canvas_texture():
-    # 用户验收反馈：图表画布按方案稿 v4 补紫渐变底+虚线描边；事件点保留底部双轨
-    assert "linear-gradient(180deg,rgba(125,59,237,.05)" in HTML
-    assert "border:1px dashed var(--border);border-radius:var(--r-md)" in HTML
-
-
-def test_challenger_dual_grid_split():
-    # 用户验收裁定（方案 A）：挑战者曲线拆到独立 grid + 独立 y 轴，缩放共享
-    start = HTML.find("function renderEvolveCurve")
-    body = HTML[start:HTML.find("function setEvolveRange", start)]
-    assert "gridIndex:1" in body
-    assert "yAxisIndex:2" in body
-    assert "const zoomX = hasChalBand ? [0,1] : 0" in body
-    assert "xAxisIndex: zoomX" in body
-    assert "bottom:88" in body and "height:44" in body
-
-
-def test_challenger_event_dots_never_on_main_grid():
-    """用户验收 2026-09-30：挑战者未晋升点必须落在 grid1，主图只剩紫线 + 主谱系红点。
-
-    现象：橙点留在主图事件轨上（yAxisIndex:1、行位 0.16 距主线 0 位约 6px，点径最大 8px）
-    ⇒ 主线每次下探被橙点切断，紫线读起来是"一段段"。断言用结构性口径固化修复：
-    ① 橙点 xAxisIndex:1 + yAxisIndex:3（挑战者条带）；
-    ② 条带 flag 必须把事件点算进去（否则"挑战者轮 fitness 全空"的边界轮次又退回主图）；
-    ③ 主图事件轨仍只服务拦截 / 回退红点。
-    """
-    start = HTML.find("function renderEvolveCurve")
-    body = HTML[start:HTML.find("function setEvolveRange", start)]
-    assert "const hasChalBand = chalLineCount > 0 || chalEvCount > 0" in body
-    seg = body[body.find("挑战者未晋升"):]
-    seg = seg[:seg.find("});") + 3]
-    assert "xAxisIndex:1" in seg and "yAxisIndex:3" in seg, "挑战者未晋升点必须画在 grid1 条带"
-    assert "yAxisIndex:1" not in seg, "挑战者未晋升点不得再落在主图事件轨"
-    assert "{type:'scatter', name:'拦截/回退', yAxisIndex:1" in body, "主图红点语义不得被改动"
-    # 图例 / 说明文案与图上位置同源（下带）
-    assert "挑战者未晋升（下带）" in _evolve_view()
-    assert "下带 = 挑战者未晋升（挑战者条带内）" in HTML
+def test_sidebar_evolve_is_plain_nav_item():
+    """侧边栏「持续进化」是普通导航项：无二级菜单、无父项特判。"""
+    sb = _sidebar()
+    assert '<button v-for="it in g.items" :key="it.key" class="sb-item"' in sb
+    assert '@click="switchView(it.key)"' in sb
+    assert "it.key==='evolve'" not in sb, "不得再对 evolve 做导航特判"
+    assert "sb-item-sub" not in HTML, "二级子项样式/标记不得残留"
+    assert "template v-for=\"it in g.items\"" not in sb, "导航项不得再包一层 template"

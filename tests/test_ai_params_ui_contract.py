@@ -1,104 +1,104 @@
-"""AI 参数中心 UI 契约：分组渲染/折叠/推荐值/说明/依赖提示/增量保存/导出。
+"""AI 参数面板下线后的 UI 契约（2026-10-11）。
 
-⚠️ 断言必须锁"真实标记"：早期版本写 `assert "p.recommended" in HTML`，而该子串
-其实来自 `p.recommended_note`——真正的 ★ 绑定（当时绑的是 `p.core`）从未被断言，
-于是"推荐值从未渲染"这个缺陷一路通过了测试（终审 CRITICAL）。此处改为断言渲染
-本体，删掉推荐 UI 就会失败。
+用户裁定：**配置参数不再让用户配（软件强制）**——持续进化页精简为
+「品种/周期选择 + 训练轮次曲线 + 只读运行状态」。原「AI 参数中心」面板
+（分组折叠 / ★已实测推荐值 / 一键采用 / 增量保存 / 漏迁告警）已整体从 UI 移除。
+
+因此本文件由"面板必须存在"翻转为**反向契约 + 唯一配置通路**：
+  ① 面板标记（markup）不得复活——本页不再暴露任何参数编辑面；
+  ② 「标的池 + 周期」这条剩下的唯一配置通路必须仍然可用且只提交这两个字段。
+
+注：`saveAiParams` / `useRecommended` 等 JS 按用户要求保留（页面不再调用），
+故这里只断言**模板引用**消失，不断言函数体删没删——JS 残留不是本契约的失败条件。
 """
 from pathlib import Path
 
 HTML = Path("web/static/index.html").read_text(encoding="utf-8")
 
-
-def _extract_div(html: str, start: int) -> str:
-    """从 start（`<div` 处）按深度计数取出完整 div 片段（与 scripts/check_js.py 同法）。"""
-    i, depth = start, 0
-    while i < len(html):
-        if html.startswith("<div", i):
-            depth += 1
-            i += 4
-        elif html.startswith("</div>", i):
-            depth -= 1
-            i += 6
-            if depth == 0:
-                return html[start:i]
-        else:
-            i += 1
-    raise AssertionError("片段内 <div> 未闭合")
+VIEW_START = "<!-- ========== 持续进化引擎 =========="
+VIEW_END = "<!-- ========== 历史战绩 =========="
 
 
-def _param_row() -> str:
-    """「AI 参数中心」里 `v-for="p in g.params"` 的单个参数行（含其全部子元素）。
-
-    行外渲染引用 `p.*` 会抛 TypeError 白屏（eb21a45 修的正是这个），
-    所以新标记必须断言在行**内**。
-    """
-    start = HTML.find('<div v-for="p in g.params"')
-    assert start != -1, "找不到参数行模板"
-    return _extract_div(HTML, start)
+def _evolve_view() -> str:
+    start = HTML.find(VIEW_START)
+    assert start != -1, "持续进化视图模板起点丢失"
+    end = HTML.find(VIEW_END, start)
+    assert end != -1, "持续进化视图模板终点丢失"
+    return HTML[start:end]
 
 
-def test_panel_rendered_from_registry_meta():
-    """面板由 meta.groups 驱动（不是 71 个硬编码输入框）。"""
-    assert "AI 参数中心" in HTML
-    assert 'v-for="g in aiMeta.groups"' in HTML
-    assert 'v-for="p in g.params"' in HTML
+def _setup_return() -> str:
+    anchor = HTML.find("return {view, settingsTab")
+    assert anchor != -1, "setup return 锚点丢失（组件结构被改动？）"
+    return HTML[anchor:]
 
 
-def test_group_collapse_and_recommended_markers():
-    """折叠态 + 推荐值 ★（绑 recommended，不绑 core）+ 依赖提示 ⚠ 均存在。"""
-    assert "aiGroupOpen[g.key]" in HTML
-    assert "p.depends" in HTML
-    assert "仅配置文件" in HTML
-    row = _param_row()
-    assert 'v-if="p.recommended != null"' in row, "★/推荐行须以推荐值是否存在判定"
-    assert 'title="已实测推荐值">★</span>' in row, "★ 必须绑已实测推荐值（图例语义）"
-    assert ">核心</span>" in row, "核心参数需保留独立标记"
-    assert 'title="核心参数">★</span>' not in row, "★ 不得再绑 core（图例说 ★=已实测推荐值）"
+def _save_evolve_config_body() -> str:
+    start = HTML.find("async function saveEvolveConfig()")
+    assert start != -1, "saveEvolveConfig 丢失"
+    end = HTML.find("// 保存 AI 参数（面板已下线", start)
+    assert end > start, "saveEvolveConfig 片段终点锚点丢失"
+    return HTML[start:end]
 
 
-def test_recommended_value_rendered_and_click_to_fill():
-    """推荐值本体 + 一键采用：渲染在参数行内，且真能填回 evolveConfig。"""
-    row = _param_row()
-    assert "推荐 <b" in row, "推荐值本体未渲染"
-    assert "p.recommended === false" in row, "推荐值需处理 false（如 strategy_enabled）"
-    assert '@click="useRecommended(p)"' in row, "缺一键采用按钮"
-    assert 'v-if="p.editable"' in row, "采用按钮只对可热改参数显示"
-    start = HTML.find("function useRecommended(p)")
-    assert start != -1, "缺 useRecommended 函数"
-    assert "evolveConfig[p.key] = p.recommended" in HTML[start:start + 400], "采用未写回配置"
+def test_ai_params_panel_markup_removed():
+    """面板本体标记整体退场：分组 v-for / 参数行 / 保存按钮 / 折叠 / 推荐值 / 依赖提示。"""
+    for token in ("AI 参数中心", 'v-for="g in aiMeta.groups"', 'v-for="p in g.params"',
+                  '@click="saveAiParams()"', '@click="useRecommended(p)"',
+                  'title="已实测推荐值"', "{{p.desc}}", "{{p.depends}}",
+                  "仅配置文件", "保存 AI 参数（热更新）"):
+        assert token not in HTML, token + " 不得复活（AI 参数面板已下线）"
 
 
-def test_param_desc_rendered_as_visible_caption():
-    """`desc`（71 个全有）必须渲染成可见正文，不再只藏在 label 的 title 里。"""
-    row = _param_row()
-    assert "{{p.desc}}" in row, "desc 未作为正文渲染"
-    assert 'title="p.desc"' in row, "hover tooltip 可保留"
-    assert "p.recommended_note" in row, "推荐依据说明仍须展示"
+def test_evolve_view_exposes_no_param_editing():
+    """视图内不得再出现任何参数编辑面（面板 ref / 分组折叠 / 漏迁告警 / 旧参数键）。"""
+    v = _evolve_view()
+    for token in ("aiMeta", "aiGroupOpen", "aiLegacyKeys", "saveAiParams", "useRecommended",
+                  "evolveConfig.factor_", "evolveConfig.strategy_", "evolveConfig.risk_",
+                  "evolveConfig.engine_rolling_window", "evolveConfig.engine_rollback_threshold"):
+        assert token not in v, token + " 不得回到持续进化页"
 
 
-def test_meta_loaded_from_config_api():
-    """fetchEvolveConfig 消费 meta 并初始化折叠态（高级组默认折叠）。"""
+def test_group_collapse_and_recommended_markers_gone():
+    """折叠/★/依赖提示的具体接线也一并消失（防只删外壳留内脏）。"""
+    for token in ('@click.stop="aiGroupOpen[g.key]=!aiGroupOpen[g.key]"',
+                  ':aria-expanded="aiGroupOpen[g.key]',
+                  'v-if="p.recommended != null"', 'v-if="p.editable"',
+                  ">核心</span>", "p.recommended_note"):
+        assert token not in HTML, token + " 不得复活"
+
+
+def test_symbols_and_timeframe_still_configurable():
+    """唯一保留的配置通路：标的池多选 + 训练周期 + 保存。"""
+    v = _evolve_view()
+    assert "{{evolveSymbolsLabel}}" in v, "标的池下拉丢失"
+    assert "formDrop==='evolveSymbols'" in v
+    assert "toggleEvolveSymbol(s)" in v and "addEvolveSymbolManual()" in v
+    assert 'v-model="evolveConfig.engine_timeframe"' in v, "训练周期选择丢失"
+    assert '@click="saveEvolveConfig()"' in v, "保存按钮丢失"
+
+
+def test_save_payload_only_symbols_and_timeframe():
+    """保存只提交 标的池 + 周期（+ 降池确认位），不得夹带其它参数键。"""
+    body = _save_evolve_config_body()
+    assert "engine_symbols" in body and "engine_timeframe" in body
+    assert "confirm_shrink" in body, "主动保存须带降池确认位（后端对收缩要求确认）"
+    assert "POST" in body and "'/evolve/config'" in body
+    assert "changes[" not in body, "不得再逐键拼装参数（面板已下线）"
+
+
+def test_form_filled_from_backend_truth():
+    """表单仍从后端真值回填：页面显示的品种/周期必须来自 /evolve/config。"""
     start = HTML.find("async function fetchEvolveConfig()")
-    assert start != -1
-    body = HTML[start:start + 900]
-    assert "d.meta" in body and "aiMeta.groups" in body
-    assert "g.collapsed" in body
+    assert start != -1, "fetchEvolveConfig 丢失"
+    body = HTML[start:HTML.find("async function saveEvolveConfig()", start)]
+    assert "Object.assign(evolveConfig, d.config)" in body, "表单未回填后端真值"
 
 
-def test_save_ai_params_is_incremental_and_exports():
-    """saveAiParams 只提交与后端真值不同的键；无改动时不提交空操作。"""
-    start = HTML.find("async function saveAiParams()")
-    assert start != -1
-    body = HTML[start:HTML.find("function useRecommended(p)", start)]
-    assert "confirm_shrink" in body, "保存需带降池确认位"
-    assert "p.editable" in body
-    assert "aiConfigSnapshot" in body, "缺后端真值快照（增量提交的比对基线）"
-    assert "JSON.stringify(v) === JSON.stringify(aiConfigSnapshot[p.key])" in body, "未按值比对"
-    assert "changed.push(p.key)" in body, "未记录改动键"
-    assert "AI 参数无改动" in body, "无改动时应明确提示而不是提交空操作"
-    assert "Object.keys(d.applied).length" not in body, (
-        "不得再以 applied 条数报生效数：apply_config 会持久化每个提交键，1 项改动也报 ~41 项")
-    ret = HTML[HTML.find("return {view, settingsTab"):]
-    for name in ("aiMeta", "aiGroupOpen", "saveAiParams", "useRecommended"):
-        assert name in ret, name + " 未从 setup 导出"
+def test_setup_export_covers_remaining_controls():
+    ret = _setup_return()
+    for name in ("evolveConfig", "fetchEvolveConfig", "saveEvolveConfig",
+                 "evolveSymbolOptions", "evolveSymbolManual", "evolveSymbolsLabel",
+                 "toggleEvolveSymbol", "addEvolveSymbolManual", "evolveTfOptions",
+                 "evolveRunState"):
+        assert name in ret, name + " 未从 setup 导出（模板绑定会静默失效）"

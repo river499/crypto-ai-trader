@@ -1355,51 +1355,24 @@
   .ctx-chip{background:color-mix(in srgb,var(--bg-2) 58%,transparent);border-color:color-mix(in srgb,var(--border) 70%,transparent);box-shadow:0 3px 12px rgba(0,0,0,.16),inset 0 1px 0 var(--glass-edge)}
   .ctx-right .pill{background:color-mix(in srgb,var(--bg-2) 58%,transparent);border-color:color-mix(in srgb,var(--border) 70%,transparent);box-shadow:0 3px 12px rgba(0,0,0,.14),inset 0 1px 0 var(--glass-edge)}
 
-  /* ---------- 持续进化页 KPI 仪表盘（2026-09-27 重设计）：仅作用于 evolve 视图 ---------- */
+  /* ---------- 持续进化页（2026-10-11 精简：曲线 + 品种/周期 + 只读状态）：仅作用于 evolve 视图 ---------- */
   .evolve-page{display:flex;flex-direction:column;gap:16px}
   .evolve-page > *{margin-top:0!important}
   .evolve-page-head{min-height:52px}
   .evolve-page-head{justify-content:flex-end}
-  /* ---- KPI 磁贴：等行高 + 三行文字各就各位（nowrap+ellipsis），任何文案不得换行挤压 ---- */
-  .evolve-kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;grid-auto-rows:1fr}
-  .evolve-kpi{display:flex;flex-direction:column;justify-content:space-between;gap:4px;min-width:0;
-    padding:11px 12px;border-radius:8px;text-align:left;font-family:inherit;
-    background:var(--bg-1);border:1px solid var(--border);overflow:hidden;
-    transition:border-color .15s, box-shadow .15s}
-  .evolve-kpi:hover{border-color:var(--border2)}
-  .evolve-kpi:focus-visible{outline:2px solid var(--accent-text);outline-offset:1px}
-  .evolve-kpi.clickable{cursor:pointer}
-  .evolve-kpi.on-green{border-color:rgba(13,204,130,.45);box-shadow:0 0 14px rgba(13,204,130,.12);
+  /* 只读运行状态标识（2026-10-11）：页头不再有任何按钮，只报 运行中 / 已暂停 / 已停用 */
+  .evolve-run-state{display:inline-flex;align-items:center;gap:6px;padding:5px 12px;border-radius:999px;
+    border:1px solid var(--border);background:var(--bg-1);color:var(--muted);
+    font-size:var(--fs-caption);font-weight:650;white-space:nowrap}
+  .evolve-run-dot{width:7px;height:7px;border-radius:50%;background:currentColor;flex:none}
+  .evolve-run-state.on-running{color:var(--green);border-color:rgba(13,204,130,.45);
     background:linear-gradient(180deg,rgba(13,204,130,.06),var(--bg-1))}
-  .evolve-kpi.on-amber{border-color:rgba(245,158,10,.45);box-shadow:0 0 14px rgba(245,158,10,.10);
+  .evolve-run-state.on-paused{color:var(--orange);border-color:rgba(245,158,10,.45);
     background:linear-gradient(180deg,rgba(245,158,10,.06),var(--bg-1))}
-  .evolve-kpi.on-red{border-color:rgba(245,71,94,.45);box-shadow:0 0 14px rgba(245,71,94,.10);
-    background:linear-gradient(180deg,rgba(245,71,94,.06),var(--bg-1))}
-  .evolve-kpi-lab{display:flex;align-items:center;gap:5px;font-size:var(--fs-micro);color:var(--text3);
-    white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:none}
-  .evolve-kpi-dot{width:6px;height:6px;border-radius:50%;flex:none;background:var(--muted)}
-  .evolve-kpi-dot.green{background:var(--green)}
-  .evolve-kpi-dot.amber{background:var(--orange)}
-  .evolve-kpi-dot.red{background:var(--red)}
-  .evolve-kpi-dot.purple{background:var(--purple)}
-  .evolve-kpi-val{font-size:16px;font-weight:650;color:var(--text);font-variant-numeric:tabular-nums;
-    letter-spacing:-.02em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:none;line-height:1.25}
-  .evolve-kpi-val.pos{color:var(--green)}
-  .evolve-kpi-val.warn{color:var(--orange)}
-  .evolve-kpi-val.neg{color:var(--red)}
-  .evolve-kpi-sub{font-size:var(--fs-micro);color:var(--text3);white-space:nowrap;overflow:hidden;
-    text-overflow:ellipsis;flex:none}
-  /* ---- 配置/触发页头按钮与浮层 ---- */
-  .evolve-panel{position:relative;display:inline-flex}
-  .evolve-panel-btn{border-color:rgba(125,59,237,.5);color:color-mix(in srgb,var(--accent) 70%,#fff)}
-  .evolve-panel-btn.open{border-color:var(--accent);color:var(--accent-text);background:var(--accent-soft)}
-  .evolve-panel-pop{width:min(330px,92vw);gap:0;padding:11px 12px}
-  .evolve-pop-head{display:flex;align-items:center;gap:6px;font-size:var(--fs-body);font-weight:650;
-    color:var(--text);padding-bottom:8px}
-  .evolve-pop-group{padding:9px 0;border-top:1px solid var(--border);min-width:0}
-  .evolve-pop-head + .evolve-pop-group{border-top:0;padding-top:2px}
-  .evolve-pop-group .mac-label{margin-bottom:6px}
-  /* 外壳：右对齐 + 收窄；内部可并排放多个 .mac-seg（模型切换 / 范围切换）。
+  .evolve-run-state.on-off{color:var(--text3);border-style:dashed}
+  /* 品种/周期：本页唯一可编辑区，限宽避免单列输入被拉到整页宽 */
+  .evolve-config-bar .mac-body{max-width:420px}
+  /* 外壳：右对齐 + 收窄；内部放范围切换 .mac-seg。
      ⚠️ 若把 .mac-seg 直接放成块级 flex，它会撑满整行并把按钮拉开 —— 必须由外壳约束宽度。 */
   .evolve-curve-tabs{margin:0 0 10px auto;width:max-content;max-width:100%;overflow:auto;display:flex;gap:8px;align-items:center}
   .evolve-curve-stats{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;
@@ -1414,64 +1387,9 @@
   .evolve-legend-dot.red{background:var(--red)}
   .evolve-legend-dot.orange{background:var(--orange)}
   .evolve-legend-dot.blue{background:var(--accent)}
-  .evolve-legend-dash{display:inline-block;width:12px;height:0;border-top:1.5px dashed var(--orange);opacity:.75}
-  .evolve-model-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;align-items:start}
-  /* align-items:start：卡片高度贴内容，不拉伸等高 —— 等高会把内容少的卡下半截拉出大片空白
-     （用户验收"排版突兀"）。2026-09-28 元策略管线移除后模型只剩 2 个 ⇒ 列模板由 3 改 2，
-     原先第三列永远空着一个洞；将来若新增第三个训练模型，把本行改回 repeat(3,...) 即可。 */
-  .evolve-model-card{min-width:0;margin:0!important;padding:12px;display:flex;flex-direction:column;gap:6px;background:color-mix(in srgb,var(--bg-2) 35%,transparent)}
-  /* 分区标签（模型状态 · 部署与成果）：计划原漏了 .lab 规则，本任务补录
-     （Task 4 执行期发现类已插入模板但无样式）。限定 .evolve-page 作用域。 */
-  .evolve-page .lab{display:flex;align-items:center;gap:7px;font-size:var(--fs-caption);
-    color:var(--muted);margin-top:2px}
-  .evolve-page .lab::after{content:"";flex:1;height:1px;background:var(--border)}
-  .evolve-model-card.evolve-accent{border-color:rgba(125,59,237,.5);
-    box-shadow:0 0 0 1px rgba(125,59,237,.22), 0 0 16px rgba(125,59,237,.14)}
-  .evolve-lab-modes{display:flex;gap:6px;flex-wrap:wrap;margin-left:auto}
-  .evolve-lab-modes .pill{cursor:pointer;font-family:inherit;padding:2px 9px}
-  .evolve-lab-modes .pill:hover{border-color:var(--border2);color:var(--text)}
-  .evolve-lab-modes .pill.on{background:var(--accent-soft);color:var(--accent-text);border-color:transparent}
-  .evolve-lab .mac-titlebar{flex-wrap:wrap}
-  .evolve-model-head,.evolve-model-meta,.evolve-fitness{display:flex;align-items:center;gap:7px;min-width:0}
-  .evolve-model-head{justify-content:space-between}
-  .evolve-model-head > span:first-child{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .evolve-model-meta{justify-content:space-between;color:var(--muted);font-size:var(--fs-caption)}
-  .evolve-fitness{padding:5px 0;border-top:1px solid var(--border);border-bottom:1px solid var(--border)}
-  .evolve-fitness strong{font-family:var(--mono);font-size:var(--fs-headline)}
-  .evolve-model-detail{display:flex;align-items:center;gap:7px;flex-wrap:wrap;color:var(--muted);font-size:var(--fs-caption)}
-  .evolve-model-warning{display:flex;gap:5px;align-items:flex-start;color:var(--orange-text);font-size:var(--fs-caption);overflow-wrap:anywhere}
-  .evolve-model-warning svg{flex:none;margin-top:2px}
-  .evolve-version-btn{width:100%;justify-content:center;margin-top:auto;padding:4px 8px;font-size:var(--fs-caption)}
-  .evolve-config-body{display:grid;gap:14px}
-  .evolve-config-body > div{min-width:0}
-  .evolve-full-input{width:100%;display:flex;align-items:center;gap:6px;text-align:left}
-  .evolve-full-input span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .evolve-full-input svg{flex:none}
-  .evolve-anchor-item{display:grid;gap:5px;padding:9px 0;border-top:1px solid var(--border);min-width:0}
-  .mac-label + .evolve-anchor-item{border-top:0}
-  .evolve-anchor-item button{justify-self:start}
-  .evolve-trigger-stack{display:grid;gap:8px}
-  .evolve-trigger-stack .mac-btn{width:100%;justify-content:center}
-  .evolve-lab .mac-body{min-width:0}
-  .evolve-lab .mac-body > .flex.gap-1{display:flex;flex-wrap:wrap}
-  .evolve-lab .mac-input,.evolve-lab select{max-width:100%}
-  .evolve-lab .grid{min-width:0}
-  .evolve-lab .grid > div{min-width:0}
-  .evolve-lab input,.evolve-lab select{min-width:0}
-  .evolve-lab table{min-width:560px}
-  @media (max-width:1100px){
-    .evolve-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
-    /* 模型卡主断点已是 2 列（元策略移除后），此档无需再降 */
-  }
   @media (max-width:700px){
-    .evolve-kpis{grid-template-columns:1fr}
-    .evolve-model-grid{grid-template-columns:1fr}
     .evolve-page-head .page-actions{flex:none;flex-wrap:wrap;justify-content:flex-end}
-    .evolve-page-head .page-actions .mac-btn{padding:5px 11px}
-    .evolve-page-head .page-actions .mac-btn svg{margin-right:4px}
     .evolve-curve-foot .ml-auto{margin-left:0!important}
-    .evolve-lab .grid.grid-cols-2,.evolve-lab .grid.grid-cols-2.lg\\:grid-cols-4{grid-template-columns:1fr}
-    .evolve-lab .col-span-2{grid-column:span 1}
   }
 
   /* ============================================================
@@ -1883,29 +1801,13 @@
       </label>
       <div class="sb-group" v-for="g in navFiltered" :key="g.label">
         <div class="sb-label">{{g.label}}</div>
-        <template v-for="it in g.items" :key="it.key">
-          <!-- 持续进化：一级父菜单 ▸ 二级子菜单（训练标的池/AI 参数/手动触发/回退基线） -->
-          <div v-if="it.key==='evolve'" class="sb-group" style="padding:0;gap:1px">
-            <button class="sb-item" style="cursor:pointer" :class="{on: view==='evolve'}"
-              @click="toggleEvolveNav($event)" :aria-expanded="evolveNavOpen?'true':'false'" aria-haspopup="true">
-              <i class="sb-tile" aria-hidden="true"><svg><use :href="it.icon"/></svg></i><span>{{it.label}}</span>
-              <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" style="flex:none;margin-left:auto"><path :d="evolveNavOpen?'M18 15l-6-6-6 6':'M6 9l6 6 6-6'"/></svg>
-            </button>
-            <div v-if="evolveNavOpen" style="display:flex;flex-direction:column;gap:1px;padding-left:20px">
-              <button v-for="c in EVOLVE_NAV_CHILDREN" :key="c.key" class="sb-item sb-item-sub" style="cursor:pointer"
-                :class="{on: view==='evolve' && evolvePanelSection===c.key}" @click="goEvolveSection(c.key)">
-                <i class="sb-tile" aria-hidden="true" style="width:14px;height:14px"><svg><use :href="c.icon"/></svg></i><span>{{c.label}}</span>
-              </button>
-            </div>
-          </div>
-          <button v-else class="sb-item"
-            :class="{on: view===it.key, 'no-dot': !navBadge(it.key)}"
-            @click="switchView(it.key)">
-            <i class="sb-tile" aria-hidden="true"><svg><use :href="it.icon"/></svg></i><span>{{it.label}}</span>
-            <i v-if="navBadge(it.key)" class="sb-badge" :class="{amber: navBadge(it.key).amber}"
-               :title="navBadge(it.key).title" aria-hidden="true">{{navBadge(it.key).n}}</i>
-          </button>
-        </template>
+        <button v-for="it in g.items" :key="it.key" class="sb-item"
+          :class="{on: view===it.key, 'no-dot': !navBadge(it.key)}"
+          @click="switchView(it.key)">
+          <i class="sb-tile" aria-hidden="true"><svg><use :href="it.icon"/></svg></i><span>{{it.label}}</span>
+          <i v-if="navBadge(it.key)" class="sb-badge" :class="{amber: navBadge(it.key).amber}"
+             :title="navBadge(it.key).title" aria-hidden="true">{{navBadge(it.key).n}}</i>
+        </button>
       </div>
       <div v-if="!navFiltered.length" class="sb-empty">没有匹配的视图</div>
     </div>
@@ -3567,708 +3469,83 @@
     </section>
 </transition>
 
-      <!-- ========== 持续进化引擎 ========== -->
+      <!-- ========== 持续进化引擎 ==========
+           2026-10-11 精简（用户裁定）：策略 DRL 训练彻底放弃，全力投入 DRL 因子挖掘。
+           本页只剩三样——训练标的/周期选择、训练轮次曲线、只读运行状态标识；
+           训练参数不再由用户配置（软件强制），故页头没有任何操作按钮，曲线固定因子挖掘。 -->
 <transition name="page" mode="out-in">  <!-- view: evolve -->
     <section v-if="view==='evolve'" class="evolve-page">
+      <!-- 只读运行状态：运行中 / 已暂停 / 已停用（无按钮，操作面全部收回软件） -->
       <div class="page-head evolve-page-head"><div class="page-actions">
-        <button class="mac-btn" v-if="!evolveStatus.paused" @click="evolvePause()" :disabled="!evolveStatus.running || !evolveStatus.engine_enabled" title="暂停持续训练（不停止进程）"><svg width="13" height="13"><use href="#i-pause"/></svg>暂停</button>
-        <button class="mac-btn primary" v-else @click="evolveResume()" :disabled="!evolveStatus.running || !evolveStatus.engine_enabled" title="恢复持续训练"><svg width="13" height="13"><use href="#i-play"/></svg>恢复</button>
-        <button class="mac-btn" v-if="!evolveStatus.engine_enabled" @click="evolveEnable()" :disabled="!evolveStatus.running" title="启用自动进化"><svg width="13" height="13"><use href="#i-power"/></svg>启用</button>
-        
-        <button class="mac-btn" disabled title="进化日志导出尚未提供接口"><svg width="13" height="13"><use href="#i-download"/></svg>导出进化日志</button>
-        <button class="mac-btn" @click="fetchEvolveStatus()" :disabled="!evolveStatus.running"><svg width="13" height="13"><use href="#i-refresh"/></svg>刷新状态</button>
+        <span class="evolve-run-state" :class="evolveRunState.tone" :title="evolveRunState.hint" role="status">
+          <i class="evolve-run-dot" aria-hidden="true"></i>{{evolveRunState.label}}
+        </span>
       </div></div>
-<div class="evolve-sections" v-if="view==='evolve' && evolvePanelSection!=='overview'">
-              <div class="evolve-pop-head"><span>{{evolvePanelSectionTitle}}</span><span style="flex:1"></span><button class="mac-btn btn-sm" style="padding:2px 9px" @click="goEvolveSection('overview')">返回总览</button></div>
-              <div class="evolve-pop-group" v-if="evolvePanelSection==='pool'">
-                <div class="mac-label">训练标的池</div>
-              <div class="menu-drop" :class="{open: formDrop==='evolveSymbols'}" style="width:100%">
-                <button class="mac-input" style="width:100%;display:flex;align-items:center;gap:6px" :data-form-key="'evolveSymbols'"
-                  :aria-expanded="formDrop==='evolveSymbols'?'true':'false'" aria-haspopup="true"
-                  @click.stop="toggleFormDrop('evolveSymbols', $event)">
-                  <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left">{{evolveSymbolsLabel}}</span>
-                  <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" style="flex:none"><path d="M6 9l6 6 6-6"/></svg>
-                </button>
-                <Teleport to="body">
-                  <div v-if="formDrop==='evolveSymbols'" ref="formDropMenu" class="menu-sub evolve-symbols-pop" :style="formDropStyle" @click.stop style="min-width:280px;overflow-y:auto">
-                    <div class="text-[length:var(--fs-caption)] font-semibold px-2 pt-1 pb-1" style="color:var(--muted)">可选品种（点击勾选/取消）</div>
-                    <span v-for="s in evolveSymbolOptions" :key="s" class="menu-item sub"
-                      :class="(normSymbols(evolveConfig.engine_symbols)).includes(s)?'active':''"
-                      @click="toggleEvolveSymbol(s)" style="padding:5px 12px;justify-content:space-between">
-                      {{s}}<svg v-if="normSymbols(evolveConfig.engine_symbols).includes(s)" width="11" height="11"><use href="#i-check"/></svg>
-                    </span>
-                    <div class="flex gap-1 mt-1" style="border-top:1px solid var(--border);padding:6px 8px 4px">
-                      <input v-model="evolveSymbolManual" class="mac-input" style="flex:1;min-width:0;padding:4px 8px" placeholder="输入其他交易对（如 DOGE/USDT）"
-                        @keydown.enter.prevent="addEvolveSymbolManual()"/>
-                      <button class="mac-btn btn-sm" style="padding:3px 10px" @click="addEvolveSymbolManual()">添加</button>
-                    </div>
-                  </div>
-                </Teleport>
-              </div>
-                <div class="mac-label" style="margin-top:9px">训练时间周期</div>
-                <mac-select v-model="evolveConfig.engine_timeframe" :options="evolveTfOptions" style="width:100%"></mac-select>
-                <button class="mac-btn primary" style="width:100%;margin-top:10px;justify-content:center" @click="saveEvolveConfig()"><svg width="13" height="13"><use href="#i-check"/></svg>保存配置（热更新）</button>
-              </div>
-              <div class="evolve-pop-group" v-if="evolvePanelSection==='ai'">
-                <div class="mac-label" style="display:flex;align-items:center;gap:6px">AI 参数中心
-                  <span style="font-weight:400;color:var(--muted);font-size:var(--fs-caption)">按系统分组 · ★=已实测推荐值 · 核心=默认展开项 · <svg width="11" height="11" style="vertical-align:-1px"><use href="#i-alert"/></svg>=依赖提示</span>
-                </div>
-                <!-- 漏迁告警：纯文字 + 橙色（仓库约定：视图内不得出现文本告警字符） -->
-                <div v-if="aiLegacyKeys.length" class="mac-card" style="margin-top:6px;padding:6px 9px;border:1px solid #f59e0b">
-                  <div style="color:#f59e0b;font-size:var(--fs-caption)">
-                    检测到 {{aiLegacyKeys.length}} 个未迁移的旧参数键（当前被忽略、正在用默认值）：
-                    {{aiLegacyKeys.join(', ')}} —— 请运行 python scripts/migrate_param_names.py
-                  </div>
-                </div>
-                <div v-for="g in aiMeta.groups" :key="g.key" style="margin-top:8px;border:1px solid var(--border);border-radius:8px;overflow:hidden">
-                  <button class="mac-input" style="width:100%;display:flex;align-items:center;gap:6px;border:0;border-radius:0;text-align:left"
-                    :aria-expanded="aiGroupOpen[g.key]?'true':'false'" @click.stop="aiGroupOpen[g.key]=!aiGroupOpen[g.key]">
-                    <span style="flex:1">{{g.icon}} {{g.label}}</span>
-                    <span style="color:var(--muted);font-size:var(--fs-caption)">{{g.params.length}} 项</span>
-                    <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path :d="aiGroupOpen[g.key]?'M18 15l-6-6-6 6':'M6 9l6 6 6-6'"/></svg>
-                  </button>
-                  <div v-if="aiGroupOpen[g.key]" style="padding:6px 9px 9px">
-                    <div v-for="p in g.params" :key="p.key" class="mac-field-row" style="margin-top:6px">
-                      <label class="fr-label" :title="p.desc">
-                        {{p.label}}<span v-if="p.recommended != null" style="color:var(--accent);margin-left:3px" title="已实测推荐值">★</span><span v-if="p.core" style="margin-left:3px;font-weight:400;color:var(--muted);font-size:var(--fs-caption)" title="核心参数（默认展开）">核心</span>
-                      </label>
-                      <div class="fr-ctrl">
-                        <template v-if="p.editable">
-                          <select v-if="p.type==='bool'" v-model="evolveConfig[p.key]" class="mac-input" style="padding:2px 6px">
-                            <option :value="true">开</option><option :value="false">关</option>
-                          </select>
-                          <input v-else-if="p.type==='int'||p.type==='float'" v-model.number="evolveConfig[p.key]" class="mac-input"
-                            type="number" :step="p.type==='float'?0.01:1" :min="p.min" :max="p.max"/>
-                          <input v-else-if="p.type==='list'" v-model="evolveConfig[p.key]" class="mac-input" type="text" placeholder="逗号分隔"/>
-                          <input v-else v-model="evolveConfig[p.key]" class="mac-input" type="text"/>
-                        </template>
-                        <span v-else style="color:var(--muted);font-size:var(--fs-caption)" title="改 config/config.yaml 后重启生效">仅配置文件</span>
-                      </div>
-                      <!-- 推荐值行 + 一键采用：★ 的语义 = 已实测推荐值（图例一致）。
-                           recommended 可以是 false（如 strategy_drl_enabled），故用 != null 判定。
-                           行内元素跨两列（grid-column:1 / -1）：标签列上限 120px + nowrap/ellipsis，
-                           写在标签里会被截断，等于又看不见。 -->
-                      <div v-if="p.recommended != null" style="grid-column:1 / -1;margin-top:3px;font-size:var(--fs-caption);display:flex;align-items:center;gap:6px;color:var(--muted)">
-                        <span>推荐 <b style="color:var(--accent)">{{p.recommended === false ? '关' : p.recommended === true ? '开' : p.recommended}}</b></span>
-                        <button v-if="p.editable" class="mac-btn btn-sm" style="padding:1px 8px;font-size:var(--fs-caption)" title="把已实测推荐值填入输入框（保存后生效）" @click="useRecommended(p)">采用推荐值</button>
-                      </div>
-                      <div style="grid-column:1 / -1;margin-top:3px;color:var(--muted);font-size:var(--fs-caption)">{{p.desc}}</div>
-                      <div v-if="p.depends" style="grid-column:1 / -1;margin-top:4px;color:#f59e0b;font-size:var(--fs-caption)"><svg width="11" height="11" style="vertical-align:-1px;margin-right:3px"><use href="#i-alert"/></svg>{{p.depends}}</div>
-                      <div v-if="p.recommended_note" style="grid-column:1 / -1;margin-top:2px;color:var(--muted);font-size:var(--fs-caption)">{{p.recommended_note}}</div>
-                    </div>
-                  </div>
-                </div>
-                <button class="mac-btn primary" style="width:100%;margin-top:10px;justify-content:center" @click="saveAiParams()"><svg width="13" height="13"><use href="#i-check"/></svg>保存 AI 参数（热更新）</button>
-              </div>
-              <div class="evolve-pop-group" v-if="evolvePanelSection==='trigger'">
-                <div class="mac-label">手动触发训练</div>
-                <div class="evolve-trigger-stack">
-                  <button class="mac-btn cyan" @click="triggerFactorMiner()" :disabled="!evolveStatus.running || !evolveStatus.engine_enabled || evolveStatus.factor_miner?.active"><svg width="13" height="13"><use href="#i-dna"/></svg>{{evolveStatus.factor_miner?.active ? '因子挖掘中…' : '立即因子挖掘'}}</button>
-                  <button class="mac-btn purple" @click="triggerStrategyDrl()" :disabled="!evolveStatus.running || !evolveStatus.engine_enabled || evolveStatus.strategy_drl?.active"><svg width="13" height="13"><use href="#i-brain"/></svg>{{evolveStatus.strategy_drl?.active ? '策略训练中…' : '立即策略训练'}}</button>
-                </div>
-              </div>
-              <div class="evolve-pop-group evolve-pop-anchor" v-if="evolvePanelSection==='anchor' && evolveAnchorIssues.length" :style="{borderColor: evolveAnchorLocked ? 'rgba(245,71,94,.45)' : 'rgba(245,158,10,.3)'}">
-                <div class="mac-label">回退基线（锚点）</div>
-          <div v-for="a in evolveAnchorIssues" :key="a.model" class="evolve-anchor-item"><div class="flex items-center gap-2"><span class="pill" :class="a.tone">{{a.tag}}</span><strong class="text-[length:var(--fs-caption)]">{{a.label}}</strong></div><div class="text-[length:var(--fs-caption)] text-slate-500">fitness={{a.fitness}} · 来源 {{a.source}} · 未接受 {{a.streak}}/{{a.stallRounds}} 轮</div><div class="text-[length:var(--fs-caption)]" style="color:var(--muted)">{{a.reason}}</div><button v-if="a.resettable" class="mac-btn text-[length:var(--fs-caption)] btn-sm" style="padding:3px 10px" @click="resetEvolveAnchor(a.model)">重置锚点</button></div>
-              </div>
-              </se</div>    <!-- KPI 磁贴（状态光晕）：模型类磁贴点按切换曲线模型，锚点磁贴点按开浮层 -->
-      <div class="evolve-kpis" v-if="evolvePanelSection==='overview'">
-        <button v-for="t in evolveKpiTiles" :key="t.key" type="button" class="evolve-kpi"
-          :class="[t.glow!=='plain' ? 'on-'+t.glow : '', (t.model || t.anchor) ? 'clickable' : '']"
-          @click="kpiTileClick(t, $event)"
-          :title="t.model ? ('切换曲线到'+t.label) : (t.anchor ? '打开配置/触发查看锚点详情' : '')">
-          <span class="evolve-kpi-lab"><i v-if="t.dot" class="evolve-kpi-dot" :class="t.dot"></i>{{t.label}}</span>
-          <span class="evolve-kpi-val" :class="t.valueCls">{{t.value}}</span>
-          <span class="evolve-kpi-sub">{{t.sub}}</span>
-        </button>
-      </div>
-      <!-- 运行状态窗口已移除（2026-09-19）：健康度信息由上下文条承担，
-           高频控制（暂停/恢复、启用）移入页头操作区，避免同一屏出现两套状态与两组按钮。
-           「立即训练」入口已并入页头「配置 / 触发」浮层（2026-09-27）。 -->
 
-      <!-- 训练轮次曲线：红点为拦截/回退轮次 -->
-      <div class="mac-window evolve-main-curve" v-if="evolvePanelSection==='overview'">
+      <!-- 训练标的 + 周期：本页唯一可编辑处 -->
+      <div class="mac-window evolve-config-bar">
         <div class="mac-titlebar">
-          
+          <span class="mac-title"><svg><use href="#i-coins"/></svg>训练标的与周期</span>
+        </div>
+        <div class="mac-body">
+          <div class="mac-label">训练标的池（可多选）</div>
+          <div class="menu-drop" :class="{open: formDrop==='evolveSymbols'}" style="width:100%">
+            <button class="mac-input" style="width:100%;display:flex;align-items:center;gap:6px" :data-form-key="'evolveSymbols'"
+              :aria-expanded="formDrop==='evolveSymbols'?'true':'false'" aria-haspopup="true"
+              @click.stop="toggleFormDrop('evolveSymbols', $event)">
+              <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left">{{evolveSymbolsLabel}}</span>
+              <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" style="flex:none"><path d="M6 9l6 6 6-6"/></svg>
+            </button>
+            <Teleport to="body">
+              <div v-if="formDrop==='evolveSymbols'" ref="formDropMenu" class="menu-sub evolve-symbols-pop" :style="formDropStyle" @click.stop style="min-width:280px;overflow-y:auto">
+                <div class="text-[length:var(--fs-caption)] font-semibold px-2 pt-1 pb-1" style="color:var(--muted)">可选品种（点击勾选/取消）</div>
+                <span v-for="s in evolveSymbolOptions" :key="s" class="menu-item sub"
+                  :class="(normSymbols(evolveConfig.engine_symbols)).includes(s)?'active':''"
+                  @click="toggleEvolveSymbol(s)" style="padding:5px 12px;justify-content:space-between">
+                  {{s}}<svg v-if="normSymbols(evolveConfig.engine_symbols).includes(s)" width="11" height="11"><use href="#i-check"/></svg>
+                </span>
+                <div class="flex gap-1 mt-1" style="border-top:1px solid var(--border);padding:6px 8px 4px">
+                  <input v-model="evolveSymbolManual" class="mac-input" style="flex:1;min-width:0;padding:4px 8px" placeholder="输入其他交易对（如 DOGE/USDT）"
+                    @keydown.enter.prevent="addEvolveSymbolManual()"/>
+                  <button class="mac-btn btn-sm" style="padding:3px 10px" @click="addEvolveSymbolManual()">添加</button>
+                </div>
+              </div>
+            </Teleport>
+          </div>
+          <div class="mac-label" style="margin-top:9px">训练时间周期</div>
+          <mac-select v-model="evolveConfig.engine_timeframe" :options="evolveTfOptions" style="width:100%"></mac-select>
+          <button class="mac-btn primary" style="width:100%;margin-top:10px;justify-content:center" @click="saveEvolveConfig()"><svg width="13" height="13"><use href="#i-check"/></svg>保存配置（热更新）</button>
+        </div>
+      </div>
+
+      <!-- 训练轮次曲线（固定因子挖掘）：红点为拦截/回退轮次 -->
+      <div class="mac-window evolve-main-curve">
+        <div class="mac-titlebar">
           <span class="mac-title"><svg><use href="#i-chart"/></svg>训练轮次曲线</span>
         </div>
         <div class="mac-body">
-            <div class="evolve-curve-tabs">
-              <div class="mac-seg">
-                <button class="mac-seg-btn" :class="evolveCurveModel==='factor_miner'?'active':''" @click="setEvolveCurveModel('factor_miner')">因子挖掘</button>
-                <button class="mac-seg-btn" :class="evolveCurveModel==='strategy_drl'?'active':''" @click="setEvolveCurveModel('strategy_drl')">策略 DRL</button>
-              </div>
-              <!-- 2026-10 谱系隔离（用户验收）：DRL 训练文件按谱系隔离（DRL_<品种>_<周期>_<指纹>），
-                   版本/曲线显示跟随到谱系。此处切换查看任意谱系（含被删除后重建/历史配置）；
-                   「当前谱系」回到实时跟随。下拉与页头浮层同款定位/关闭语义（点外部收起由
-                   onDocClick 统一处理——菜单项带 .evolve-panel 类名豁免）。 -->
-              <div class="mac-seg evolve-panel" style="position:relative">
-                <button class="mac-seg-btn" :class="String(evolveCurveModel).startsWith('DRL_')?'active':''"
-                        @click="toggleEvolveLineageMenu($event)" aria-haspopup="true" :aria-expanded="evolveLineageOpen?'true':'false'">
-                  谱系{{ String(evolveCurveModel).startsWith('DRL_') ? '·已切换' : '' }}<svg width="10" height="10" style="margin-left:4px;vertical-align:-1px"><use href="#i-list"/></svg>
-                </button>
-                <div v-if="evolveLineageOpen" class="menu-sub evolve-panel-pop" style="position:fixed;z-index:96"
-                     :style="evolveLineageStyle" @click.stop>
-                  <div class="evolve-pop-head"><span>训练谱系（DRL_<品种>_<周期>_<指纹>）</span><span style="flex:1"></span>
-                    <button class="mac-btn btn-sm" style="padding:2px 9px" @click="evolveLineageOpen=false">收起</button></div>
-                  <div class="evolve-pop-group">
-                    <button class="mac-btn" style="width:100%;text-align:left;padding:6px 10px"
-                            :class="evolveCurveModel==='strategy_drl'?'evolve-accent':''"
-                            @click="setEvolveLineage('strategy_drl')">
-                      当前配置谱系（实时跟随）
-                    </button>
-                    <div v-for="L in evolveLineages" :key="L.name"
-                         class="flex items-center gap-2" style="padding:6px 10px;cursor:pointer;border-top:1px solid var(--border)"
-                         @click="setEvolveLineage(L.name)">
-                      <span class="font-mono text-[length:var(--fs-caption)]" :style="{color:L.active?'var(--accent)':'inherit'}">{{L.name}}</span>
-                      <span v-if="L.alt" class="pill" style="background:rgba(245,158,10,.15);color:#F59E0A">挑战者</span>
-                      <span class="ml-auto text-[length:var(--fs-caption)] text-slate-500">v{{L.best_version}} · {{L.rounds}}轮</span>
-                    </div>
-                    <div v-if="!evolveLineages.length" class="text-[length:var(--fs-caption)] text-slate-500" style="padding:6px 10px">
-                      暂无历史谱系——切换品种/周期/训练配置后自动创建新谱系文件
-                    </div>
-                  </div>
-                </div>
-              </div>
-              <!-- 快捷范围：默认已是全量，这里给"快速回到最近一段"的入口 -->
-              <div class="mac-seg">
-                <button class="mac-seg-btn" @click="setEvolveRange(null)">全部</button>
-                <button class="mac-seg-btn" @click="setEvolveRange(120)">最近 120</button>
-                <button class="mac-seg-btn" @click="setEvolveRange(50)">最近 50</button>
-              </div>
+          <!-- 快捷范围：默认已是全量，这里给"快速回到最近一段"的入口（曲线固定因子挖掘，无模型切换） -->
+          <div class="evolve-curve-tabs">
+            <div class="mac-seg">
+              <button class="mac-seg-btn" @click="setEvolveRange(null)">全部</button>
+              <button class="mac-seg-btn" @click="setEvolveRange(120)">最近 120</button>
+              <button class="mac-seg-btn" @click="setEvolveRange(50)">最近 50</button>
             </div>
+          </div>
           <div class="evolve-curve-stats"><span>{{evolveCurveStat}}</span></div>
           <div class="relative evolve-chart-wrap" style="height:260px">
             <div id="evolveCurveChart" v-if="evolveCurveHasData" style="height:260px"></div>
-            <div v-else class="flex items-center justify-center text-[length:var(--fs-footnote)] text-slate-500" style="height:260px;border:1px dashed var(--border2);border-radius:var(--r-md)">{{evolveRoundsErr ? '训练轮次加载失败，请稍后重试' : '暂无训练轮次记录——点击「立即因子挖掘 / 立即策略训练」运行一轮后在此绘制曲线'}}</div>
+            <div v-else class="flex items-center justify-center text-[length:var(--fs-footnote)] text-slate-500" style="height:260px;border:1px dashed var(--border2);border-radius:var(--r-md)">{{evolveRoundsErr ? '训练轮次加载失败，请稍后重试' : '暂无训练轮次记录——因子挖掘引擎跑完一轮后在此绘制曲线'}}</div>
           </div>
           <div class="evolve-curve-foot">
             <span><i class="evolve-legend-dot blue"></i>fitness（每轮训练目标）</span>
             <span><i class="evolve-legend-dot red"></i>拦截 / 回退轮次</span>
-            <span><i class="evolve-legend-dot orange"></i>挑战者未晋升（下带）</span>
-            <span><i class="evolve-legend-dash orange"></i>挑战者轮 fitness（虚线）</span>
-            <span class="evolve-legend-note">下带 = 挑战者未晋升（挑战者条带内）</span>
             <span v-if="evolveCurveNote">{{evolveCurveNote}}</span>
           </div>
         </div>
       </div>
-
-      <!-- 模型状态：各卡由 EVOLVE_MODELS 配置驱动（见脚本区） -->
-      <div class="mac-window evolve-main-models" v-if="evolvePanelSection==='overview'">
-        <div class="mac-titlebar">
-          
-          <span class="mac-title"><svg><use href="#i-dna"/></svg>模型状态</span>
-        </div>
-        <div class="mac-body">
-          <div class="lab">模型状态 · 部署与成果</div>
-          <!-- 模型状态卡：结构完全一致，此前是逐份复制粘贴（约 140 行/卡），
-               改一处要改多处且极易漏。现抽成配置数组 + v-for 单模板（约 60 行）。
-               各模型独有字段（候选/部署、跨标 OOS、锚点不一致、子策略）用 v-if 保留，
-               数据里没有这些字段的模型自然不渲染，功能零丢失。 -->
-          <div class="evolve-model-grid">
-          <div v-for="m in EVOLVE_MODELS" :key="m.key" class="mac-card mb-3 evolve-model-card"
-            :class="m.key===evolveAccentModel ? 'evolve-accent' : ''"
-            :style="{borderColor: m.key===evolveAccentModel ? 'rgba(125,59,237,.5)' : m.border}">
-            <div class="flex items-center gap-2 mb-2 evolve-model-head">
-              <span class="text-[length:var(--fs-footnote)] font-semibold"><svg width="14" height="14" :style="{color:m.color,verticalAlign:'-2px',marginRight:'3px'}"><use :href="m.icon"/></svg>{{m.name}} <span class="pill" :style="{background:m.pillBg,color:m.pillColor,marginLeft:'2px'}">PPO</span></span>
-              <span v-if="evolveModel(m.key).symbol" class="text-[length:var(--fs-caption)] px-2 py-0.5 rounded" :style="{background:m.chipBg,color:m.chipColor}">{{evolveModel(m.key).symbol}}</span>
-              <!-- 2026-10 谱系隔离：显示当前训练谱系（统一命名 DRL_品种_周期_指纹）——
-                   用户据此确认"当前在用哪份训练文件"，与策略列表里的策略名一致 -->
-              <span v-if="m.key==='strategy_drl' && evolveModel(m.key).lineage_name" class="text-[length:var(--fs-caption)] font-mono text-slate-500" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" :title="'当前训练谱系（训练文件名）：'+evolveModel(m.key).lineage_name">{{evolveModel(m.key).lineage_name}}</span>
-              <span class="text-[length:var(--fs-caption)] text-slate-500">上次训练：{{evolveModel(m.key).last_run ? fmtTs(evolveModel(m.key).last_run * 1000) : '尚未运行'}}</span>
-              <span class="ml-auto text-[length:var(--fs-caption)] font-mono">{{evolveModel(m.key).episode||0}} 轮</span>
-            </div>
-            <div class="flex items-center gap-3 evolve-fitness">
-              <span class="text-[length:var(--fs-caption)]">{{m.fitnessLabel}}</span>
-              <span class="text-[length:var(--fs-body)] font-semibold" :class="(evolveModel(m.key).fitness||0)>=0?'pos':'neg'">
-                {{evolveModel(m.key).fitness?.toFixed(5) || '-'}}
-              </span>
-              <button class="mac-btn text-[length:var(--fs-caption)] ml-auto btn-sm" @click="showEvolveVersions(m.key)" style="padding:3px 10px">查看版本</button>
-            </div>
-            <!-- 策略 DRL 独有：候选 / 部署 / 上轮结论 / 热加载 -->
-            <div v-if="evolveModel(m.key).candidate_fitness!=null || evolveModel(m.key).deployed_fitness!=null || evolveModel(m.key).last_outcome" class="text-[length:var(--fs-caption)] mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-slate-400">
-              <span v-if="evolveModel(m.key).candidate_fitness!=null">候选 <span class="font-mono" :class="(evolveModel(m.key).candidate_fitness||0)>=0?'pos':'neg'">{{evolveModel(m.key).candidate_fitness.toFixed(5)}}</span></span>
-              <span v-if="evolveModel(m.key).deployed_fitness!=null">部署 <span class="font-mono" :class="(evolveModel(m.key).deployed_fitness||0)>=0?'pos':'neg'">{{evolveModel(m.key).deployed_fitness.toFixed(5)}}</span><span v-if="evolveModel(m.key).deployed_version" class="font-mono"> · v{{evolveModel(m.key).deployed_version}}<span v-if="evolveModel(m.key).deployed_source==='demo'"> (demo)</span></span></span>
-              <span v-if="evolveModel(m.key).last_outcome" class="pill" :class="evolveModel(m.key).last_outcome==='accepted'?'green':(evolveModel(m.key).last_outcome==='failed'?'red':'orange')" style="">{{evolveModel(m.key).last_outcome}}</span>
-              <span v-if="evolveModel(m.key).runtime_reload && evolveModel(m.key).runtime_reload!=='skipped'">热加载 {{evolveModel(m.key).runtime_reload}}</span>
-            </div>
-            <div v-if="evolveModel(m.key).anchor_mismatch" class="text-[length:var(--fs-caption)] text-slate-500 mt-1 flex items-center gap-1">
-              <svg width="12" height="12" style="flex:none"><use href="#i-alert"/></svg>锚点口径不一致，跳过对比：{{evolveModel(m.key).anchor_mismatch}}
-            </div>
-            <div v-if="evolveModel(m.key).last_error" class="text-[length:var(--fs-caption)] text-orange-400 mt-1 flex items-center gap-1">
-              <svg width="12" height="12" style="flex:none"><use href="#i-alert"/></svg>{{evolveModel(m.key).last_error}}
-            </div>
-            <div v-if="evolveModel(m.key).oos_rejected" class="text-[length:var(--fs-caption)] text-orange-400 mt-1 flex items-center gap-1">
-              <svg width="12" height="12" style="flex:none"><use href="#i-alert"/></svg>{{m.rejectedLabel}}{{evolveModel(m.key).oos_rejected}}
-            </div>
-            <div v-if="evolveModel(m.key).cross_oos" class="text-[length:var(--fs-caption)] mt-1" :class="(evolveModel(m.key).cross_oos.ret||0)>=0?'text-slate-500':'text-orange-400'">
-              跨标OOS：{{evolveModel(m.key).cross_oos.symbol}} 收益 {{evolveModel(m.key).cross_oos.ret?.toFixed(4)}} (仓位 {{evolveModel(m.key).cross_oos.position_ratio?.toFixed(3)||'-'}})
-            </div>
-            <div v-if="evolveModel(m.key).next_run" class="text-[length:var(--fs-caption)] text-slate-500 mt-1">
-              下次训练：{{fmtTs(evolveModel(m.key).next_run * 1000)}}
-            </div>
-            <!-- 因子挖掘独有：进化组合因子部署状态（Task 5） -->
-            <div v-if="m.key==='factor_miner'" class="mt-1 grid gap-1 text-[length:var(--fs-caption)] text-slate-400">
-              <!-- 错误横幅独立展示：空权重/部署异常/回测失败时与「已部署」并存，不被后者隐藏（Task 3 修复轮结论） -->
-              <div v-if="evolveModel(m.key).combo_deploy_error || evolveModel(m.key).combo_backtest_error" class="evolve-model-warning">
-                <svg width="11" height="11" style="flex:none;margin-top:2px"><use href="#i-alert"/></svg>
-                <span>{{evolveModel(m.key).combo_deploy_error || evolveModel(m.key).combo_backtest_error}}</span>
-              </div>
-              <div v-if="evolveModel(m.key).combo_strategy" class="flex items-center gap-2 flex-wrap">
-                <span class="pill" style="background:rgba(13,204,130,.15);color:#0DCC82">已部署</span>
-                <span class="font-mono">{{evolveModel(m.key).combo_strategy}} {{evolveModel(m.key).combo_version}}</span>
-                <span v-if="evolveModel(m.key).combo_deployed_at">{{fmtTs(evolveModel(m.key).combo_deployed_at*1000)}}</span>
-              </div>
-              <div v-else-if="!evolveModel(m.key).combo_deploy_error" class="text-slate-500">尚未部署 · OOS 安检通过后自动部署</div>
-              <div v-if="evolveModel(m.key).combo_backtest" class="flex items-center gap-x-3 gap-y-0.5 flex-wrap">
-                <span>回测收益 <span class="font-mono" :class="(evolveModel(m.key).combo_backtest.total_ret||0)>=0?'up':'down'">{{((evolveModel(m.key).combo_backtest.total_ret||0)*100).toFixed(2)}}%</span></span>
-                <span>回撤 <span class="font-mono">{{((evolveModel(m.key).combo_backtest.max_drawdown||0)*100).toFixed(2)}}%</span></span>
-                <span>夏普 <span class="font-mono">{{(evolveModel(m.key).combo_backtest.sharpe||0).toFixed(2)}}</span></span>
-                <span>交易 {{evolveModel(m.key).combo_backtest.trades||0}} 笔</span>
-              </div>
-              <!-- 第3项完善：组合因子近期 IC 健康度（每训练轮刷新；decayed=信号弱化） -->
-              <div v-if="evolveModel(m.key).combo_health" class="flex items-center gap-x-3 gap-y-0.5 flex-wrap">
-                <span>组合IC <span class="font-mono" :class="(evolveModel(m.key).combo_health.combo_ic||0)>=0?'up':'down'">{{evolveModel(m.key).combo_health.combo_ic!=null?evolveModel(m.key).combo_health.combo_ic.toFixed(4):'-'}}</span></span>
-                <span v-if="evolveModel(m.key).combo_health.decayed" class="pill" style="background:rgba(245,158,10,.15);color:#F59E0A">信号弱化</span>
-              </div>
-              <div class="flex items-center gap-2 mt-1">
-                <button class="mac-btn text-[length:var(--fs-caption)] btn-sm" style="padding:3px 10px"
-                        @click="deployEvolveFactor(evolveModel(m.key).symbol)"
-                        :disabled="!evolveModel(m.key).symbol">部署为因子策略</button>
-                <button v-if="evolveModel(m.key).combo_strategy" class="mac-btn text-[length:var(--fs-caption)] btn-sm" style="padding:3px 10px"
-                        @click="goEvolveComboBacktest(evolveModel(m.key).combo_strategy)">去回测</button>
-              </div>
-            </div>
-          </div>
-          </div>
-        </div>
-      </div>
-      <!-- 版本列表弹层：原先插在模型卡内部，展开瞬间卡片高度翻倍、下方内容整体下跳。
-           改为独立弹层后零布局跳动；且某模型暂无版本时也能给出空态，而不是点了没反应。 -->
-      <transition name="fade">
-        <div v-if="evolveVersionsOpen" class="ui-overlay" style="background:rgba(0,0,0,.7);backdrop-filter:blur(10px) saturate(120%)" @click.self="closeEvolveVersions()">
-          <div class="mac-window" style="width:min(680px,92vw);max-height:80vh;display:flex;flex-direction:column">
-            <div class="mac-titlebar">
-              
-              <span class="mac-title"><svg><use href="#i-list"/></svg>{{evolveVersionTitle}}</span>
-              <button class="mac-btn text-[length:var(--fs-caption)] ml-auto btn-sm" @click="closeEvolveVersions()" style="padding:3px 10px">关闭</button>
-            </div>
-            <div class="mac-body" style="overflow:auto">
-              <template v-if="evolveVersions.length">
-                <table class="w-full">
-                  <thead><tr class="text-slate-500"><th class="text-left">版本</th><th class="num">fitness</th><th class="text-left">时间</th><th class="text-left">操作</th></tr></thead>
-                  <tbody>
-                    <tr v-for="v in evolveVersions" :key="v.version">
-                      <td>v{{v.version}} <span v-if="v.version===evolveBestVersion" class="pill green">最佳</span></td>
-                      <td class="font-mono num">{{v.meta?.fitness?.toFixed(5)||'-'}}</td>
-                      <td class="text-slate-500">{{v.timestamp ? fmtTs(v.timestamp * 1000) : '-'}}</td>
-                      <td>
-                        <button class="mac-btn text-[length:var(--fs-caption)] btn-sm" @click="evolveRollback(evolveVersionName, v.version)" style="padding:1px 6px" :disabled="v.version===evolveBestVersion">回退</button>
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
-              </template>
-              <div v-else class="empty-state"><span class="e-ico"><svg><use href="#i-inbox"/></svg></span><span class="e-txt">该模型暂无可回退版本</span></div>
-            </div>
-          </div>
-        </div>
-      </transition>
-
-      <!-- 手动 DRL 实验台：从裸卡提升为独立玻璃窗，与「持续进化引擎」同级。
-           此前 270 行内容以 mac-card 形式游离于窗口体系之外，视觉上像"贴在页面上的补丁"。 -->
-      <div class="mac-window evolve-lab" v-if="evolvePanelSection==='overview'">
-        <div class="mac-titlebar">
-          
-          <span class="mac-title"><svg><use href="#i-dna"/></svg>手动 DRL 实验台</span>
-          <span class="evolve-lab-modes">
-            <button type="button" class="pill" :class="drlMode==='factor'?'on':''" @click="drlMode='factor';drlPanelOpen=true">RL 因子挖掘</button>
-            <button type="button" class="pill" :class="drlMode==='strategy'?'on':''" @click="drlMode='strategy';drlPanelOpen=true">策略训练</button>
-            <button type="button" class="pill" :class="drlMode==='models'?'on':''" @click="drlMode='models';drlPanelOpen=true">模型库</button>
-            <button type="button" class="pill" :class="drlMode==='oos'?'on':''" @click="drlMode='oos';drlPanelOpen=true">跨行情 OOS</button>
-          </span>
-          <button class="mac-btn text-[length:var(--fs-caption)] btn-sm" @click="drlPanelOpen=!drlPanelOpen" style="padding:3px 10px">{{drlPanelOpen?'收起':'展开'}}</button>
-        </div>
-        <div v-show="drlPanelOpen">
-        <div class="mac-body">
-          <div class="flex gap-1 mb-4">
-            <button class="mac-seg-btn" :class="drlMode==='factor'?'active':''" @click="drlMode='factor'">RL 因子挖掘</button>
-            <button class="mac-seg-btn" :class="drlMode==='strategy'?'active':''" @click="drlMode='strategy'">自适应策略训练</button>
-            <button class="mac-seg-btn" :class="drlMode==='models'?'active':''" @click="drlMode='models'">已训练模型库</button>
-            <button class="mac-seg-btn" :class="drlMode==='oos'?'active':''" @click="drlMode='oos'">跨行情 OOS</button>
-          </div>
-
-          <!-- 模式一：RL 因子组合挖掘 -->
-          <div v-if="drlMode==='factor'">
-            <div class="fr-group">挖掘参数</div>
-            <div class="fr-grid">
-              <div class="mac-field-row">
-                <label class="fr-label" for="drlMineEpisodes" title="训练轮数">训练轮数</label>
-                <div class="fr-ctrl"><input id="drlMineEpisodes" v-model.number="drlMineCfg.episodes" class="mac-input" type="number" min="5" max="500"/><span class="fr-unit">轮</span></div>
-              </div>
-              <div class="mac-field-row">
-                <label class="fr-label" for="drlMineLimit" title="K 线数量">K 线数量</label>
-                <div class="fr-ctrl"><input id="drlMineLimit" v-model.number="drlMineCfg.limit" class="mac-input" type="number" placeholder="留空用最新"/><span class="fr-unit">根</span></div>
-              </div>
-              <div class="mac-field-row">
-                <label class="fr-label" for="drlMineHorizon" title="预测周期">预测周期</label>
-                <div class="fr-ctrl"><input id="drlMineHorizon" v-model.number="drlMineCfg.horizon" class="mac-input" type="number" min="1" max="30"/><span class="fr-unit">h</span></div>
-              </div>
-              <div class="mac-field-row">
-                <label class="fr-label" for="drlMineIcWindow" title="滚动 IC 窗口">IC 窗口</label>
-                <div class="fr-ctrl"><input id="drlMineIcWindow" v-model.number="drlMineCfg.ic_window" class="mac-input" type="number" min="30" max="500"/><span class="fr-unit">根</span></div>
-              </div>
-            </div>
-            <div class="fr-group">因子筛选</div>
-            <div class="fr-grid">
-              <div class="mac-field-row">
-                <label class="fr-label" for="drlMineMaxSteps" title="最多选因子数">最多因子数</label>
-                <div class="fr-ctrl"><input id="drlMineMaxSteps" v-model.number="drlMineCfg.max_steps" class="mac-input" type="number" min="1" max="12"/><span class="fr-unit">个</span></div>
-              </div>
-              <div class="mac-field-row">
-                <label class="fr-label" for="drlMineCorrThreshold" title="冗余相关阈值：高于此相关系数的因子视为冗余，会被剔除">冗余阈值</label>
-                <div class="fr-ctrl"><input id="drlMineCorrThreshold" v-model.number="drlMineCfg.corr_threshold" class="mac-input" type="number" step="0.05" min="0.5" max="1" title="高于此相关系数的因子视为冗余，会被剔除"/></div>
-              </div>
-              <div class="mac-field-row fr-span">
-                <label class="fr-label" for="drlMineAutoRegister" title="OOS 达标自动注册">自动注册</label>
-                <div class="fr-ctrl">
-                  <div id="drlMineAutoRegister" class="mac-toggle" role="switch" aria-label="OOS 达标自动注册" :aria-checked="drlMineCfg.auto_register?true:false" tabindex="0" :class="drlMineCfg.auto_register?'on':''" @click="drlMineCfg.auto_register=!drlMineCfg.auto_register" @keydown.enter.prevent="drlMineCfg.auto_register=!drlMineCfg.auto_register" @keydown.space.prevent="drlMineCfg.auto_register=!drlMineCfg.auto_register"></div>
-                </div>
-              </div>
-            </div>
-            <div class="flex gap-2" style="padding:10px 0 4px">
-              <button class="mac-btn primary" @click="mineFactorByRl()" :disabled="drlMineLoading">{{drlMineLoading?'挖掘中…':'开始因子挖掘'}}</button>
-            </div>
-            <div v-if="drlMineLoading" class="text-[length:var(--fs-caption)] text-slate-400 mb-3">RL 正在因子池上试错学习（约数秒~1分钟）…</div>
-            <div v-if="drlMineResult" class="mac-card mb-4" :style="{borderColor: drlMineResult.report?.valid?'rgba(13,204,130,.4)':'rgba(245,158,10,.4)'}">
-              <div class="flex items-center gap-2 flex-wrap">
-                <span class="text-[length:var(--fs-footnote)] font-semibold"><svg width="14" height="14" style="color:var(--green);vertical-align:-2px;margin-right:3px"><use href="#i-check"/></svg>挖掘完成</span>
-                <span class="pill" :class="drlMineResult.report?.valid?'green':'orange'">
-                  OOS {{drlMineResult.report?.valid?'达标 ✓':'未达标'}}</span>
-                <span class="pill blue">选中 {{(drlMineResult.selected_factors||[]).length}} 个因子</span>
-                <span v-if="drlMineResult.registered" class="pill green">已注册因子库</span>
-                <span class="text-[length:var(--fs-caption)] text-slate-500">{{drlMineResult.meta?.elapsed_sec}}s</span>
-              </div>
-              <div v-if="drlMineResult.report?.reason" class="text-[length:var(--fs-caption)] text-orange-400 mt-1.5 flex items-center gap-1"><svg width="12" height="12" style="flex:none"><use href="#i-alert"/></svg>{{drlMineResult.report.reason}}</div>
-              <div class="mt-3 text-[length:var(--fs-caption)]">
-                <div class="mac-label mb-1">选中因子组合（IC 加权，负权重=反向暴露）</div>
-                <div class="flex flex-wrap gap-1.5">
-                  <span v-for="(w,k) in drlMineResult.weights" :key="k"
-                        class="pill" :class="w>=0?'blue':'orange'">{{k}} × {{Number(w).toFixed(3)}}</span>
-                </div>
-              </div>
-              <div class="mt-3 rounded-lg p-3 text-[length:var(--fs-caption)]" :style="{background:'rgba(0,0,0,.25)'}">
-                <div class="grid grid-cols-2 md:grid-cols-4 gap-x-4 gap-y-1 text-slate-300">
-                  <span>OOS RankIC <b :class="(drlMineResult.report?.rank_ic||0)>=0?'up':'down'">{{drlMineResult.report?.rank_ic}}</b></span>
-                  <span>OOS ICIR <b class="text-slate-300">{{drlMineResult.report?.icir}}</b></span>
-                  <span>换手 <b class="text-slate-300">{{drlMineResult.report?.turnover}}</b></span>
-                  <span>Fitness <b class="text-slate-300">{{drlMineResult.report?.fitness}}</b></span>
-                </div>
-              </div>
-              <div class="flex gap-2 mt-3">
-                <button class="mac-btn primary" @click="applyRlCombo()" :disabled="!drlMineResult.report?.valid"><svg width="13" height="13"><use href="#i-play"/></svg>应用此组合为因子策略</button>
-              </div>
-            </div>
-          </div>
-
-          <!-- 模式二：自适应策略训练（执行层） -->
-          <template v-if="drlMode==='strategy'">
-          <div class="fr-group fr-span">训练规模</div>
-          <div class="fr-grid">
-            <div class="mac-field-row">
-              <label class="fr-label" for="drlEpisodes" title="训练轮数">训练轮数</label>
-              <div class="fr-ctrl"><input id="drlEpisodes" v-model.number="drlCfg.episodes" class="mac-input" type="number" min="10" max="500"/><span class="fr-unit">轮</span></div>
-            </div>
-            <div class="mac-field-row">
-              <label class="fr-label" for="drlLimit" title="K 线数量">K 线数量</label>
-              <div class="fr-ctrl"><input id="drlLimit" v-model.number="drlCfg.limit" class="mac-input" type="number" placeholder="留空用最新"/><span class="fr-unit">根</span></div>
-            </div>
-            <div class="mac-field-row">
-              <label class="fr-label" for="drlStartCash" title="起始资金">起始资金</label>
-              <div class="fr-ctrl"><input id="drlStartCash" v-model.number="drlCfg.start_cash" class="mac-input" type="number" min="0"/><span class="fr-unit">USDT</span></div>
-            </div>
-            <div class="mac-field-row">
-              <label class="fr-label" for="drlEarlyStop" title="验证收益连续 N 次无改善则提前停止，0 = 关闭">早停保护</label>
-              <div class="fr-ctrl"><input id="drlEarlyStop" v-model.number="drlCfg.early_stop_patience" class="mac-input" type="number" min="0"/><span class="fr-unit">次</span></div>
-            </div>
-            <div class="mac-field-row">
-              <label class="fr-label" for="drlHidden" title="隐藏层维度（逗号分隔，如 32,32）。超过 [16,16] 的大网络会自动蒸馏成可导出 Pine 的小网络（见下）">网络大小</label>
-              <div class="fr-ctrl"><input id="drlHidden" v-model="drlCfg.hidden_text" class="mac-input" type="text" placeholder="16,16（装得进 Pine）"/></div>
-            </div>
-            <div class="mac-field-row">
-              <label class="fr-label" for="drlBackbone" title="actor 骨干：mlp=展平窗口向量（默认，向后兼容）；gru=GRU 序列编码（把窗口内 K 线建模为时序，学到形态/惯性等跨帧模式，能力更强）。GRU 由系统自动蒸馏成 MLP 小网络供 Pine 导出">网络骨干</label>
-              <div class="fr-ctrl">
-                <select id="drlBackbone" v-model="drlCfg.backbone" class="mac-input" style="padding:4px 8px">
-                  <option value="mlp">MLP（默认）</option>
-                  <option value="gru">GRU 时序</option>
-                </select>
-                <span class="fr-unit" v-if="drlCfg.backbone==='gru'">隐层 <input v-model.number="drlCfg.gru_hidden" class="mac-input" type="number" min="4" max="256" style="width:56px;padding:2px 6px"/></span>
-              </div>
-            </div>
-          </div>
-
-          <div class="fr-group fr-span">蒸馏导出<span class="drl-multi-badge" v-if="drlCfg.distill" title="大网络自动蒸馏成可导出 Pine 的小网络：能力与导出两全">已启用</span></div>
-          <div class="fr-grid">
-            <div class="mac-field-row">
-              <label class="fr-label" for="drlDistill" title="大网络（如 [64,64]）装不进 Pine 时自动蒸馏出 [16,16] 小网络用于 TradingView 导出；软件内实盘仍用大网络。关闭则大网络只能软件内运行">蒸馏导出</label>
-              <div class="fr-ctrl">
-                <div id="drlDistill" class="mac-toggle" role="switch" aria-label="DRL 蒸馏导出" :aria-checked="drlCfg.distill?true:false" tabindex="0" :class="drlCfg.distill?'on':''" @click="drlCfg.distill=!drlCfg.distill" @keydown.enter.prevent="drlCfg.distill=!drlCfg.distill" @keydown.space.prevent="drlCfg.distill=!drlCfg.distill"></div>
-                <span class="text-[length:var(--fs-caption)]" :class="drlCfg.distill?'pos':'text-slate-500'">{{drlCfg.distill?'已启用':'已关闭'}}</span>
-              </div>
-            </div>
-          </div>
-
-          <div class="fr-group fr-span">多标的混合训练<span class="drl-multi-badge" v-if="drlCfg.extra_symbols.length" title="经验广度：每个 episode 随机选额外标的×随机时间窗切片，网络共享">已启用</span></div>
-          <div class="fr-grid">
-            <div class="mac-field-row fr-span">
-              <label class="fr-label" for="drlExtraSymbols" title="逗号分隔的额外标的名（如 ETH/USDT,SOL/USDT）。训练时随机采样它们的行情作为额外经验，val/OOS/部署仍以主标为准">额外标的</label>
-              <div class="fr-ctrl"><input id="drlExtraSymbols" v-model="drlCfg.extra_symbols_text" class="mac-input" type="text" placeholder="ETH/USDT, SOL/USDT（留空=单标的训练）"/></div>
-            </div>
-            <div class="mac-field-row">
-              <label class="fr-label" for="drlExtraMix" title="每条轨迹来自额外标的的概率，0=只用主标的 1=只用额外标的">混合比例</label>
-              <div class="fr-ctrl"><input id="drlExtraMix" v-model.number="drlCfg.extra_mix_ratio" class="mac-input" type="number" min="0" max="1" step="0.1"/></div>
-            </div>
-          </div>
-
-          <div class="fr-group fr-span">课程学习<span class="drl-multi-badge" v-if="drlCfg.curriculum" title="先易后难：早期只采低波动段，随进度放开高波动段">已启用</span></div>
-          <div class="fr-grid">
-            <div class="mac-field-row">
-              <label class="fr-label" for="drlCurriculum" title="训练早期只从低难度（低波动/趋势清晰）窗口采样，随进度逐步放开高波动段——先学何时持仓，再学何时降仓">课程学习</label>
-              <div class="fr-ctrl">
-                <div id="drlCurriculum" class="mac-toggle" role="switch" aria-label="DRL 课程学习" :aria-checked="drlCfg.curriculum?true:false" tabindex="0" :class="drlCfg.curriculum?'on':''" @click="drlCfg.curriculum=!drlCfg.curriculum" @keydown.enter.prevent="drlCfg.curriculum=!drlCfg.curriculum" @keydown.space.prevent="drlCfg.curriculum=!drlCfg.curriculum"></div>
-                <span class="text-[length:var(--fs-caption)]" :class="drlCfg.curriculum?'pos':'text-slate-500'">{{drlCfg.curriculum?'已启用':'已关闭'}}</span>
-              </div>
-            </div>
-            <div class="mac-field-row" :class="{'fr-hidden':!drlCfg.curriculum}">
-              <label class="fr-label" for="drlCurrStart" title="课程起始难度分位：0=只采最易窗口（最保守），1=不限制">起始难度</label>
-              <div class="fr-ctrl"><input id="drlCurrStart" v-model.number="drlCfg.curriculum_start" class="mac-input" type="number" min="0" max="1" step="0.05"/><span class="fr-unit">分位</span></div>
-            </div>
-          </div>
-
-          <div class="fr-group fr-span">奖励塑形</div>
-          <div class="fr-grid">
-            <div class="mac-field-row">
-              <label class="fr-label" for="drlVolPenalty" title="波动率风险惩罚">波动率惩罚</label>
-              <div class="fr-ctrl"><input id="drlVolPenalty" v-model.number="drlCfg.vol_penalty" class="mac-input" type="number" step="5"/></div>
-            </div>
-            <div class="mac-field-row">
-              <label class="fr-label" for="drlEntropyCoef" title="熵正则（探索）">熵正则</label>
-              <div class="fr-ctrl"><input id="drlEntropyCoef" v-model.number="drlCfg.entropy_coef" class="mac-input" type="number" step="0.01"/></div>
-            </div>
-            <div class="mac-field-row">
-              <label class="fr-label" for="drlDdPenalty" title="回撤惩罚">回撤惩罚</label>
-              <div class="fr-ctrl"><input id="drlDdPenalty" v-model.number="drlCfg.reward_dd_penalty" class="mac-input" type="number" step="0.1"/></div>
-            </div>
-            <div class="mac-field-row">
-              <label class="fr-label" for="drlLosingPenalty" title="连亏惩罚">连亏惩罚</label>
-              <div class="fr-ctrl"><input id="drlLosingPenalty" v-model.number="drlCfg.reward_losing_penalty" class="mac-input" type="number" step="0.1"/></div>
-            </div>
-            <div class="mac-field-row">
-              <label class="fr-label" for="drlTrendAlign" title="趋势一致奖励">趋势奖励</label>
-              <div class="fr-ctrl"><input id="drlTrendAlign" v-model.number="drlCfg.reward_trend_align" class="mac-input" type="number" step="0.1"/></div>
-            </div>
-            <div class="mac-field-row">
-              <label class="fr-label" for="drlValGapPenalty" title="过拟合衰减：验证集与训练集收益差值的惩罚">过拟合衰减</label>
-              <div class="fr-ctrl"><input id="drlValGapPenalty" v-model.number="drlCfg.reward_val_gap_penalty" class="mac-input" type="number" step="0.1" min="0"/></div>
-            </div>
-          </div>
-
-          <div class="fr-group fr-span">优化器</div>
-          <div class="fr-grid">
-            <div class="mac-field-row">
-              <label class="fr-label" for="drlLrActor" title="Actor 学习率">Actor lr</label>
-              <div class="fr-ctrl"><input id="drlLrActor" v-model.number="drlCfg.lr_actor" class="mac-input" type="number" step="0.001"/></div>
-            </div>
-            <div class="mac-field-row">
-              <label class="fr-label" for="drlLrCritic" title="Critic 学习率">Critic lr</label>
-              <div class="fr-ctrl"><input id="drlLrCritic" v-model.number="drlCfg.lr_critic" class="mac-input" type="number" step="0.001"/></div>
-            </div>
-            <div class="mac-field-row">
-              <label class="fr-label" for="drlGamma" title="折扣因子 γ">折扣因子 γ</label>
-              <div class="fr-ctrl"><input id="drlGamma" v-model.number="drlCfg.gamma" class="mac-input" type="number" step="0.01" min="0" max="1"/></div>
-            </div>
-          </div>
-          <div class="fr-group fr-span">运行环境</div>
-          <div class="fr-grid">
-            <div class="mac-field-row">
-              <label class="fr-label" for="drlGpu" title="使用 GPU 加速训练">GPU 加速</label>
-              <div class="fr-ctrl">
-                <div id="drlGpu" class="mac-toggle" role="switch" aria-label="DRL 训练 GPU 加速" :aria-checked="drlCfg.use_gpu?true:false" tabindex="0" :class="drlCfg.use_gpu?'on':''" @click="drlCfg.use_gpu=!drlCfg.use_gpu" @keydown.enter.prevent="drlCfg.use_gpu=!drlCfg.use_gpu" @keydown.space.prevent="drlCfg.use_gpu=!drlCfg.use_gpu"></div>
-                <span class="text-[length:var(--fs-caption)]" :class="drlCfg.use_gpu?'pos':'text-slate-500'">{{drlCfg.use_gpu?'已启用':'未启用'}}</span>
-              </div>
-            </div>
-            <div class="mac-field-row">
-              <label class="fr-label" for="drlForceTrain" title="强制自动训练：开启后可回炉重训">强制重训</label>
-              <div class="fr-ctrl">
-                <div id="drlForceTrain" class="mac-toggle" role="switch" aria-label="强制自动训练" :aria-checked="drlCfg.force_train?true:false" tabindex="0" :class="drlCfg.force_train?'on':''" @click="drlCfg.force_train=!drlCfg.force_train" @keydown.enter.prevent="drlCfg.force_train=!drlCfg.force_train" @keydown.space.prevent="drlCfg.force_train=!drlCfg.force_train"></div>
-                <span class="text-[length:var(--fs-caption)]" :class="drlCfg.force_train?'pos':'text-slate-500'">{{drlCfg.force_train?'已开启':'已关闭'}}</span>
-              </div>
-            </div>
-            <div class="mac-field-row fr-span">
-              <label class="fr-label" for="drlBaseModel" title="选择已训练模型作为起点，保留已学知识继续增强">续训模型</label>
-              <div class="fr-ctrl">
-                <mac-select id="drlBaseModel" v-model="drlCfg.base_model" :options="drlBaseModelOptions" placeholder="从零开始训练"></mac-select>
-              </div>
-            </div>
-          </div>
-          <div class="flex gap-2 items-center mb-2">
-            <button class="mac-btn primary" @click="startDrlTrain()" :disabled="drlTrain.running">{{drlTrain.running?'训练中…':''}}<svg v-if="!drlTrain.running" width="13" height="13"><use href="#i-play"/></svg>{{drlTrain.running?'':'开始训练'}}</button>
-            <button class="mac-btn" @click="loadDrlModels()">刷新模型库</button>
-          </div>
-
-          <div v-if="drlTrain.running" class="mb-4">
-            <div class="flex justify-between text-[length:var(--fs-caption)] text-slate-400 mb-1">
-              <span>训练进度：{{drlTrain.episode||0}} / {{drlTrain.episodes||0}} 轮</span>
-              <span>当前收益 {{drlTrain.total_ret!=null?drlTrain.total_ret.toFixed(4):'-'}} · 最优 {{drlTrain.best_ret!=null?drlTrain.best_ret.toFixed(4):'-'}}</span>
-              <span>探索率 ε {{drlTrain.epsilon!=null?drlTrain.epsilon.toFixed(3):'-'}} · 策略损失 {{drlTrain.policy_loss!=null?drlTrain.policy_loss.toFixed(4):'-'}}</span>
-            </div>
-            <div class="w-full h-2 rounded bg-black/30 overflow-hidden">
-              <div class="h-full bg-gradient-to-r from-blue-500 to-purple-500 transition-all" :style="{width:(drlTrain.episodes? (drlTrain.episode||0)/drlTrain.episodes*100:0)+'%'}"></div>
-            </div>
-          </div>
-
-          <div v-if="drlTrain.done" class="mac-card mb-4" style="border-color:rgba(13,204,130,.4)">
-            <div class="flex items-center gap-2">
-              <span class="text-[length:var(--fs-footnote)] font-semibold pos"><svg width="14" height="14" style="vertical-align:-2px;margin-right:3px"><use href="#i-check"/></svg>训练完成</span>
-              <span class="pill green">最优收益 {{drlTrain.best_ret?.toFixed(4)}}</span>
-              <span class="pill blue">模型 {{drlTrain.model_name}}</span>
-              <span class="pill" :class="drlTrain.backend==='cupy'?'green':'orange'">{{drlTrain.backend==='cupy'?' GPU':'CPU'}}</span>
-              <span v-if="drlTrain.multi_extra_names?.length" class="pill blue" title="多标的混合训练：额外经验标的">多标×{{drlTrain.multi_extra_names.length}}</span>
-              <span v-if="drlTrain.collect_workers > 4" class="pill orange" title="并行收集线程数（经验规模上量）">{{drlTrain.collect_workers}}×线程</span>
-              <span v-if="drlTrain.curriculum" class="pill purple" title="课程学习：先易后难难度分层采样">课程</span>
-              <span v-if="drlTrain.distill_used" class="pill purple" title="蒸馏导出：大网络(软件内实盘)蒸馏出小网络供 TradingView，见 Pine 代码头部说明">蒸馏导出</span>
-              <span v-if="drlTrain.backbone==='gru'" class="pill purple" title="GRU 时序骨干：窗口内 K 线建模为时序（跨帧形态/惯性）">GRU</span>
-              <span v-if="drlTrain.pine_code" class="pill green" title="可导出 TradingView Pine 自动交易代码">Pine✓</span>
-              <span class="text-[length:var(--fs-caption)] text-slate-500">耗时 {{drlTrain.elapsed_sec}}s</span>
-            </div>
-            <div v-if="drlTrain.error" class="text-[length:var(--fs-caption)] text-red-400 mt-1 flex items-center gap-1"><svg width="12" height="12" style="flex:none"><use href="#i-alert"/></svg>{{drlTrain.error}}</div>
-            <div v-if="drlTrain.oos_report?.enabled" class="mt-3 rounded-lg p-3 text-[length:var(--fs-caption)]" :style="{background:'rgba(0,0,0,.25)', border:'1px dashed '+ (drlTrain.oos_report.overfit_likely?'rgba(245,158,10,.6)':'rgba(13,204,130,.5)')}">
-              <div class="flex items-center gap-2 mb-1.5">
-                <span class="text-[length:var(--fs-caption)] font-semibold">样本外(OOS)独立评估</span>
-                <span class="pill" :class="drlTrain.oos_report.overfit_likely?'orange':'green'"><svg width="11" height="11" style="vertical-align:-1px;margin-right:2px"><use :href="drlTrain.oos_report.overfit_likely?'#i-alert':'#i-check'"/></svg>{{drlTrain.oos_report.overfit_likely?'疑似过拟合':'泛化正常'}}</span>
-              </div>
-              <div class="grid grid-cols-2 md:grid-cols-4 gap-x-4 gap-y-1 text-slate-300">
-                <span>OOS收益 <b :class="drlTrain.oos_report.oos_ret>=0?'up':'down'">{{pct(drlTrain.oos_report.oos_ret)}}</b></span>
-                <span>训练参考 <b class="text-slate-300">{{pct(drlTrain.oos_report.train_ret)}}</b></span>
-                <span>衰减率 <b :class="drlTrain.oos_report.decay>0.5?'orange-c':'text-slate-300'">{{drlTrain.oos_report.decay!=null?(drlTrain.oos_report.decay*100).toFixed(0):'-'}}%</b></span>
-                <span>OOS夏普 <b class="text-slate-300">{{drlTrain.oos_report.oos_sharpe}}</b></span>
-              </div>
-            </div>
-            <div class="flex gap-2 mt-3">
-              <button class="mac-btn primary" @click="useDrlModel(drlTrain.model_name)" v-if="drlTrain.model_name"><svg width="13" height="13"><use href="#i-play"/></svg>应用此智能体为当前策略</button>
-              <button class="mac-btn" @click="showDrlCurve()" v-if="drlTrain.history?.length">训练曲线</button>
-              <button class="mac-btn green" v-if="drlTrain.pine_code" @click="drlPineOpen=!drlPineOpen">{{drlPineOpen?'收起':'查看 Pine 交易代码'}}</button>
-            </div>
-            <div v-if="!drlTrain.pine_code && drlTrain.pine_note" class="mt-2 text-[length:var(--fs-caption)] flex items-start gap-1.5" style="color:var(--orange)">
-              <svg width="11" height="11" style="flex:none;margin-top:2px"><use href="#i-alert"/></svg>
-              <span>{{drlTrain.pine_note}}</span>
-            </div>
-            <div v-if="drlCurveShown" class="mt-3">
-              <div id="drlCurveChart" style="height:260px"></div>
-            </div>
-            <!-- DRL 神经引擎 → Pine Script v5 自动交易代码（训练产物） -->
-            <div v-if="drlPineOpen && drlTrain.pine_code" class="mt-3 rounded-lg p-2" style="border:1px solid rgba(125,59,237,.3);background:rgba(0,0,0,.2)">
-              <div class="flex items-center gap-2 mb-2">
-                <span class="pn-badge">Pine Script® v5</span>
-                <span class="text-[length:var(--fs-caption)] text-slate-500">DRL 神经引擎权重已固化，可直接粘贴 TradingView 运行</span>
-                <button class="mac-btn ml-auto btn-sm" style="padding:2px 10px" @click="copyDrlPine()">复制代码</button>
-              </div>
-              <div class="overflow-auto" style="max-height:340px;font-family:var(--mono);font-size:var(--fs-caption);line-height:var(--lh-body);white-space:pre">{{drlTrain.pine_code}}</div>
-            </div>
-          </div>
-
-          </template>
-
-          <div v-if="drlMode==='models'">
-            <div class="flex items-center gap-2 mb-2">
-              <div class="mac-label inline">已训练模型库</div>
-              <button class="mac-btn ml-auto btn-sm" style="padding:3px 10px" @click="loadDrlModels()">刷新</button>
-            </div>
-            <table>
-              <thead><tr><th>模型名</th><th class="num">大小</th><th class="num">创建时间</th><th></th></tr></thead>
-              <tbody>
-                <tr v-for="m in drlModels" :key="m.name">
-                  <td class="font-mono">{{m.name}}</td>
-                  <td class="num text-slate-400">{{m.size_kb}} KB</td>
-                  <td class="num text-slate-400">{{m.created_at?fmtTs(Date.parse(m.created_at)):'-'}}</td>
-                  <td>
-                    <div class="flex gap-1.5 justify-end">
-                      <button class="mac-btn btn-sm" style="padding:3px 10px" @click="useDrlModel(m.name)">使用</button>
-                      <button class="mac-btn btn-sm" style="padding:3px 10px" @click="evaluateDrlModel(m.name)">评估</button>
-                      <button class="mac-btn danger btn-sm" style="padding:3px 10px" @click="deleteDrlModel(m.name)">删除</button>
-                    </div>
-                  </td>
-                </tr>
-                <tr v-if="!drlModels.length"><td colspan="4"><div class="empty-state"><span class="e-ico"><svg><use href="#i-dna"/></svg></span><span class="e-txt">暂无已训练模型</span></div></td></tr>
-              </tbody>
-            </table>
-            <div v-if="drlEvalResult" class="text-[length:var(--fs-caption)] text-slate-400 mt-2">
-              评估结果：总收益 <span :class="drlEvalResult.total_ret>=0?'up':'down'">{{pct(drlEvalResult.total_ret)}}</span>
-              · 最终权益 {{fmt(drlEvalResult.final_equity)}} · 期末仓位 {{drlEvalResult.final_position_ratio!=null?(drlEvalResult.final_position_ratio*100).toFixed(0):'-'}}%
-            </div>
-          </div>
-
-          <!-- 跨行情 OOS 独立评估：换币种/周期/时间段 -->
-          <div v-if="drlMode==='oos'" class="mt-4 mac-card" style="background:rgba(0,0,0,.18); border-color:rgba(125,59,237,.3)">
-            <div class="flex items-center gap-2 mb-2">
-              <span class="mac-label inline"><svg class="i-ico"><use href="#i-refresh"/></svg>跨行情泛化评估（换币种/周期/时间段）</span>
-            </div>
-            <div class="flex flex-wrap gap-2 items-end">
-              <div>
-                <label class="mac-label inline text-[length:var(--fs-caption)]" for="drlOosModel">评估模型</label>
-                <mac-select id="drlOosModel" v-model="drlOos.model" :options="drlOosModelOptions" placeholder="请选择模型…" style="min-width:170px"></mac-select>
-              </div>
-              <div>
-                <label class="mac-label inline text-[length:var(--fs-caption)]" for="drlOosDataSource">数据源</label>
-                <mac-select id="drlOosDataSource" v-model="drlOos.data_source" :options="drlOosDataSourceOptions"></mac-select>
-              </div>
-              <div v-if="drlOos.data_source==='exchange'">
-                <label class="mac-label inline text-[length:var(--fs-caption)]" for="drlOosSymbol">币种</label>
-                <input id="drlOosSymbol" v-model="drlOos.symbol" class="mac-input" type="text" style="width:110px;text-align:left" list="popularSymbolList" placeholder="BTC/USDT">
-              </div>
-              <div>
-                <label class="mac-label inline text-[length:var(--fs-caption)]" for="drlOosTimeframe">周期</label>
-                <mac-select v-model="drlOos.timeframe" :options="drlOosTfOptions" style="width:100%"></mac-select>
-              </div>
-              <div>
-                <label class="mac-label inline text-[length:var(--fs-caption)]" for="drlOosLimit">K线数量</label>
-                <input id="drlOosLimit" type="number" v-model.number="drlOos.limit" class="mac-input" style="width:96px;text-align:right" min="100" title="评估所用的 K 线根数">
-              </div>
-              <div v-if="drlOos.data_source==='csv'">
-                <label class="mac-label inline text-[length:var(--fs-caption)]" for="drlOosCsvPath">CSV路径</label>
-                <input id="drlOosCsvPath" v-model="drlOos.csv_path" class="mac-input" type="text" style="width:200px;text-align:left" placeholder="data/xxx.csv">
-              </div>
-              <button class="mac-btn primary" style="padding:6px 14px" @click="runOosEval()" :disabled="!drlOos.model || drlOos.loading">
-                {{drlOos.loading?'评估中…':'评估'}}
-              </button>
-            </div>
-
-            <div v-if="drlOos.result" class="mt-3 text-[length:var(--fs-caption)]">
-              <div class="flex items-center gap-2 flex-wrap">
-                <span class="font-mono text-[length:var(--fs-caption)] text-slate-400">{{drlOos.result.eval_symbol}} · {{drlOos.result.eval_timeframe}} · {{drlOos.result.eval_bars}}根K线</span>
-                <span class="pill" :class="drlOos.result.verdict==='疑似过拟合'?'orange':(drlOos.result.verdict==='泛化良好'?'green':'blue')">{{drlOos.result.verdict}}</span>
-                <span v-if="drlOos.result.vs_train_oos?.overfit_likely" class="text-[length:var(--fs-caption)] orange-c flex items-center gap-1"><svg width="11" height="11" style="flex:none"><use href="#i-alert"/></svg>相比训练期OOS收益衰减 {{drlOos.result.vs_train_oos.decay!=null?(drlOos.result.vs_train_oos.decay*100).toFixed(0):'-'}}%，疑似过拟合</span>
-              </div>
-              <div class="grid grid-cols-2 md:grid-cols-4 gap-x-4 gap-y-1 mt-1.5 text-slate-300">
-                <span>总收益 <b :class="drlOos.result.total_ret>=0?'up':'down'">{{pct(drlOos.result.total_ret)}}</b></span>
-                <span>夏普 <b>{{drlOos.result.sharpe}}</b></span>
-                <span>最大回撤 <b class="down">{{pct(drlOos.result.max_drawdown)}}</b></span>
-                <span>期末仓位 <b>{{drlOos.result.final_position_ratio!=null?(drlOos.result.final_position_ratio*100).toFixed(0):'-'}}%</b></span>
-              </div>
-              <div v-if="drlOos.result.train_meta?.symbol" class="text-[length:var(--fs-caption)] mt-1 text-slate-500">
-                训练数据：{{drlOos.result.train_meta.symbol}} · {{drlOos.result.train_meta.timeframe}}
-                <span v-if="drlOos.result.eval_symbol===drlOos.result.train_meta.symbol && drlOos.result.eval_timeframe===drlOos.result.train_meta.timeframe" class="orange-c flex items-center gap-1">
-                  <svg width="11" height="11" style="flex:none"><use href="#i-alert"/></svg>与训练同币种同周期！为验证泛化建议换不同币种/周期
-                </span>
-              </div>
-            </div>
-          </div>
-        </div>
-        </div>
-      </div>
     </section>
 </transition>
-
     <!-- ========== 历史战绩 ========== -->
 <transition name="page" mode="out-in">  <!-- view: performance -->
     <section v-if="view==='performance'" class="space-y-3.5 perf-page">
@@ -5164,9 +4441,6 @@ const app = createApp({
       engine_symbols:["BTC/USDT","ETH/USDT","SOL/USDT"], current_symbol:"BTC/USDT",
       supervisor:null,   // 保活监督状态（巡检心跳/自愈次数/降级判定），由 /evolve/status 注入
     });
-    const evolveVersions = ref([]);
-    const evolveVersionName = ref('');
-    const evolveBestVersion = ref(0);
     // 两张模型状态卡的差异只有「名称/图标/配色/个别文案」，数据与字段级差异交给 v-if。
     // 新增一个训练模型只需在此加一项配置，模板零改动。
     // 注：元策略训练管线已移除（2026-09-28），现存两张卡。
@@ -5189,14 +4463,6 @@ const app = createApp({
         .filter(value => value > 0);
       return runs.length ? fmtTs(Math.min(...runs) * 1000) : '按计划运行';
     }
-    // 版本列表弹层开关：与 evolveVersions 分开，这样"一个版本都没有"时也能开弹层给空态
-    const evolveVersionsOpen = ref(false);
-    let evolveVersionRequest = 0;
-    const evolveVersionTitle = computed(()=> {
-      const m = EVOLVE_MODELS.find(x => x.key === evolveVersionName.value);
-      return m ? m.versionTitle : '模型版本列表';
-    });
-    function closeEvolveVersions() { evolveVersionsOpen.value = false; evolveVersions.value = []; }
     // 轮询陈旧指示：最近成功时间戳 + 连续失败计数（≥3 次约 15s 时面板顶部显示黄色提示条）
     const lastEvolveOkTs = ref(0);
     const evolveFailStreak = ref(0);
@@ -5213,6 +4479,15 @@ const app = createApp({
         console.warn('[evolve] 状态轮询失败', e);
       }
     }
+    // 只读运行状态（2026-10-11 精简）：策略 DRL 训练弃用后页头不再有任何按钮，
+    // 只如实报状态；暂停/恢复/启用的操作面由软件自身承担，页面不可操作。
+    const evolveRunState = computed(() => {
+      if (!evolveStatus.running || !evolveStatus.engine_enabled)
+        return { label:'已停用', tone:'on-off', hint:'持续进化引擎未运行或未启用' };
+      if (evolveStatus.paused)
+        return { label:'已暂停', tone:'on-paused', hint:'持续进化已暂停（进程未停止）' };
+      return { label:'运行中', tone:'on-running', hint:'持续因子挖掘进行中' };
+    });
     // ---- 进化组合因子部署（Task 5）----
     const evolveComboStrategies = ref([]);
     async function loadEvolveFactorStrategies() {
@@ -5239,34 +4514,6 @@ const app = createApp({
     async function evolveResume() {
       try { await api('/evolve/resume', {method:'POST'}); await fetchEvolveStatus(); toast('持续训练已恢复','ok'); }
       catch(e) { toast('恢复失败：'+(e.message||e),'error'); }
-    }
-    async function showEvolveVersions(name) {
-      const requestId = ++evolveVersionRequest;
-      // 2026-10 谱系隔离：策略 DRL 的版本弹层按**当前曲线所选谱系**查（DRL_... 或
-      // 当前配置谱系由后端解析）；factor_miner 语义不变。标题显示谱系名。
-      const queryName = (name === 'strategy_drl')
-        ? (String(evolveCurveModel.value).startsWith('DRL_') ? evolveCurveModel.value : 'strategy_drl')
-        : name;
-      evolveVersionName.value = queryName;
-      evolveVersions.value = [];
-      evolveBestVersion.value = 0;
-      evolveVersionsOpen.value = true;
-      try {
-        const d = await api('/evolve/versions?name='+encodeURIComponent(queryName));
-        if (requestId !== evolveVersionRequest || evolveVersionName.value !== queryName) return;
-        evolveVersions.value = d.versions || [];
-        evolveBestVersion.value = d.best_version || 0;
-      } catch(e) {
-        if (requestId === evolveVersionRequest) toast('获取版本列表失败','error');
-      }
-    }
-    async function evolveRollback(name, version) {
-      if (!confirm('确认回退到 v'+version+'？当前最佳将被覆盖。')) return;
-      try {
-        await api('/evolve/rollback?name='+name+'&version='+version, {method:'POST'});
-        toast('已回退到 v'+version,'ok');
-        await showEvolveVersions(name);
-      } catch(e) { toast('回退失败：'+(e.message||e),'error'); }
     }
     async function evolveEnable() {
       try { await api('/evolve/enable', {method:'POST'}); await fetchEvolveStatus(); toast('持续进化已启用','ok'); }
@@ -5335,7 +4582,8 @@ const app = createApp({
       risk_vol_penalty:40.0, risk_oos_min_bars:250, risk_cross_symbol_oos:true,
       engine_min_new_bars:2,
     });
-    // AI 参数中心（2026-10 重设计）：分组元数据来自 /evolve/config 的 meta
+    // AI 参数保存（2026-10-11：页面上的 AI 参数面板已随精简下线，本函数保留——
+    // 参数由软件强制，页面不再暴露可编辑面；此处的增量保存仍供 /evolve/config 复用）
     const aiMeta = reactive({groups:[]});
     // 漏迁告警（三道告警之一，面板）：/evolve/config 报出的 config.yaml 残留旧键（evolve_*）
     // ——这些键被 Settings 的 extra="ignore" 静默忽略、退回代码默认值，故在面板顶部亮橙色提示。
@@ -5381,7 +4629,7 @@ const app = createApp({
         await fetchEvolveStatus();
       } catch(e) { toast('配置保存失败：'+(e.message||e),'error'); }
     }
-    // 保存 AI 参数中心：只提交「与后端当前值不同」的可热改参数（增量），
+    // 保存 AI 参数（面板已下线，函数保留）：只提交「与后端当前值不同」的可热改参数（增量），
     // 外加标的池/周期/降池确认位（后者与 saveEvolveConfig 同路径，行为不变）。
     // 2026-10 终审修复：此前无条件提交全部 41 个可热改项 —— (a) 把页面加载时的
     // 快照整体回写，会静默覆盖别处的改动（lost update）；(b) apply_config 会
@@ -5524,7 +4772,8 @@ const app = createApp({
     // ---- 持续进化：训练轮次曲线（P2-13） ----
     const evolveRounds = reactive({factor_miner:[], strategy_drl:[]});
     const evolveRoundsTotal = reactive({factor_miner:0, strategy_drl:0});
-    const evolveCurveModel = ref('strategy_drl');
+    // 曲线固定因子挖掘（策略 DRL 训练已弃用；模型切换 seg 已从模板删除）
+    const evolveCurveModel = ref('factor_miner');
     const evolveCurveHasData = computed(()=> (evolveRounds[evolveCurveModel.value]||[]).length > 0);
     // 轮次状态语义（两级，取自 drl/evolve_engine.py 的实际判定，不混为一色）：
     //   拦截/回退 = oos_rejected / cross_rejected / rollback / demo_blocked
@@ -5615,12 +4864,12 @@ const app = createApp({
       if (!v.n) return '红点 = 拦截 / 回退轮次';
       // 与图上点数**同源**（同一个 evolveVisual）：不再各算一套，
       // 从根上杜绝"文本 N 与图上点数不符"（旧实现就是这么错的）。
-      return `共 ${v.total} 轮 | 拦截 ${v.stopRounds} | 挑战者 ${v.chalRounds}`;
+      return `共 ${v.total} 轮 | 拦截 ${v.stopRounds}`;
     });
     // 事件点被聚合时给一句说明，避免用户以为"点变少了 = 轮次变少了"
     const evolveCurveNote = computed(()=>{
       const v = evolveVisual(evolveCurveModel.value);
-      const base = '事件点：上行 = 挑战者未晋升，下行 = 拦截 / 回退';
+      const base = '事件点：下行 = 拦截 / 回退轮次';
       if (v.bucket <= 1) return base;
       return `${base}；每 ${v.bucket} 轮聚合成一格，点越大该段事件越多`;
     });
@@ -5630,40 +4879,6 @@ const app = createApp({
     // 2026-10-11 二级菜单：顶栏「持续进化」一级 → 二级菜单项；点某项开对应单段面板
     const evolveMenuOpen = ref(false);
     const evolveMenuStyle = ref({ zIndex: 95 });
-    const evolvePanelSection = ref('overview');
-    const evolvePanelSectionTitle = computed(() =>
-      ({ pool: '训练标的池', ai: 'AI 参数', trigger: '手动触发训练', anchor: '回退基线（锚点）' }[evolvePanelSection.value] || '配置'));
-    // 2026-10-11 侧边栏二级菜单：「持续进化」父项 ▸ 二级子项（独立入口，内容内嵌非浮层）
-    const evolveNavOpen = ref(false);
-    const EVOLVE_NAV_CHILDREN = [
-      { key: 'pool', label: '训练标的池', icon: '#i-coins' },
-      { key: 'ai', label: 'AI 参数', icon: '#i-settings' },
-      { key: 'trigger', label: '手动触发训练', icon: '#i-play' },
-      { key: 'anchor', label: '回退基线（锚点）', icon: '#i-alert' },
-    ];
-    function toggleEvolveNav() {
-      const onEvolve = view.value === 'evolve';
-      // 停在二级分区：父项 = 回总览（菜单保持展开，避免"收起了菜单却还停在分区"的矛盾态）
-      if (onEvolve && evolvePanelSection.value !== 'overview') {
-        evolvePanelSection.value = 'overview';
-        evolveNavOpen.value = true;
-        return;
-      }
-      // 从其它视图进来：一律落到总览并展开二级菜单（不继承上次的分区状态）
-      if (!onEvolve) {
-        evolvePanelSection.value = 'overview';
-        evolveNavOpen.value = true;
-        switchView('evolve');
-        return;
-      }
-      evolveNavOpen.value = !evolveNavOpen.value;
-    }
-    function goEvolveSection(sec) {
-      evolvePanelSection.value = sec;
-      evolveNavOpen.value = true;
-      if (view.value !== 'evolve') switchView('evolve');
-    }
-
     function toggleEvolveTopMenu(ev) {
       if (evolveMenuOpen.value) { closeAppPopups('evolveMenu'); return; }
       closeAppPopups('evolveMenu');
@@ -5677,12 +4892,6 @@ const app = createApp({
         const el = document.querySelector('.evolve-menu-pop');
         if (el && evolveMenuOpen.value) evolveMenuStyle.value = Object.assign(popPos(el, r), { left: Math.round(r.left) + 'px' });
       });
-    }
-    function openEvolveSection(sec) {
-      evolvePanelSection.value = sec;
-      evolveMenuOpen.value = false;
-      _appFollowStop();
-      toggleEvolvePanel(true, sec === 'anchor' ? 'anchor' : undefined);
     }
     // 浮层锚定：按钮下方 + 右对齐（popPos 负责 top/翻向/maxHeight/视口钳制，
     // left 用本式覆盖为按按钮右缘对齐，与 CSS width:min(330px,92vw) 同口径）
@@ -5759,125 +4968,6 @@ const app = createApp({
         }
       });
     }
-    // KPI 磁贴统一点击：模型类磁贴切曲线模型；锚点磁贴开浮层并滚动到锚点段。
-    // 注意：anchor 分支必须 stopPropagation——否则本次点击冒泡到 document 的
-    //    onDocClick（此时 evolvePanelOpen 刚变 true）会把浮层立刻关掉，表现为"点了打不开"。
-    function kpiTileClick(t, ev) {
-      if (t.model) { setEvolveCurveModel(t.model); return; }
-      if (t.anchor) { ev.stopPropagation(); evolvePanelSection.value = 'anchor'; evolveNavOpen.value = true; if (view.value !== 'evolve') switchView('evolve'); }
-    }
-    // ---- KPI 磁贴数据层：8 磁贴全部由现有数据前端计算，后端零改动 ----
-    // 轮次口径与曲线红点同源（evolveVisual / EVOLVE_STOP_STATUS），杜绝"文本与图不符"。
-    const evolveKpiLoops = computed(() => {
-      const sup = evolveStatus.supervisor || {};
-      void clock.value;                 // 挂秒级时钟：下次训练倒计时每秒刷新
-      const nowSec = Date.now() / 1000;
-      const defs = [
-        { key:'factor_miner', label:'因子挖掘', intKey:'factor_interval' },
-        { key:'strategy_drl', label:'策略 DRL', intKey:'strategy_interval' },
-      ];
-      return defs.map(d => {
-        const p = evolveStatus[d.key] || {};
-        let state, glow, valueCls;
-        if (!evolveStatus.running || !evolveStatus.engine_enabled) { state='已停用'; glow='plain'; valueCls=''; }
-        else if (evolveStatus.paused) { state='已暂停'; glow='amber'; valueCls='warn'; }
-        else if (sup.loops_alive && sup.loops_alive[d.key] === false) { state='已停训'; glow='red'; valueCls='neg'; }
-        else { state='运行中'; glow='green'; valueCls='pos'; }
-        const next = Number(p.next_run || 0);
-        const interval = Number(evolveStatus[d.intKey] || 0);
-        let sub = interval ? interval + 's/轮' : '';
-        if (state === '运行中' && next > nowSec) {
-          const left = Math.ceil(next - nowSec);
-          const mm = String(Math.floor(left / 60)).padStart(2, '0');
-          const ss = String(left % 60).padStart(2, '0');
-          sub = `下次 ${mm}:${ss} · ` + sub;
-        } else if (state === '已暂停') sub = '随引擎暂停 · ' + sub;
-        else if (state === '已停用') sub = sub || '引擎未启用';
-        return { key:d.key, label:d.label, value:state, glow, valueCls, sub, model:d.key, dot:glow };
-      });
-    });
-    const evolveKpiTiles = computed(() => {
-      const loops = evolveKpiLoops.value;
-      const sup = evolveStatus.supervisor || {};
-      // ⑤ 空态（spec §5）：连续 ≥3 次状态轮询失败 ⇒ 全部置灰，不拿陈旧数据当实时
-      if (evolveFailStreak.value >= 3) {
-        const blank = { value:'—', glow:'plain', valueCls:'', sub:'状态未知' };
-        return [
-          ...loops.map(l => ({ key:l.key, label:l.label, ...blank, model:l.key })),
-          { key:'keepalive', label:'引擎保活', ...blank },
-          { key:'anchor', label:'锚点健康', ...blank, anchor:true },
-          { key:'rounds', label:'累计轮次', ...blank },
-          { key:'best', label:'最佳 fitness', ...blank },
-          { key:'oos', label:'OOS 通过率', ...blank },
-        ];
-      }
-      // ④ 引擎保活：supervisor 降级判定 + 心跳/自愈
-      let kaVal = '—', kaGlow = 'plain', kaCls = '', kaSub = '状态未知';
-      if (evolveStatus.running && evolveStatus.engine_enabled) {
-        kaVal = sup.degraded ? '降级' : '正常';
-        kaGlow = sup.degraded ? 'red' : 'plain';
-        kaCls = sup.degraded ? 'neg' : '';
-        const hb = sup.heartbeat_age != null ? Math.round(sup.heartbeat_age) : null;
-        const rs = Object.values(sup.restarts_by_loop || {}).reduce((s, n) => s + (Number(n) || 0), 0);
-        kaSub = (hb != null ? `心跳 ${hb}s 前` : '心跳未知') + ` · 自愈 ${rs} 次`;
-      }
-      // ⑤ 锚点健康：复用现有 evolveAnchorIssues（模型数 - 告警数）
-      const issues = evolveAnchorIssues.value;
-      const anchorTile = {
-        key:'anchor', label:'锚点健康', value:(EVOLVE_MODELS.length - issues.length) + ' / ' + EVOLVE_MODELS.length,
-        glow: issues.length ? 'red' : 'green', valueCls:'',
-        sub: issues.length ? (issues[0].label + ' · ' + issues[0].tag) : '各模型基线正常',
-        anchor: true,
-      };
-      // ⑥ 累计轮次：_pipeline_view.rounds_total 各模型合计（status 同源，零额外请求）
-      const roundsSum = EVOLVE_MODELS.reduce(
-        (s, m) => s + (Number(evolveStatus[m.key] && evolveStatus[m.key].rounds_total) || 0), 0);
-      const todayStart = new Date(); todayStart.setHours(0, 0, 0, 0);
-      const curRows = evolveRounds[evolveCurveModel.value] || [];
-      const todayN = curRows.filter(r => r.ts && r.ts * 1000 >= todayStart.getTime()).length;
-      const curLabel = EVOLVE_MODEL_LABELS[evolveCurveModel.value] || evolveCurveModel.value;
-      // ⑦ 最佳 fitness：各模型最大者，数值色按正负
-      let best = null;
-      for (const m of EVOLVE_MODELS) {
-        const f = Number(evolveStatus[m.key] && evolveStatus[m.key].fitness);
-        if (!Number.isFinite(f)) continue;
-        if (!best || f > best.f) {
-          best = { f, name: m.name,
-                   ver: Number(evolveStatus[m.key] && evolveStatus[m.key].deployed_version) || 0 };
-        }
-      }
-      // ⑧ OOS 通过率：近 30 轮，拦截口径 = EVOLVE_STOP_STATUS（与曲线红点同源）
-      const v = evolveVisual(evolveCurveModel.value);
-      const recent = (v.rows || []).slice(-30);
-      const stopN = recent.filter(r => EVOLVE_STOP_STATUS.has(r.status)).length;
-      const passN = recent.length - stopN;
-      const passPct = recent.length ? Math.round(passN / recent.length * 100) : null;
-      return [
-        ...loops,
-        { key:'keepalive', label:'引擎保活', value:kaVal, glow:kaGlow, valueCls:kaCls, sub:kaSub,
-          dot: (kaGlow === 'red' ? 'red' : 'purple') },
-        anchorTile,
-        { key:'rounds', label:'累计轮次', value: roundsSum.toLocaleString('en-US'),
-          glow:'plain', valueCls:'', sub:`今日（${curLabel}）+${todayN}` },
-        { key:'best', label:'最佳 fitness', glow:'plain',
-          value: best ? (best.f >= 0 ? '+' : '') + best.f.toFixed(4) : '—',
-          valueCls: best ? (best.f >= 0 ? 'pos' : 'neg') : '',
-          sub: best ? `${best.name}${best.ver ? ' · v' + best.ver + ' 已部署' : ''}` : '尚无训练记录' },
-        { key:'oos', label:'OOS 通过率', glow:'plain', valueCls:'',
-          value: passPct == null ? '—' : passPct + '%',
-          sub: recent.length ? `${passN} 过 / ${stopN} 拦` : '暂无轮次数据' },
-      ];
-    });
-    // 部署旗舰高亮：deployed_fitness 非空且最高者；均无部署则不高亮
-    const evolveAccentModel = computed(() => {
-      let best = null;
-      for (const m of EVOLVE_MODELS) {
-        const f = evolveStatus[m.key] ? evolveStatus[m.key].deployed_fitness : null;
-        if (f == null || !Number.isFinite(Number(f))) continue;
-        if (!best || Number(f) > best.f) best = { key: m.key, f: Number(f) };
-      }
-      return best ? best.key : '';
-    });
     let evolveCurveChart = null;
     // 数据指纹：轮次未变化时**不重建**图表（轮询 10s 一次，而新轮次约 60s 才落一轮
     // ⇒ 旧实现每次轮询都 notMerge 全量重建，白白打断用户正在进行的拖拽 / 缩放）。
@@ -8696,7 +7786,8 @@ const app = createApp({
       fetchEvolveStatus();
       fetchEvolveConfig();
       loadEvolveFactorStrategies();
-      fetchEvolveRounds('factor_miner'); fetchEvolveRounds('strategy_drl');
+      // 只拉因子挖掘曲线：策略 DRL 训练已弃用，不再请求其轮次（省一次 130KB 请求）
+      fetchEvolveRounds('factor_miner');
       if (view.value==='evolve') renderEvolveCurve();
       // ?view=settings&tab=syslog 直达：挂载时补齐日志页数据（watch 只在切换时触发）
       if (view.value==='settings' && settingsTab.value==='syslog') refreshLogs();
@@ -8838,10 +7929,9 @@ const app = createApp({
       xsCfg, xsSymbolsStr, xsResult, xsLoading, xsSelected, xsSelectedFactor, xsBestLs, loadCrossSection, renderXsChart,
       synthMethod, synthTopN, synthLoading, synthResult, synthesizeFactors,
       drlCfg, drlTrain, drlModels, drlEvalResult, drlCurveShown, drlOos,
-      evolveStatus, evolveVersions, evolveVersionName, evolveBestVersion,
-      fetchEvolveStatus, evolvePause, evolveResume, showEvolveVersions, evolveRollback,
+      evolveStatus, fetchEvolveStatus, evolvePause, evolveResume, evolveRunState,
       deployEvolveFactor, goEvolveComboBacktest,
-      EVOLVE_MODELS, evolveModel, evolveNextRun, evolveVersionsOpen, evolveVersionTitle, closeEvolveVersions,
+      EVOLVE_MODELS, evolveModel, evolveNextRun,
       evolveEnable, evolveDisable, triggerFactorMiner, triggerStrategyDrl,
       evolveAnchorIssues, evolveAnchorLocked, resetEvolveAnchor,
       evolveConfig, fetchEvolveConfig, saveEvolveConfig,
@@ -8850,10 +7940,7 @@ const app = createApp({
       evolveRounds, evolveCurveModel, evolveCurveHasData, evolveCurveStat, fetchEvolveRounds, renderEvolveCurve, setEvolveCurveModel, setEvolveRange, evolveCurveNote, evolveExtra,
       // 2026-10 谱系隔离：曲线谱系切换（/evolve/lineages）
       evolveLineages, evolveLineageOpen, fetchEvolveLineages, setEvolveLineage, toggleEvolveLineageMenu,
-      evolvePanelOpen, evolvePanelStyle, toggleEvolvePanel, evolveMenuOpen, evolveMenuStyle,
-                evolvePanelSection, evolvePanelSectionTitle, evolveNavOpen, EVOLVE_NAV_CHILDREN,
-                toggleEvolveNav, goEvolveSection, toggleEvolveTopMenu, openEvolveSection,
-                kpiTileClick, evolveKpiTiles, evolveAccentModel,
+      evolvePanelOpen, evolvePanelStyle, toggleEvolvePanel, evolveMenuOpen, evolveMenuStyle, toggleEvolveTopMenu,
       formDrop, formDropStyle, formDropMenu, toggleFormDrop, normSymbols,
       evolveSymbolOptions, evolveSymbolManual, evolveSymbolsLabel, toggleEvolveSymbol, addEvolveSymbolManual,
       exchangeOptions, livePoolOptions, livePoolArr, livePoolManual, livePoolLabel,

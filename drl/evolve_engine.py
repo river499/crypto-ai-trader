@@ -46,6 +46,36 @@ log = logging.getLogger(__name__)
 # P4-E1：K线数据缓存键上限（symbol×timeframe 组合只增不减，超限淘汰最旧）
 _DATA_CACHE_MAX_KEYS = 16
 
+# 2026-10 架构决策（用户拍板）：**彻底放弃 DRL 策略训练，全力投入 DRL 因子挖掘**。
+# 该常量是「软件强制」的唯一开关，改回 True 即完整恢复（训练代码/模型卡/级联注入
+# 等既有能力一律保留、不删一行）。False 时的三层强制：
+#   1) _loop_factories() 不注册 evolve_strategy_drl ⇒ 启动/热启用/保活监督
+#      （三条共用的唯一循环清单）都建不出策略训练任务，自动进化循环不再训练；
+#   2) apply_config 收到 strategy_enabled=true 一律落盘/生效为 False（仅首次告警），
+#      配置文件和接口都改不动它；
+#   3) status()/config_keys 只报**实际生效值** False，并把 strategy_drl 视图标注为
+#      「未启用」，前端只读状态不会把停用误显示成"正在跑/即将跑"。
+# 注意：本开关只管**训练/观测/门链**；已部署策略模型的**推理**路径（策略加载、
+# 信号计算、实盘/回测消费）完全不经过这里，行为照旧。
+STRATEGY_TRAINING_ENABLED = False  # 已放弃 DRL 策略训练，全力因子挖掘；改回 True 即恢复
+
+# 软件强制关闭策略训练时对外的统一话术（status / API 报错共用，避免两处措辞漂移）
+STRATEGY_DISABLED_REASON = "策略DRL训练已停用（引擎层软件强制关闭：全力因子挖掘）"
+
+# 「已被强制关闭」告警只打一次（每次 apply_config 都刷屏会把日志淹掉）
+_STRATEGY_FORCE_WARNED = False
+
+
+def _warn_strategy_forced_once(requested: bool) -> None:
+    """apply_config 试图启用策略训练时告警**一次**，说明已被软件强制回 False。"""
+    global _STRATEGY_FORCE_WARNED
+    if _STRATEGY_FORCE_WARNED:
+        return
+    _STRATEGY_FORCE_WARNED = True
+    log.warning("[evolve] strategy_enabled=%s 请求已被忽略并强制回 False：%s"
+                "（改 drl/evolve_engine.py::STRATEGY_TRAINING_ENABLED=True 可恢复）",
+                requested, STRATEGY_DISABLED_REASON)
+
 
 class InsufficientDataError(RuntimeError):
     """数据不足的业务分支（非崩溃）：_run_loop 用 warning 记日志、不带全栈。
@@ -726,9 +756,14 @@ class EvolveEngine(EvolveObservationsMixin):
         # 循环体之外逸出，那条 asyncio 任务会直接结束，而 _running/_enabled 仍是
         # True——引擎对外依然显示"运行中"，实际已永久停训，只能重启进程或手动
         # 关开一次开关。下面这组状态供 _supervise_loop 周期巡检并重建死循环。
-        # 2026-10 配置关闭：_loop_names 与 _loop_factories 同源（按
-        # strategy_enabled 过滤）——保活监督/恢复不会对已关闭的
-        # 循环重建（否则 factories[name] KeyError → 引擎启动失败）。
+        # 2026-10 配置关闭 + 软件强制：_loop_names 与 _loop_factories 同源
+        # （STRATEGY_TRAINING_ENABLED=False 时策略循环根本不进清单）——保活监督/
+        # 恢复不会对已关闭的循环重建（否则 factories[name] KeyError → 引擎启动失败）。
+        # 顺带把 settings.strategy_enabled 归零：配置文件里残留的 true 也不能让
+        # "软件强制"变成只瞒着引擎的内部状态（其余读取该字段的调用点保持一致的 False）。
+        if not STRATEGY_TRAINING_ENABLED and getattr(settings, "strategy_enabled", False):
+            _warn_strategy_forced_once(True)
+            settings.strategy_enabled = False
         _active_loops = list(self._loop_factories())
         self._loop_names = tuple(_active_loops) if _active_loops else ("evolve_factor_miner",)
         self._restarts: dict[str, int] = {n: 0 for n in self._loop_names}
@@ -1562,13 +1597,23 @@ class EvolveEngine(EvolveObservationsMixin):
                 self._factor_miner_status["active"] = False
 
     async def trigger_strategy_drl(self) -> dict:
-        """手动触发一次策略 DRL 训练（同步执行）。"""
+        """手动触发一次策略 DRL 训练（同步执行）。
+
+        2026-10 软件强制：策略DRL训练已放弃（STRATEGY_TRAINING_ENABLED=False），
+        手动触发**一律拒绝**——否则"自动循环不跑但手动能跑"会让停用形同虚设
+        （接口也是"配置怎么传都不启动"的一部分）。返回 reason 供 API 转 400。
+        哨兵顺序：先报"未运行/已停止"（更具体的现场状态，既有契约不变），
+        再报"已停用"（引擎在跑但策略训练被软件强制关闭）。
+        """
         if not self._running:
             return {"ok": False, "reason": "持续进化引擎未运行"}
         # 2026-10 审计修复（留档项）：停止/禁用状态下手动触发拒绝——
         # 曾 stop() 不取消手动触发任务，禁用返回后手动轮仍可能继续部署写盘。
         if self._stop_event.is_set():
             return {"ok": False, "reason": "持续进化已停止/禁用，无法手动触发"}
+        if not STRATEGY_TRAINING_ENABLED:
+            return {"ok": False, "disabled": True, "strategy_enabled": False,
+                    "reason": STRATEGY_DISABLED_REASON}
         # P2：忙态守卫——另一条训练正在进行时直接拒绝（防连点排队执行多轮）
         if self._train_lock.locked():
             return {"ok": False, "busy": True, "reason": "另一条训练正在进行中，请稍后再试"}
@@ -1809,6 +1854,32 @@ class EvolveEngine(EvolveObservationsMixin):
                 "runtime_reload": runtime_status, "registered": registered,
                 "error": runtime_status.get("error") or "运行时模型热加载未完成"}
 
+    def _strategy_effective_enabled(self) -> bool:
+        """策略DRL 训练的**实际生效**开关（软件强制入口，单一判定处）。
+
+        2026-10 用户拍板放弃策略DRL训练：`STRATEGY_TRAINING_ENABLED=False` 时
+        无论 settings.strategy_enabled 传什么，生效值恒为 False（改回常量 True
+        即恢复旧行为）。status()/config_keys() 都用它，避免两处口径漂移。
+        """
+        return bool(STRATEGY_TRAINING_ENABLED
+                    and getattr(settings, "strategy_enabled", False))
+
+    def _strategy_drl_view(self, anchor: dict) -> dict:
+        """策略DRL 管线视图（status() 用）。
+
+        软件强制关闭时显式标注「未启用」，并把 active/next_run 压平——
+        停用后残留的状态（历史 next_run/active）不得被前端读成"正在跑/马上跑"，
+        否则用户看到的是"已停用"和"训练中"同时为真的矛盾状态。
+        """
+        out = self._pipeline_view("strategy_drl", self._strategy_drl_status, anchor)
+        out["enabled"] = self._strategy_effective_enabled()
+        out["disabled_reason"] = ("" if STRATEGY_TRAINING_ENABLED
+                                  else STRATEGY_DISABLED_REASON)
+        if not STRATEGY_TRAINING_ENABLED:
+            out["active"] = False
+            out["next_run"] = 0
+        return out
+
     def status(self) -> dict:
         """返回当前训练状态。"""
         tasks_alive = {t.get_name(): not t.done() for t in self._tasks}
@@ -1851,7 +1922,7 @@ class EvolveEngine(EvolveObservationsMixin):
             "current_symbol": self._symbols[self._symbol_idx % len(self._symbols)],
             "engine_timeframe": self._effective_timeframe(),
             "factor_miner": self._pipeline_view("factor_miner", self._factor_miner_status, anchors["factor_miner"]),
-            "strategy_drl": self._pipeline_view("strategy_drl", self._strategy_drl_status, anchors["strategy_drl"]),
+            "strategy_drl": self._strategy_drl_view(anchors["strategy_drl"]),
             # 2026-10 谱系隔离：当前配置谱系名（DRL_<品种>_<周期>_<指纹>）——
             # 前端曲线/版本弹层按它请求 /rounds?model=... / /versions?name=...
             "strategy_drl_lineage": _cur_lineage,
@@ -1861,6 +1932,11 @@ class EvolveEngine(EvolveObservationsMixin):
             "stall_rounds": self._stall_rounds,
             "factor_interval": self._factor_miner_interval,
             "strategy_interval": self._strategy_drl_interval,
+            # 2026-10 软件强制：策略DRL 训练开关（**实际生效值**，恒 False）——
+            # 前端只读状态用它显示"已停用"，而不是让人以为还能开。
+            "strategy_enabled": self._strategy_effective_enabled(),
+            "strategy_disabled_reason": ("" if STRATEGY_TRAINING_ENABLED
+                                         else STRATEGY_DISABLED_REASON),
             "engine_rolling_window": self._rolling_window,
             "engine_rollback_threshold": self._rollback_threshold,
             "tasks_alive": tasks_alive,
@@ -1913,8 +1989,10 @@ class EvolveEngine(EvolveObservationsMixin):
             "engine_timeframe": getattr(settings, "engine_timeframe", "") or settings.default_timeframe,
             "factor_interval": int(self._factor_miner_interval),
             "strategy_interval": int(self._strategy_drl_interval),
-            # 2026-10 架构决策：策略DRL 配置开关（false=训练循环/观测/门链不触发）
-            "strategy_enabled": bool(getattr(settings, "strategy_enabled", False)),
+            # 2026-10 架构决策 + 软件强制：策略DRL 开关只读展示，**实际生效值**恒为
+            # False（STRATEGY_TRAINING_ENABLED=False）——面板据此显示"已停用"；
+            # 写入口径见 apply_config（一律强制回 False）。
+            "strategy_enabled": self._strategy_effective_enabled(),
             "engine_rolling_window": int(self._rolling_window),
             "engine_rollback_threshold": float(self._rollback_threshold),
             # 2026-10 遗留清理（项 1）：3 个原"死设置"补字段后成为可热改项
@@ -2088,8 +2166,14 @@ class EvolveEngine(EvolveObservationsMixin):
             if "strategy_enabled" in changes and changes["strategy_enabled"] is not None:
                 if not isinstance(changes["strategy_enabled"], bool):
                     raise ValueError("strategy_enabled 必须是布尔值")
-                pending.append(("strategy_enabled",
-                                changes["strategy_enabled"], None))
+                # 2026-10 软件强制：策略 DRL 训练已放弃——非布尔仍然报错（接口契约
+                # 不放松），但布尔值一律强制为 STRATEGY_TRAINING_ENABLED（当前 False）。
+                # 用户试图开启时告警一次：参数仍可提交（不 400），生效值恒为 False。
+                _forced = bool(STRATEGY_TRAINING_ENABLED
+                               and changes["strategy_enabled"])
+                if changes["strategy_enabled"] and not STRATEGY_TRAINING_ENABLED:
+                    _warn_strategy_forced_once(True)
+                pending.append(("strategy_enabled", _forced, None))
             _check("strategy_interval", "strategy_interval", "_strategy_drl_interval",
                    conv=int, min_v=1)
             _check("engine_rolling_window", "engine_rolling_window", "_rolling_window",
@@ -2448,7 +2532,14 @@ class EvolveEngine(EvolveObservationsMixin):
                              self._factor_miner_interval, "因子挖掘", pipeline="factor_miner")
 
     async def _strategy_drl_loop(self) -> None:
-        """策略 DRL 持续训练循环（首个训练延迟 30s；因子挖掘优先，见 yield_to）。"""
+        """策略 DRL 持续训练循环（首个训练延迟 30s；因子挖掘优先，见 yield_to）。
+
+        2026-10 软件强制：常量关闭时**直接不进入循环体**（防御性兜底——本协程
+        正常不会被创建/重建，但任何绕过 _loop_factories 的直接调用也不得训练）。
+        """
+        if not STRATEGY_TRAINING_ENABLED:
+            log.warning("[evolve] 策略DRL循环未启动：%s", STRATEGY_DISABLED_REASON)
+            return
         await self._run_loop(self._strategy_drl_status, self._train_strategy_drl_once,
                              self._strategy_drl_interval, "策略DRL",
                              start_delay=30, pipeline="strategy_drl",
@@ -2464,14 +2555,17 @@ class EvolveEngine(EvolveObservationsMixin):
         """训练循环名 → 协程工厂。清单单一来源，避免多处硬编码走偏。
 
         2026-10 架构决策（用户拍板）：放弃策略DRL、保留因子DRL→因子信号直通
-        （combo 路径）。strategy_enabled=false 时即"配置关闭"——
-        本清单是启动/恢复/保活监督共用的唯一来源，不注册即整条链（训练循环、
-        观测、门链）都不再触发；代码保留完整（可逆，改回 true 即恢复）。
+        （combo 路径）。本清单是启动/恢复/保活监督共用的唯一来源，不注册即整条链
+        （训练循环、观测、门链）都不再触发；代码保留完整（可逆）。
+
+        **软件强制（2026-10，用户拍板）**：`STRATEGY_TRAINING_ENABLED=False` 时，
+        无论 settings.strategy_enabled（配置文件 / 接口 / 热改）传什么，都不注册
+        evolve_strategy_drl —— 自动进化循环不再启动策略训练。改回常量 True 即恢复。
         """
         out = {
             "evolve_factor_miner": self._factor_miner_loop,
         }
-        if getattr(settings, "strategy_enabled", False):
+        if STRATEGY_TRAINING_ENABLED and getattr(settings, "strategy_enabled", False):
             out["evolve_strategy_drl"] = self._strategy_drl_loop
         return out
 
@@ -4312,6 +4406,19 @@ class EvolveEngine(EvolveObservationsMixin):
             log.warning("[evolve] 加载级联因子配方失败: %s", e)
             return None
 
+    def _active_pipelines(self) -> tuple[str, ...]:
+        """本轮标的轮换需要集齐的管线（`_mark_pipeline_done` 的判定基准）。
+
+        2026-10 软件强制：策略DRL训练被常量关闭后，strategy_drl 永远不会调用
+        `_mark_pipeline_done`（循环不注册 + 手动触发被拒）——若仍按全 2 条判定，
+        品种池 ≥2 时因子挖掘会**永久钉在第一个品种**（用户看到"训练池 3 个品种"
+        却只训 BTC，"全力因子挖掘"静默退化成单品种）。故只等实际会跑的管线。
+        可逆：常量改回 True 且配置开时，语义与旧版完全一致（两管线齐全才切换）。
+        """
+        if STRATEGY_TRAINING_ENABLED and getattr(settings, "strategy_enabled", False):
+            return self._models
+        return tuple(m for m in self._models if m != "strategy_drl")
+
     def _next_symbol(self) -> str:
         """返回当前训练标的（两管线共享，不递增）。
 
@@ -4327,10 +4434,12 @@ class EvolveEngine(EvolveObservationsMixin):
         仅在真实执行了一次训练（含失败/跳过后的完成）后调用，挂在各
         _train_*_once 的 finally 里。因子挖掘优先级最低（它是链路源头，
         需要先给下游产出因子），因此只有全部管线都完成后才推进标的。
-        目标数取 len(self._models)（元策略训练管线移除后为 2），避免再硬编码。
+        目标管线取 self._active_pipelines()（软件强制关闭策略训练后只剩
+        factor_miner，避免轮换永远凑不齐而卡死；旧口径为 len(self._models)）。
         """
         self._cycle_pipelines_done.add(pipeline)
-        if len(self._cycle_pipelines_done) >= len(self._models):
+        _need = self._active_pipelines()
+        if all(p in self._cycle_pipelines_done for p in _need):
             self._cycle_pipelines_done.clear()
             self._symbol_idx += 1
             nxt = self._symbols[self._symbol_idx % len(self._symbols)]

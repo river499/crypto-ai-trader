@@ -156,9 +156,15 @@ def test_evolve_config_api_reports_legacy_keys(monkeypatch):
     assert r.json()["legacy_keys"] == ["evolve_symbols"], "面板拿不到漏迁告警"
 
 
-def test_panel_legacy_warning_wired_in_three_places():
-    """面板提示块三处接线（ref 声明 / fetchEvolveConfig 赋值 / setup 导出）齐备，
-    且提示块内只用文字+颜色（仓库约定：视图内不得出现文本告警字符）。
+def test_legacy_warning_wired_in_remaining_surfaces():
+    """漏迁旧键告警的现有接线面（2026-10-11 AI 参数面板整体下线后）。
+
+    仍在的两处（正向断言，缺一不可）：
+      · 启动告警：settings 导入时 detect_legacy_param_keys() 命中即 log.warning
+      · API 面：GET /api/evolve/config 返回 legacy_keys（见 test_evolve_config_api_reports_legacy_keys）
+    已退休的 UI 面（反向断言，防复活）：
+      · 面板提示块（v-if="aiLegacyKeys.length"）与面板本体
+    JS 侧数据管线（ref / fetchEvolveConfig 赋值 / setup 导出）保留：面板若回归，数据源即刻可用。
     """
     fe = (ROOT / "web/static/index.html").read_text(encoding="utf-8")
     assert "const aiLegacyKeys = ref([])" in fe, "缺 ref 声明"
@@ -167,7 +173,11 @@ def test_panel_legacy_warning_wired_in_three_places():
     body = fe[start:fe.find("\n    async function ", start + 10)]
     assert "aiLegacyKeys.value = " in body and "d.legacy_keys" in body, "fetchEvolveConfig 未赋值"
     assert "aiMeta, aiGroupOpen, aiLegacyKeys," in fe, "setup 未导出 aiLegacyKeys"
-    assert 'v-if="aiLegacyKeys.length"' in fe and "aiLegacyKeys.join" in fe, "模板缺提示块"
-    blk_start = fe.find('v-if="aiLegacyKeys.length"')
-    blk = fe[blk_start:fe.find('v-for="g in aiMeta.groups"', blk_start)]
-    assert "⚠" not in blk, "提示块不得出现文本告警字符"
+    # UI 面已随面板下线：提示块与面板本体都不得复活
+    assert 'v-if="aiLegacyKeys.length"' not in fe, "面板提示块已下线，不得复活"
+    assert "aiLegacyKeys.join" not in fe, "面板提示块已下线，不得复活"
+    assert "AI 参数中心" not in fe, "AI 参数面板已下线"
+    # 启动告警是仍生效的真源，必须接线
+    st = (ROOT / "config/settings.py").read_text(encoding="utf-8")
+    assert "_legacy_keys = detect_legacy_param_keys()" in st, "启动漏迁告警未接线"
+    assert "if _legacy_keys:" in st, "启动漏迁告警缺命中分支"

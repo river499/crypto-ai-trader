@@ -1,8 +1,8 @@
 {
  "file": "web\\static\\index.html",
- "size_bytes": 665846,
- "sha256": "b0f2a9c52c345cfefcaed1ae8ee6602dbe867393843dcf7219950dbff17abf16",
- "mtime_utc": "2026-10-08T04:28:07Z",
+ "size_bytes": 604697,
+ "sha256": "c6309024dd5d337af2d7f5a12bbb7857593d6f7519463626560883f510ce87e8",
+ "mtime_utc": "2026-10-11T03:50:38Z",
  "scripts": 5,
  "style_blocks": 1,
  "checks": {
@@ -16,5 +16,5 @@
   "静态引用 # i-lock 未在文档中找到 id（可能是模板条件渲染，仅警告）",
   "静态引用 # i-warn 未在文档中找到 id（可能是模板条件渲染，仅警告）"
  ],
- "built_at": "2026-10-08T04:28:16Z"
+ "built_at": "2026-10-11T03:53:30Z"
 }

@@ -1,5 +1,8 @@
-"""AI 参数注册表契约：71 个参数字段（5 组前缀）全覆盖 + 元数据完整 + 分组有效
+"""AI 参数注册表契约：74 个参数字段（5 组前缀）全覆盖 + 元数据完整 + 分组有效
 + 与引擎的边界/键集单向一致（注册表服从 drl/evolve_engine.py）。
+
+2026-10 软件强制（用户拍板）：注册表 74 项**全保留**（强制默认值的文档 + 配置门禁的
+派生依据），但可编辑面只剩「品种 / 周期」2 项——见 test_editable_surface_frozen_*。
 """
 import ast
 import re
@@ -108,6 +111,39 @@ def test_registry_shape_for_ui():
                 assert key in p, f"{g['key']}.{p.get('key')} 缺 {key}"
         total += len(g["params"])
     assert total == 74  # 71→74：见 test_registry_covers_all_param_fields 的说明
+
+
+def test_editable_surface_frozen_to_symbols_and_timeframe():
+    """2026-10 软件强制（用户拍板）：可编辑面只剩「品种 / 周期」两把钥匙。
+
+    注册表条目**一个都不能删**（它们是软件强制默认值的文档 + validate_config 的
+    派生依据 + 前端只读展示），但 editable 必须只剩 2 项：UI 靠 p.editable 决定
+    是否渲染输入框，标错就会渲染出"改完保存必被 API 拒"的假可编辑项。
+    EDITABLE_KEYS 是唯一真源；本用例同时锁常量与函数返回值（防两处漂移）。
+    """
+    from config.ai_params import EDITABLE_KEYS, PARAMS, editable_keys, registry
+    assert set(EDITABLE_KEYS) == {"engine_symbols", "engine_timeframe"}
+    assert editable_keys() == {"engine_symbols", "engine_timeframe"}
+    assert len(PARAMS) == 74, "注册表条目不得因软件强制而删除"
+    flagged = sorted(k for k, m in PARAMS.items() if m["editable"])
+    assert flagged == ["engine_symbols", "engine_timeframe"], flagged
+    # registry() 透给前端的 editable 必须与 editable_keys() 同口径（不是 _TABLE 的历史标记）
+    reg_flag = sorted(p["key"] for g in registry()["groups"]
+                      for p in g["params"] if p["editable"])
+    assert reg_flag == flagged, f"registry 与 editable_keys 口径分裂: {reg_flag}"
+
+
+def test_software_forced_params_keep_recommended_docs():
+    """软件强制的 72 项仍须保留推荐值/说明（内置值可被审计，不是黑洞）。"""
+    from config.ai_params import PARAMS, editable_keys
+    forced = [k for k in PARAMS if k not in editable_keys()]
+    assert len(forced) == 72, f"软件强制项数量异常: {len(forced)}"
+    for k in forced:
+        meta = PARAMS[k]
+        assert meta["desc"], f"{k} 缺 desc（强制内置值也得说清是什么）"
+    # 代表性强参数必须保留推荐值（用户拍板的"软件强制默认值"就写在这里）
+    for k in ("factor_episodes", "strategy_enabled", "engine_rolling_window"):
+        assert "recommended" in PARAMS[k], f"{k} 缺 recommended（强制默认值丢失）"
 
 
 def test_list_annotations_get_list_type():
