@@ -315,7 +315,8 @@ def test_curve_tooltip_fields_are_honest():
     assert "const isFactor = evolveCurveModel.value === 'factor_miner';" in HTML
     assert "if (d === -9.0 || d === 0) return '—';" in HTML, "哨兵/占位未拦成「—」"
     assert "const _decayLabel = isFactor ? 'IC落差' : '衰减';" in HTML, "同列两种量纲的标签未分开"
-    assert "const _oosTxt = (isFactor && !r.oos_ret) ? '—' : num(r.oos_ret);" in HTML
+    assert "const _oosTxt = (isFactor && (!r.oos_ret || r.oos_ret === -9.0)) ? '—' : num(r.oos_ret);" in HTML, \
+        "oos_ret 的哨兵(-9.0)/占位(0.0)未拦成「—」"
     assert "const _posTxt = (isFactor && !r.position_ratio) ? '—' : num(r.position_ratio);" in HTML
     # 旧写法（直接打印三个可能为占位的数字）不得复活
     assert "OOS=${num(r.oos_ret)} 衰减=${num(r.decay)} 仓位=${num(r.position_ratio)}" not in HTML, \

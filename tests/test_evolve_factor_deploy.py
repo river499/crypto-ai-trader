@@ -624,3 +624,77 @@ async def test_ok_round_logs_real_decay(tmp_path, monkeypatch):
     finally:
         if _symbol:
             _cleanup(f"evolve_combo_{_symbol.replace('/', '_')}")
+
+
+# ============ 2026-10 修复：轮次落库的 oos_ret 不再是占位 0.0 ============
+
+def test_fm_oos_ret_helper_guards():
+    """_fm_oos_ret：真实值透传；缺键/None/NaN/坏值落**哨兵**而不是 0.0。
+
+    oos_ret 的 0.0 有真实含义（窗口不赚不亏），拿它当"没测"会让曲线说谎。
+    """
+    from drl.evolve_engine import _fm_oos_ret
+    from drl.factor_miner import FACTOR_OOSRET_NA
+    assert _fm_oos_ret({"oos_ret": -0.1556}) == -0.1556
+    assert _fm_oos_ret({"oos_ret": 0.0}) == 0.0                # 真实零收益仍可表达
+    assert _fm_oos_ret({"oos_ret": FACTOR_OOSRET_NA}) == FACTOR_OOSRET_NA
+    assert _fm_oos_ret({}) == FACTOR_OOSRET_NA != 0.0          # 缺键=未测量 → 哨兵
+    assert _fm_oos_ret(None) == FACTOR_OOSRET_NA
+    assert _fm_oos_ret({"oos_ret": float("nan")}) == FACTOR_OOSRET_NA
+    assert _fm_oos_ret({"oos_ret": None}) == FACTOR_OOSRET_NA
+    assert _fm_oos_ret({"oos_ret": "bad"}) == FACTOR_OOSRET_NA
+
+
+async def test_ok_round_logs_real_oos_ret(tmp_path, monkeypatch):
+    """factor_miner 轮次必须把训练实测的样本外净收益写进 evolve_rounds（此前 501/501 全 0）。
+
+    现场取证：5 条 _log_round("factor_miner", ...) 都没传 oos_ret ⇒ 落库恒为函数默认
+    0.0，而浮窗把它当真实 OOS 收益显示（对照：策略路径 DRL_* 行 344/501 非 0）。
+    """
+    import drl.evolve_engine as ev
+    from backtest.data_loader import generate_demo
+    from drl.factor_miner import FACTOR_OOSRET_NA
+    eng = _engine(tmp_path)
+    eng._rolling_window = 200
+    df = generate_demo(timeframe="1h", n=400, seed=42)
+
+    async def _stub_fetch(symbol="", bars: int = 0):
+        return df
+    monkeypatch.setattr(eng, "_fetch_latest_data", _stub_fetch)
+    result = _factor_result()          # 走"安检通过 → status=ok"路径
+    result["oos_ret"] = -0.1556
+    monkeypatch.setattr(ev, "train_factor_miner",
+                        lambda df_, mat=None, cfg=None, on_progress=None: result)
+    monkeypatch.setattr(eng.zoo, "save_agent",
+                        lambda agent, name, *, meta=None, is_best=True: None)
+
+    async def _stub_refresh(name, symbol, df_, version):
+        return None
+    monkeypatch.setattr(eng, "_refresh_factor_strategy_backtest", _stub_refresh)
+
+    added = []
+    monkeypatch.setattr(eng.db.session_obj, "add", added.append)
+
+    _symbol = None
+    try:
+        await eng._train_factor_miner_once(force=True)
+        await asyncio.sleep(0)
+        rows = [r for r in added if hasattr(r, "oos_ret")]
+        assert rows, "本轮必须落库一条 EvolveRound"
+        assert rows[-1].oos_ret == -0.1556, (
+            f"oos_ret 必须是训练实测值，实际 {rows[-1].oos_ret}")
+        assert rows[-1].status == "ok"
+        _symbol = eng._factor_miner_status["symbol"]
+
+        # 未测量（桩结果缺 oos_ret 键）→ 哨兵，而不是 0.0
+        added.clear()
+        del result["oos_ret"]
+        await eng._train_factor_miner_once(force=True)
+        await asyncio.sleep(0)
+        rows2 = [r for r in added if hasattr(r, "oos_ret")]
+        assert rows2 and rows2[-1].oos_ret == FACTOR_OOSRET_NA != 0.0, (
+            "未测量的样本外收益必须落哨兵，不得落 0.0 冒充'窗口不赚不亏'",
+            [r.oos_ret for r in rows2])
+    finally:
+        if _symbol:
+            _cleanup(f"evolve_combo_{_symbol.replace('/', '_')}")

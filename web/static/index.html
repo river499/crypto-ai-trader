@@ -5469,7 +5469,9 @@ const app = createApp({
                       //    0.0 是修复前的占位值（与"真实零落差"无法区分）⇒ 两者都显示 —
                       //  · 策略行 decay 仍是 [0,1] 比例 ⇒ 标签保留「衰减」（同列两种量纲，
                       //    标签必须分开，否则两条管线对照会误读）
-                      //  · factor 行 oos_ret / position_ratio 的 0 亦为修复前占位（尚未接线 / 当年未传参）⇒ 显示 —
+                      //  · factor 行 oos_ret：真实口径已接（窗口累计收益**比例**，与策略行同量纲）；
+                      //    仍不可得时引擎写哨兵 −9.0（= −900%，sign 仓位下可证明不可达）；
+                      //    2026-10 修复前的老行是占位 0.0（无法与"真实零收益"区分）⇒ 三者都显示 —
                       const isFactor = evolveCurveModel.value === 'factor_miner';
                       const _decayTxt = (() => {
                         const d = r.decay;
@@ -5480,7 +5482,7 @@ const app = createApp({
                         }
                         return num(d);
                       })();
-                      const _oosTxt = (isFactor && !r.oos_ret) ? '—' : num(r.oos_ret);
+                      const _oosTxt = (isFactor && (!r.oos_ret || r.oos_ret === -9.0)) ? '—' : num(r.oos_ret);
                       const _posTxt = (isFactor && !r.position_ratio) ? '—' : num(r.position_ratio);
                       const _decayLabel = isFactor ? 'IC落差' : '衰减';
                       return `${r.symbol||''} ${r.timeframe||''} 轮${r.round_no||r.id}<br/>` +

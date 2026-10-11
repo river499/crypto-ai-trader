@@ -657,6 +657,158 @@ def test_factor_miner_decay_sentinel_when_not_applicable(monkeypatch):
     assert res["meta"]["decay_reason"], "哨兵必须带原因（供前端「—」提示）"
 
 
+# ============ T6d. 轮次 oos_ret（样本外净收益）不得写占位 0.0 ============
+
+def test_factor_oos_ret_is_measured_not_placeholder_zero():
+    """集成（3 seed）：oos_ret 必须是实测的窗口累计净收益（比例量纲），
+    与 helper 输出逐位一致，非 0.0、非哨兵。
+
+    现场取证：factor_miner 的 5 条 _log_round 都没传 oos_ret ⇒ 501/501 落库 0.0，
+    而浮窗把它当真实 OOS 收益显示（对照：策略路径 DRL_* 行 344/501 非 0）。
+    """
+    import drl.factor_miner as fm_mod
+    from drl.factor_miner import FACTOR_OOSRET_NA, train_factor_miner
+    df, mat, _ics = _directional_fixture()
+    cfg = {"episodes": 1, "n_episodes": 1, "ppo_epochs": 1, "mini_batch_size": 8,
+           "max_steps": 1, "ic_window": 30,
+           "fitness_mode": "net", "cost_per_turn": 0.002, "net_fitness_scale": 500.0}
+    vals = []
+    for seed in (42, 7, 11):
+        res = train_factor_miner(df, mat=mat, cfg={**cfg, "seed": seed})
+        m = res["meta"]
+        assert res["oos_ret"] == m["oos_ret"] and m["oos_ret_reason"] == ""
+        assert m["oos_ret_basis"] == ("compounded" if fm_mod.OOS_RET_COMPOUND else "sum")
+        assert res["oos_ret"] != 0.0, "不得是占位 0.0"
+        assert res["oos_ret"] != FACTOR_OOSRET_NA, res["oos_ret"]
+        # 硬下界（定理，任何行情都成立）：无杠杆 ±1 仓位亏不光还倒欠 ⇒ > −100%
+        assert res["oos_ret"] > -1.0, res["oos_ret"]
+        # 独立复算：同一 OOS 切片直接调 helper，逐位一致（不是只断言"不等于 0"）
+        n_val = m["train_bars"] + m["val_bars"]
+        diag = fm_mod._oos_net_return(res["composite"].iloc[n_val:],
+                                      df["close"].iloc[n_val:], 1, 0.002)
+        assert res["oos_ret"] == round(diag["value"], 6), (res["oos_ret"], diag["value"])
+        assert m["oos_gross"] == round(diag["gross"], 10)
+        assert m["oos_turnover"] == round(diag["turnover"], 6)
+        vals.append(res["oos_ret"])
+    assert any(v != 0.0 for v in vals), f"oos_ret 不得恒 0.0（实测 {vals}）"
+
+
+def test_factor_oos_ret_scale_guard_on_realistic_market():
+    """比例量纲护栏（**正常行情**）：oos_ret ∈ (−1, +1)，与策略路径同量纲。
+
+    注：下界 −1 是定理（无杠杆 ±1 仓位，见 sentinel 用例）；上界 +1 只在正常行情
+    成立——上面那个"完美预测"合成行情每根 +1% 且连乘 120 根，+219% 是**正确**的
+    复利结果（不是 bug），所以上界护栏必须放在真实感数据（generate_demo）上断言。
+    """
+    import drl.factor_miner as fm_mod
+    from drl.factor_miner import FACTOR_OOSRET_NA, train_factor_miner
+    from factors.engine import compute_factor_matrix
+    df = generate_demo(timeframe="5m", n=2000, seed=42)
+    mat = compute_factor_matrix(df)
+    cfg = {"episodes": 1, "n_episodes": 1, "ppo_epochs": 1, "mini_batch_size": 32,
+           "max_steps": 3, "ic_window": 120, "seed": 42,
+           "fitness_mode": "net", "cost_per_turn": 0.002, "net_fitness_scale": 500.0}
+    vals = []
+    for seed in (42, 7, 11):
+        res = train_factor_miner(df, mat=mat, cfg={**cfg, "seed": seed})
+        assert res["oos_ret"] not in (0.0, FACTOR_OOSRET_NA), res["oos_ret"]
+        assert -1.0 < res["oos_ret"] < 1.0, f"比例量纲越界: {res['oos_ret']}"
+        # 独立复算（同一 OOS 切片、同一 helper）
+        n_val = res["meta"]["train_bars"] + res["meta"]["val_bars"]
+        diag = fm_mod._oos_net_return(res["composite"].iloc[n_val:],
+                                      df["close"].iloc[n_val:], 1, 0.002)
+        assert res["oos_ret"] == round(diag["value"], 6), (res["oos_ret"], diag["value"])
+        vals.append(res["oos_ret"])
+    assert all(v != 0.0 for v in vals), vals
+
+
+def test_factor_oos_ret_matches_manual_compounding():
+    """手工复算锁定聚合口径：逐根 net_t = pos·fwd − turnover×cost（与 fitness 同一
+    记账源，逐根同额），复利 Π(1+net)−1；算术和分支 = N×net（同一 parts["net"]）。"""
+    import drl.factor_miner as fm_mod
+    from drl.factor_env import net_pnl_parts
+    idx = pd.date_range("2024-01-01", periods=40, freq="15min")
+    rng = np.random.default_rng(5)
+    ret = rng.normal(0.001, 0.004, 40)
+    close = pd.Series(100.0 * np.cumprod(1.0 + ret), index=idx)
+    combo = pd.Series(np.sin(np.arange(40.0)), index=idx)   # 有正负翻转 ⇒ 有换手
+    cost = 0.002
+    diag = fm_mod._oos_net_return(combo, close, 1, cost)
+    from factors.analysis import factor_turnover, forward_returns
+    pos = np.sign(combo.to_numpy(float))
+    fwd = np.nan_to_num(forward_returns(close, 1).to_numpy(float), nan=0.0)
+    turnover = factor_turnover(combo)
+    parts = net_pnl_parts(combo.to_numpy(float), fwd, turnover, cost)
+    net = pos * fwd - parts["cost"]
+    assert diag["value"] == pytest.approx(float(np.prod(1.0 + net) - 1.0), abs=1e-12)
+    # 与 fitness 同一记账：逐根均值 == fitness 消费的 net（同源、无边界项）
+    assert float(np.mean(net)) == pytest.approx(parts["net"], abs=1e-12)
+    assert diag["gross"] == parts["gross"] and diag["turnover"] == turnover
+    # 算术和分支 = net fitness 每根均值 × 根数（父任务给定的公式，逐位一致）
+    assert fm_mod.OOS_RET_COMPOUND is True
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(fm_mod, "OOS_RET_COMPOUND", False)
+        diag_sum = fm_mod._oos_net_return(combo, close, 1, cost)
+    assert diag_sum["value"] == pytest.approx(len(net) * parts["net"], abs=1e-12)
+
+
+def test_factor_oos_ret_sentinel_unreachable_by_construction(monkeypatch):
+    """哨兵不可达性（"会不会撞真实值"的正面论证）：
+
+    - 复利口径：逐根因子 1+net_t ∈ (0, 2) ⇒ 累计 ∈ (−1, +∞)，**下界 −1**，
+      −9.0（−900%）在值域外；长仓遇逐根腰斩的极端行情也只到 −1 附近。
+    - 算术和回退分支：Σ 可以到 −15（长仓遇崩塌资产）⇒ 由安全边界守卫拦成哨兵，
+      不会写成 −9.0 这种与真实值无法区分的脏数。
+    """
+    import drl.factor_miner as fm_mod
+    n = 30
+    idx = pd.date_range("2024-01-01", periods=n, freq="15min")
+    close = pd.Series(100.0 * (0.5 ** np.arange(n)), index=idx)   # 每根腰斩
+    combo = pd.Series(1.0, index=idx)                             # 恒定做多 ⇒ pos=+1
+    diag = fm_mod._oos_net_return(combo, close, 1, 0.002)
+    assert diag["reason"] == "" and diag["value"] != fm_mod.FACTOR_OOSRET_NA
+    assert diag["value"] > -1.0, "复利口径下界必须严格大于 −1（−100%）"
+    assert diag["value"] == pytest.approx(-1.0, abs=1e-6)
+
+    monkeypatch.setattr(fm_mod, "OOS_RET_COMPOUND", False)
+    diag_sum = fm_mod._oos_net_return(combo, close, 1, 0.002)
+    assert diag_sum["value"] == fm_mod.FACTOR_OOSRET_NA != 0.0
+    assert "物理下界" in diag_sum["reason"], diag_sum
+    # 守卫阈值高于哨兵本身，且高于"能四舍五入到哨兵"的邻域（4 位小数 → 半宽 5e-5）
+    guard = fm_mod.FACTOR_OOSRET_NA + fm_mod._SENTINEL_SAFE_MARGIN
+    assert fm_mod._SENTINEL_SAFE_MARGIN > 0
+    assert guard - fm_mod.FACTOR_OOSRET_NA > 5e-5, (
+        "任何可能四舍五入到 −9.0 的值（≤ −9.0+5e-5）都必须落在守卫阈值之下")
+
+
+def test_factor_oos_ret_sentinel_when_samples_insufficient():
+    """有效样本不足 → 哨兵 + 原因（绝不是 0.0）。"""
+    import drl.factor_miner as fm_mod
+    idx = pd.date_range("2024-01-01", periods=6, freq="15min")
+    close = pd.Series(np.linspace(100.0, 101.0, 6), index=idx)
+    combo = pd.Series([np.nan] * 4 + [1.0, -1.0], index=idx)   # 只有 2 个有效点
+    diag = fm_mod._oos_net_return(combo, close, 1, 0.002)
+    assert diag["value"] == fm_mod.FACTOR_OOSRET_NA != 0.0
+    assert "不足" in diag["reason"], diag
+
+
+def test_factor_oos_ret_sentinel_end_to_end(monkeypatch):
+    """不可得路径端到端：train_factor_miner 落哨兵 + meta 带原因。"""
+    import drl.factor_miner as fm_mod
+    from drl.factor_miner import FACTOR_OOSRET_NA, train_factor_miner
+    df, mat, _ics = _directional_fixture()
+    monkeypatch.setattr(fm_mod, "_oos_net_return", lambda *a, **k: {
+        "value": FACTOR_OOSRET_NA, "reason": "构造：OOS 段不可得",
+        "basis": "compounded", "gross": None, "turnover": None, "bars": 0})
+    res = train_factor_miner(df, mat=mat, cfg={
+        "episodes": 1, "n_episodes": 1, "ppo_epochs": 1, "mini_batch_size": 8,
+        "max_steps": 1, "ic_window": 30, "seed": 42,
+        "fitness_mode": "net", "cost_per_turn": 0.002, "net_fitness_scale": 500.0})
+    assert res["oos_ret"] == FACTOR_OOSRET_NA != 0.0, res["oos_ret"]
+    assert res["meta"]["oos_ret_reason"], "哨兵必须带原因（供前端「—」提示）"
+    assert res["meta"]["oos_gross"] is None and res["meta"]["oos_turnover"] is None
+
+
 def test_vol_penalty_unified():
     """验证环境与训练环境使用相同的 vol_penalty（M4 修复）。"""
     from drl.agent import train_drl

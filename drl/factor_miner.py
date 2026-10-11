@@ -17,6 +17,9 @@
 - position_ratio: 组合因子隐含持仓非零的样本外 bar 占比（轮次落库用，真实测量）
 - decay: 样本外衰减 = 验证段 rank IC − 样本外 rank IC（落差口径；不可判定时为
   哨兵 FACTOR_DECAY_NA，绝不写 0.0 冒充"零衰减"，语义见 _factor_decay）
+- oos_ret: 样本外段组合因子隐含仓位（pos=sign(combo)）的**窗口累计净收益（比例）**
+  —— 与 net fitness 同一套记账（net_pnl_parts）换到 OOS 段；不可得时为哨兵
+  FACTOR_OOSRET_NA（绝不写 0.0），语义与聚合方式见 _oos_net_return
 """
 import copy
 import logging
@@ -29,8 +32,9 @@ import pandas as pd
 
 from . import factor_env
 from .agent import ACAgent
-from .factor_env import FactorMiningEnv
-from factors.analysis import _spearman, factor_quality_gate, forward_returns
+from .factor_env import FactorMiningEnv, net_pnl_parts
+from factors.analysis import (_spearman, factor_quality_gate, factor_turnover,
+                              forward_returns)
 from factors.mining import composite_factor
 
 log = logging.getLogger(__name__)
@@ -41,6 +45,32 @@ log = logging.getLogger(__name__)
 # 前端可据此把该值渲染成「—」（本哨兵只在 factor_miner 轮次出现，策略路径
 # 的 decay 是 [0,1] 比例口径，两者量纲不同，标签应分别写「IC 落差」/「衰减」）。
 FACTOR_DECAY_NA = -9.0
+
+# 轮次 oos_ret 的"不适用"哨兵（列同样 FLOAT NOT NULL，写不了 NULL）。
+# **可达性论证（哨兵不可能与真实值相撞）**：oos_ret 是 ±1 名义、无杠杆仓位在
+# OOS 窗口上的**累计收益比例**（复利口径，见 _oos_net_return / OOS_RET_COMPOUND）。
+# 逐根因子恒为 1 + pos·r − flip·cost，其中 pos·r > −1（无杠杆、单根反向跳变
+# <100%）⇒ 连乘结果 ∈ (−1, +∞) ⇒ 真实值下界 −1（−100%，满仓亏光），−9.0
+# （−900%）落在值域之外，**可证明不可达**。
+# 双保险：_oos_net_return 对任何 ≤ −8.0 的计算值（含算术和回退分支可能产生的
+# 越界值）一律判不可得并写哨兵 ⇒ 即便聚合方式被改也不会撞值。
+FACTOR_OOSRET_NA = -9.0
+
+# oos_ret 聚合方式（一行回退）：
+#   True （默认）= 复利累计 Π(1+net_t) − 1 —— 有上文的"下界 −1"证明，且与策略
+#                  路径同量纲（drl/env.py: total_ret = Π(1+ret_pct/100)，
+#                  agent.py 的 oos_ret 即该累计值 ⇒ DRL_* 行 ∈ [−1, +∞)，
+#                  实测 [−0.198, +0.090]，同一条浮窗可直接对照）。
+#   False        = 算术和 Σnet_t（= N × (mean(sign·fwd) − turnover×cost)，即
+#                  net fitness 每根均值 × 根数的直接外推）。注意该分支**没有**
+#                  −1 下界：长仓遇单边崩塌资产时 Σpos·r 可以到 −50（P 每根腰斩
+#                  ⇒ −0.5/根），⇒ 会与 −9.0 哨兵相撞；该分支因此依赖下面
+#                  "≤ −8.0 判不可得"的兜底守卫（撞不出脏值，代价是极端真实值
+#                  会显示成「—」）。
+OOS_RET_COMPOUND = True
+
+# 哨兵安全边界：计算值 ≤ −8.0（可能四舍五入到 −9.0 的邻域）→ 判不可得写哨兵。
+_SENTINEL_SAFE_MARGIN = 1.0
 
 
 def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
@@ -289,6 +319,14 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
               else _rank_ic_of(combo.iloc[env.n_val:], close.iloc[env.n_val:], h))
     decay, decay_reason = _factor_decay(val_ic, oos_ic)
 
+    # ---- 2026-10 接线修复：轮次 oos_ret（样本外净收益）不再写占位 0.0 ----
+    # 与 net fitness 同一套记账（net_pnl_parts），只是换到 OOS 段并按窗口累计；
+    # OOS 段 turnover/cost 用与 fitness 同源的 factor_turnover（安检门 report 里的
+    # turnover 即同一函数同一切片，值一致）。
+    oos_diag = _oos_net_return(combo.iloc[env.n_val:], close.iloc[env.n_val:],
+                               h, cost_per_turn)
+    oos_ret = float(oos_diag["value"])
+
     meta = {
         "algo": "ppo",
         "h": h, "ic_window": ic_window, "max_steps": max_steps,
@@ -315,11 +353,19 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
         "decay": round(decay, 4),
         "decay_basis": "rank_ic_drop",
         "decay_reason": decay_reason,
+        # 样本外净收益（oos_ret 列）：口径 + 参照量 + 不可得原因
+        "oos_ret": round(oos_ret, 6),
+        "oos_ret_basis": oos_diag["basis"],
+        "oos_ret_reason": oos_diag["reason"],
+        "oos_gross": (None if oos_diag["gross"] is None
+                      else round(float(oos_diag["gross"]), 10)),
+        "oos_turnover": (None if oos_diag["turnover"] is None
+                         else round(float(oos_diag["turnover"]), 6)),
         "position_ratio": round(position_ratio, 6),
     }
     log.info("[factor_miner] 口径=%s(clip=%s) 验证段：turnover=%.4f gross=%s cost=%s "
              "net=%s → best_fitness=%.4f；position_ratio=%.4f；decay=%s（val_ic=%s "
-             "oos_ic=%s%s）",
+             "oos_ic=%s%s）；oos_ret=%s（%s；oos_gross=%s oos_turnover=%s%s）",
              fitness_mode, net_clip, float(_val_parts.get("turnover") or 0.0),
              "n/a" if meta["val_gross"] is None else f"{meta['val_gross']:.3e}",
              "n/a" if meta["val_cost"] is None else f"{meta['val_cost']:.3e}",
@@ -336,12 +382,83 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
         "composite": combo,
         "report": report,
         "meta": meta,
-        # 轮次落库用（evolve_engine._log_round(position_ratio=..., decay=...)）：
-        # 组合因子隐含持仓的真实统计量 + 真实样本外衰减，替代此前"从未传入 ⇒
-        # 一律默认 0.0"的两个占位值。
+        # 轮次落库用（evolve_engine._log_round(position_ratio=..., decay=...,
+        # oos_ret=...)）：组合因子隐含持仓的真实统计量 + 真实样本外衰减 +
+        # 真实样本外净收益，替代此前"从未传入 ⇒ 一律默认 0.0"的三个占位值。
         "position_ratio": round(position_ratio, 6),
         "decay": round(decay, 4),
+        "oos_ret": round(oos_ret, 6),
     }
+
+
+def _per_bar_net(pos: np.ndarray, fwd: np.ndarray,
+                 cost_per_bar: float) -> np.ndarray:
+    """逐根净收益 net_t = pos_t·fwd_t − cost_per_bar。
+
+    cost_per_bar 直接取 net fitness 的 `net_pnl_parts()["cost"]`（= turnover ×
+    cost_per_turn，**每根**都记这份平均换手成本）——与 fitness 同一记账、逐位同源，
+    不另立"按翻转根计费"的第二套口径（那会引入首根边界差、并与 fitness 漂移）。
+    逐根均值因此恒等于 fitness 消费的 net（见 test_factor_oos_ret_matches_manual）。
+    """
+    return (np.asarray(pos, dtype=float) * np.asarray(fwd, dtype=float)
+            - float(cost_per_bar))
+
+
+def _oos_net_return(combo_slice: pd.Series, close_slice: pd.Series, h: int,
+                    cost_per_turn: float) -> dict:
+    """OOS 段隐含仓位的窗口累计净收益（**比例**，不是百分数）—— 返回诊断 dict。
+
+    返回 ``{"value","reason","basis","gross","turnover","bars"}``：
+      value   = 真实累计净收益；不可得时 = 哨兵 FACTOR_OOSRET_NA（绝不写 0.0）
+      reason  = 不可得原因（空串=value 是真实值）
+      basis   = "compounded"（Π(1+net_t)−1）或 "sum"（Σnet_t，回退开关）
+      gross/turnover = 同一记账的每根方向收益与换手率（供前端/报告交叉核对）
+
+    口径（与 net fitness **同一记账源 net_pnl_parts**，只是换到 OOS 段并按窗口累计）：
+      pos_t = sign(combo_t)（±1 名义、无杠杆，与 fitness 的 gross 同口径）
+      net_t = pos_t·fwd_t − cost（cost = turnover_oos × cost_per_turn，逐根同额）
+      默认复利累计：oos_ret = Π(1 + net_t) − 1
+      —— 与策略路径同量纲（drl/env.py 的 total_ret 就是连乘口径），且逐根因子 > 0
+      ⇒ 值域 (−1, +∞)，这正是 FACTOR_OOSRET_NA(−9.0) 不可达的证明依据。
+      回退（OOS_RET_COMPOUND=False）改算术和 Σnet_t = N × (gross − turnover×cost)：
+      该分支**没有** −1 下界，靠 `_SENTINEL_SAFE_MARGIN` 兜底守卫保证哨兵仍不可达。
+
+    不可得条件：有效样本对 <10 / 逐根净收益非有限 / 存在使无杠杆仓位单根亏光的
+    反向跳变（1+net_t ≤ 0）/ 累计值越过哨兵安全边界（≤ −8.0）。
+    """
+    s = combo_slice.to_numpy(dtype=float)
+    fwd = forward_returns(close_slice, h).to_numpy(dtype=float)
+    mask = np.isfinite(s) & np.isfinite(fwd)
+    bars = int(mask.sum())
+    basis = "compounded" if OOS_RET_COMPOUND else "sum"
+    na = {"value": FACTOR_OOSRET_NA, "basis": basis,
+          "gross": None, "turnover": None, "bars": bars}
+    if bars < 10:
+        return {**na, "reason": f"OOS 段有效样本对不足 10（{bars}）"}
+    turnover = float(factor_turnover(combo_slice))
+    parts = net_pnl_parts(s, fwd, turnover, cost_per_turn)  # 与 fitness 同一记账源
+    net_bar = _per_bar_net(parts["pos"], parts["fwd"], parts["cost"])
+    if not np.all(np.isfinite(net_bar)):
+        return {**na, "reason": "逐根净收益含非有限值"}
+    if OOS_RET_COMPOUND:
+        factors = 1.0 + net_bar
+        if float(np.min(factors)) <= 0.0:
+            return {**na, "gross": parts["gross"], "turnover": turnover,
+                    "reason": "存在使无杠杆 ±1 仓位单根亏光的反向跳变（1+net≤0）"}
+        value = float(np.prod(factors) - 1.0)
+    else:
+        # 与 net fitness 每根均值 × 根数完全一致（同一 parts["net"]，不另算）
+        value = float(len(net_bar) * parts["net"])
+    if not np.isfinite(value):
+        return {**na, "gross": parts["gross"], "turnover": turnover,
+                "reason": "累计净收益非有限值"}
+    if value <= FACTOR_OOSRET_NA + _SENTINEL_SAFE_MARGIN:
+        # 兜底守卫：把可能四舍五入到哨兵的计算值一律判不可得（哨兵不可达的保证）
+        return {**na, "gross": parts["gross"], "turnover": turnover,
+                "reason": (f"累计净收益 {value:.4f} 越过无杠杆 ±1 仓位物理下界"
+                           f"（≤{FACTOR_OOSRET_NA + _SENTINEL_SAFE_MARGIN:.1f}），判不可得")}
+    return {"value": value, "reason": "", "basis": basis,
+            "gross": float(parts["gross"]), "turnover": turnover, "bars": bars}
 
 
 def _rank_ic_of(factor_slice: pd.Series, close_slice: pd.Series,

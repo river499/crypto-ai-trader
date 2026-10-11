@@ -44,6 +44,32 @@ NET_FITNESS_CLIP = False
 _FEAT_PER_FACTOR = 6
 
 
+def net_pnl_parts(factor_values, fwd, turnover: float,
+                  cost_per_turn: float) -> dict:
+    """net 口径的**单一记账源**：逐根方向收益 gross、换手成本 cost、净收益 net。
+
+    2026-10（轮次 oos_ret 接线）抽出的共享算式：`_composite_parts` 的 net 奖励路径
+    与 `drl/factor_miner.py` 的轮次样本外净收益都从这里取数——两条链路各自写一份
+    等价算式迟早漂移（曲线显示的收益与 fitness 判的分不再是同一个东西）。
+
+    gross = mean(sign(组合因子) × fwd)：跟随因子方向的每根 K 线平均收益（±1 名义
+            仓位，无杠杆；方向错则亏 fwd）
+    cost  = turnover × cost_per_turn：方向翻转的换手成本（cost_per_turn 是**双边**
+            费率，fee 0.1% ⇒ 0.002）
+    net   = gross − cost（每根平均净收益）
+
+    返回 {"gross","cost","net","pos","fwd"}；pos/fwd 是逐根数组，供调用方按同一
+    记账做累计/分位统计（数组与标量同源，不得另行计算 sign/nan 处理）。
+    数值路径与原实现逐位一致（同一批 numpy 运算、同一顺序），由
+    tests/test_drl_optimizations.py::test_factor_net_fitness_matches_manual 锁定。
+    """
+    fwd_a = np.nan_to_num(np.asarray(fwd, dtype=float), nan=0.0)
+    pos = np.nan_to_num(np.sign(np.asarray(factor_values, dtype=float)), nan=0.0)
+    gross = float(np.mean(pos * fwd_a)) if len(fwd_a) else 0.0
+    cost = float(turnover) * float(cost_per_turn)
+    return {"gross": gross, "cost": cost, "net": gross - cost, "pos": pos, "fwd": fwd_a}
+
+
 class FactorMiningEnv:
     """RL 因子组合挖掘环境（gym 风格：reset/step）。"""
 
@@ -293,11 +319,9 @@ class FactorMiningEnv:
             # 奖励 reward = reward_scale × (new − old) 恒为 0（智能体学不到东西）。
             # 现在输出**有符号净分**（净赚>0 / 净亏<0，符号正确）；旧行为一行
             # 开关回退：模块常量 NET_FITNESS_CLIP=True 或 net_clip=True。
-            fwd_a = np.nan_to_num(fwd, nan=0.0)
-            sig = np.nan_to_num(np.sign(s), nan=0.0)
-            gross = float(np.mean(sig * fwd_a)) if len(fwd_a) else 0.0
-            cost = turnover * self.cost_per_turn
-            net = gross - cost
+            # 记账算式统一走 net_pnl_parts（与轮次 oos_ret 同一源，杜绝口径漂移）。
+            _net = net_pnl_parts(s, fwd, turnover, self.cost_per_turn)
+            gross, cost, net = _net["gross"], _net["cost"], _net["net"]
             fitness = round((max(0.0, net) if self.net_clip else net)
                             * self.net_fitness_scale, 4)
             parts = {"fitness": fitness, "mode": "net", "turnover": float(turnover),
