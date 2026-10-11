@@ -493,10 +493,12 @@ class RiskManager:
         """风控检查主体（check() 的 fail-safe 包装内执行）。"""
         rules = await self.get_rules()
 
-        # 平仓（卖出持仓）豁免所有"防新开仓"的冷却类规则：
+        # 平仓（卖出持仓 / 空头回补）豁免所有"防新开仓"的冷却类规则：
         # 连续亏损冷却/每日亏损上限/闪崩冷却/成交量异常/频率限制/24h 跌幅，
         # 否则止损单会被冷却规则拦截，亏损继续扩大（违背止损本意）。
-        closing = signal.side == "sell" and position_value > 0
+        # 2026-10 做空支持：buy 且 position_value<0 是平空（含"空头止损"回补），同样豁免。
+        closing = (signal.side == "sell" and position_value > 0) or \
+                  (signal.side == "buy" and position_value < 0)
 
         # 0) 更新价格历史（用于闪崩检测）
         self._add_price_sample(price)
@@ -541,19 +543,28 @@ class RiskManager:
         if len(recent) >= int(rules["max_trades_per_hour"]) and not closing:
             return False, f"1小时内交易次数已达上限 {rules['max_trades_per_hour']}"
 
-        # 6) 单笔最大亏损（卖出止盈/止损场景）
+        # 6) 单笔最大亏损（卖出止盈/止损 + 空头止损回补场景）
         # 注意：绝不拦截止损单——拒绝执行止损只会让亏损继续扩大。
         # 超过上限时记录告警日志（供复盘），放行成交。
-        if signal.side == "sell" and entry_price and "止损" in signal.reason:
-            qty = signal.qty or (position_value / price if price > 0 else 0.0)
-            est_loss = (entry_price - price) * qty
+        is_long_stop = signal.side == "sell" and "止损" in signal.reason
+        is_short_stop = signal.side == "buy" and position_value < 0 and \
+                        "止损" in signal.reason
+        if entry_price is not None and (is_long_stop or is_short_stop):
+            qty = signal.qty or (abs(position_value) / price if price > 0 else 0.0)
+            if is_long_stop:
+                est_loss = (entry_price - price) * qty
+            else:  # 空头止损：买回价高于开空价 → (price - entry) 为亏损
+                est_loss = (price - entry_price) * qty
             if est_loss > rules["max_loss_per_trade_usd"]:
                 log.warning("[risk] 止损预估亏损 $%.2f 超过单笔上限 $%.2f（止损放行）",
                             est_loss, rules["max_loss_per_trade_usd"])
 
-        # 7) 仓位上限
+        # 7) 仓位上限（多头/开空对称：2026-10 做空支持前 sell 开空完全绕过此检查）
         if signal.side == "buy" and position_value + order_value > (cash + position_value) * rules["max_position_pct"]:
             return False, "超过最大仓位比例"
+        if (signal.side == "sell" and position_value <= 0
+                and abs(position_value) + order_value > (cash + position_value) * rules["max_position_pct"]):
+            return False, "超过最大仓位比例（开空）"
 
         drop24_reason = await self._check_24h_drop_guard(closing, rules)
         if drop24_reason:

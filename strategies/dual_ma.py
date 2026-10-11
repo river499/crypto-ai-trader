@@ -18,6 +18,8 @@ class DualMAStrategy(Strategy):
         "risk_per_trade_pct": 0.0,
         # P1-5 ATR 止损距离：>0 时止损距离用 ATR×atr_stop_mult 而非 stop_loss_pct
         "atr_stop_mult": 0.0,
+        # 2026-10 全局做空：True 时空仓的快线下穿开空（负仓位，contract_short 配合）
+        "short_enabled": False,
     }
     param_schema = {
         "fast_period": {"type": "int", "min": 2, "max": 120, "label": "快线周期"},
@@ -27,6 +29,7 @@ class DualMAStrategy(Strategy):
         "take_profit_pct": {"type": "float", "min": 0.001, "max": 0.5, "label": "止盈比例"},
         "risk_per_trade_pct": {"type": "float", "min": 0.0, "max": 0.1, "label": "单笔风险预算%"},
         "atr_stop_mult": {"type": "float", "min": 0.0, "max": 10.0, "label": "ATR止损倍数"},
+        "short_enabled": {"type": "bool", "label": "允许开空（合约）"},
     }
 
     def reset(self) -> None:
@@ -66,38 +69,53 @@ class DualMAStrategy(Strategy):
         symbol = ctx["symbol"]
         sig: Optional[Signal] = None
 
-        if self._prev_fast is not None:
-            cross_up = self._prev_fast <= self._prev_slow and fast > slow
-            cross_down = self._prev_fast >= self._prev_slow and fast < slow
+        if self._prev_fast is not None and self._prev_slow is not None:
+            pf, ps = self._prev_fast, self._prev_slow
+            cross_up = pf <= ps and fast > slow
+            cross_down = pf >= ps and fast < slow
             if cross_up and position <= 0:
                 sig = Signal(symbol, "buy", self._entry_size(ctx), strategy=self.name,
                              reason=f"快线上穿慢线({p['fast_period']}/{p['slow_period']})")
             elif cross_down and position > 0:
                 sig = Signal(symbol, "sell", 1.0, strategy=self.name, reason="快线下穿慢线")
+            elif (cross_down and position == 0
+                  and bool(p.get("short_enabled", False))):
+                # 2026-10 全局做空：空仓快线下穿 → 开空（负仓位；撮合层按 contract_short 接受）
+                sig = Signal(symbol, "sell", self._entry_size(ctx), strategy=self.name,
+                             reason=f"快线下穿开空({p['fast_period']}/{p['slow_period']})")
 
         self._prev_fast, self._prev_slow = fast, slow
 
         # 止损 / 止盈（持仓中且没有交叉信号时；intrabar 触价由回测内核处理，
         # 此处的收盘判断保留作非 intrabar 路径的兜底）
-        if sig is None and position > 0 and self._entry_price:
+        if sig is None and self._entry_price:
             chg = (price - self._entry_price) / self._entry_price
-            if chg <= -p["stop_loss_pct"]:
-                sig = Signal(symbol, "sell", 1.0, strategy=self.name, reason=f"止损 {chg:.2%}")
-            elif chg >= p["take_profit_pct"]:
-                sig = Signal(symbol, "sell", 1.0, strategy=self.name, reason=f"止盈 {chg:.2%}")
+            if position > 0:  # 多头：跌超止损 / 涨达止盈 → 平多
+                if chg <= -p["stop_loss_pct"]:
+                    sig = Signal(symbol, "sell", 1.0, strategy=self.name, reason=f"止损 {chg:.2%}")
+                elif chg >= p["take_profit_pct"]:
+                    sig = Signal(symbol, "sell", 1.0, strategy=self.name, reason=f"止盈 {chg:.2%}")
+            elif position < 0:  # 空头镜像：涨超止损 / 跌达止盈 → 平空回补
+                if chg >= p["stop_loss_pct"]:
+                    sig = Signal(symbol, "buy", 1.0, strategy=self.name, reason=f"空头止损 {chg:.2%}")
+                elif chg <= -p["take_profit_pct"]:
+                    sig = Signal(symbol, "buy", 1.0, strategy=self.name, reason=f"空头止盈 {chg:.2%}")
         return sig
 
     def on_fill(self, symbol: str, side: str, price: float) -> None:
-        if side == "buy":
-            self._entry_price = price
-        else:
-            self._entry_price = None
+        # 开/平通用：成交即记参考价；持仓为零的下根不消费（position 门控）
+        self._entry_price = price
 
     def protective_levels(self, ctx: dict[str, Any]) -> Optional[dict]:
         """持仓中且策略声明了止损/止盈位：返回触价位供回测内核盘中检查。"""
-        if ctx.get("position", 0) > 0 and self._entry_price:
+        pos = ctx.get("position", 0)
+        if pos != 0 and self._entry_price:
             p = self.params
-            stop = self._entry_price * (1.0 - self._stop_dist_pct(ctx))
-            tp = self._entry_price * (1.0 + float(p["take_profit_pct"]))
+            if pos > 0:
+                stop = self._entry_price * (1.0 - self._stop_dist_pct(ctx))
+                tp = self._entry_price * (1.0 + float(p["take_profit_pct"]))
+            else:  # 空头：止损在上方、止盈在下方（方向镜像）
+                stop = self._entry_price * (1.0 + self._stop_dist_pct(ctx))
+                tp = self._entry_price * (1.0 - float(p["take_profit_pct"]))
             return {"stop": stop, "take_profit": tp}
         return None
