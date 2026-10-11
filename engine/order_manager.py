@@ -29,11 +29,13 @@ _INTENT_PREFIX = "intent:"
 
 
 class OrderManager:
-    def __init__(self, db: Database, bus: EventBus, paper: bool, paper_account: Optional[PaperAccount] = None) -> None:
+    def __init__(self, db: Database, bus: EventBus, paper: bool,
+                 paper_account: Optional[PaperAccount] = None, leverage: float = 1.0) -> None:
         self._db = db
         self._bus = bus
         self.paper = paper
         self.paper_account = paper_account
+        self.leverage = float(leverage or 1.0)  # 2026-10 杠杆：>1 参与下单 qty 放大（口径同回测）
         self.exchange: Optional[ExchangeManager] = None
         # open-order 注册表（key=order_id）：限价单撤单/未及时捕获的挂单，
         # 由对账循环每 ~30s 与交易所 open 订单比对，回灌迟到成交
@@ -409,10 +411,12 @@ class OrderManager:
             return 0.0
         if signal.side == "buy":
             cash = self.paper_account.cash
-            qty = cash * float(signal.size_pct or 0.5) / price
-            # 留出手续费空间，避免 apply_fill 余额不足
-            fee_rate = getattr(self.paper_account, "fee_rate", 0.001)
-            qty = min(qty, cash / (price * (1 + fee_rate)))
+            # 2026-10 杠杆：qty 按 cash×size_pct×leverage 名义下单（回测口径）；
+            # lev<=1（现货）仍钳制现金上限（留手续费），lev>1 允许现金负债（研究口径）。
+            qty = cash * float(signal.size_pct or 0.5) * self.leverage / price
+            if self.leverage <= 1.0:
+                fee_rate = getattr(self.paper_account, "fee_rate", 0.001)
+                qty = min(qty, cash / (price * (1 + fee_rate)))
             return qty
         # 卖出：全部持仓（或按比例）
         pos = self.paper_account.positions.get(signal.symbol, {}).get("qty", 0.0)

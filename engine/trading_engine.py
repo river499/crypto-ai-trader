@@ -58,9 +58,9 @@ class TradingEngine:
         self.paper_account = PaperAccount(start_cash=settings.default_start_cash) if self.paper else None
         self.exchange: Optional[ExchangeManager] = None
         self.hub: Optional[MarketDataHub] = None
-        self.order_manager = OrderManager(db, bus, self.paper, self.paper_account)
+        self.order_manager = OrderManager(db, bus, self.paper, self.paper_account, leverage=settings.contract_leverage)
         self.portfolio = PortfolioManager(db, bus, self.paper, self.paper_account, None)
-        self.risk = RiskManager(db)
+        self.risk = RiskManager(db, leverage=settings.contract_leverage)
         self.ai_client = AIClient(db, settings.model_dump())
         self.analyst = MarketAnalyst(self.ai_client, db, bus)
         self.optimizer = ParamOptimizer(self.ai_client, db)
@@ -258,7 +258,7 @@ class TradingEngine:
                 # OrderManager（paper 标志为 True），实盘订单会被静默撮合进纸面账户
                 self.paper_account = None
                 self.paper = False
-                self.order_manager = OrderManager(self.db, self.bus, False, None)
+                self.order_manager = OrderManager(self.db, self.bus, False, None, leverage=settings.contract_leverage)
                 self.order_manager.attach_exchange(self.exchange)
                 # 兜底止损的触发深度跟随策略软止损（热更新参数后自动生效）
                 self.order_manager.set_stop_pct_source(
@@ -1722,7 +1722,7 @@ class TradingEngine:
                                               # 2026-10 全局做空+杠杆（settings 开关；默认关=现货语义）
                                               leverage=settings.contract_leverage,
                                               short_enabled=settings.strategy_short_enabled)
-            self.order_manager = OrderManager(self.db, self.bus, True, self.paper_account)
+            self.order_manager = OrderManager(self.db, self.bus, True, self.paper_account, leverage=settings.contract_leverage)
             self.portfolio = PortfolioManager(self.db, self.bus, True, self.paper_account, None)
         # 模拟实盘：真实走 _place_live 订单状态机（本地撮合交易所）——
         # 曾与 paper 同路径（paper=True→_place_paper），实盘状态机从未被模拟演练
@@ -1737,7 +1737,7 @@ class TradingEngine:
                                                   slippage=self.paper_slippage)
             self.paper = False
             self.paper_account = None
-            self.order_manager = OrderManager(self.db, self.bus, False, None)
+            self.order_manager = OrderManager(self.db, self.bus, False, None, leverage=settings.contract_leverage)
             self.order_manager.attach_exchange(self.exchange)
             self.order_manager.set_stop_pct_source(
                 lambda: getattr(self.strategy, "params", {}).get("stop_loss_pct"))

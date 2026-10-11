@@ -68,6 +68,7 @@ _RULE_BOUNDS = {
 @dataclass
 class RiskManager:
     db: Database
+    leverage: float = 1.0        # 2026-10 杠杆：比例下单的 order_value 估算乘此系数
     # default_factory 而非 None 默认：声明即 list，mypy 试点可覆盖本文件，
     # __post_init__ 仍保留 None 兜底（外部显式传 None 时不炸）
     _recent_pnls: list[dict] = field(default_factory=list)  # 最近平仓盈亏记录 [{ts, pnl, reason}]
@@ -520,7 +521,9 @@ class RiskManager:
         if signal.qty is not None:
             order_value = signal.qty * price
         else:
-            order_value = cash * float(signal.size_pct or 0.5)
+            # 2026-10 修复：比例下单估算乘杠杆——否则杠杆下单时 pos-cap/最低金额
+            # 均按未放大金额判定，仓位上限最多可被突破 lev×
+            order_value = cash * float(signal.size_pct or 0.5) * self.leverage
 
         loss_reason = await self._loss_cooldown_guard(closing, rules)
         if loss_reason:
