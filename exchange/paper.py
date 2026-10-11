@@ -4,6 +4,11 @@
 分批建仓/部分平仓时 PnL 与回测引擎的 lots.pop(0) 逻辑一致，
 而非加权平均成本（avg_price）。
 
+2026-10 全局做空+杠杆（口径镜像 backtest/_matching.py 研究口径）：
+- leverage>1：买入允许现金负债（借入资金，equity=cash+Σqty×price 恒等）；
+- short_enabled：position==0 时可 sell 开空（负仓位），buy 回补（FIFO 反向摊销）；
+- 默认 leverage=1 / short_enabled=False = 现货语义，行为与旧版一致。
+
 模块级函数 fifo_consume() 供 order_manager 实盘 FIFO 队列共用，单一实现。
 """
 from dataclasses import dataclass, field
@@ -40,8 +45,11 @@ class PaperAccount:
     start_cash: float
     fee_rate: float = 0.001        # 手续费率（默认 0.1%，可自定义）
     slippage: float = 0.0005       # 市价单滑点（默认与回测引擎一致；限价单不叠加）
+    leverage: float = 1.0          # >1 时买入允许现金负债（研究口径，同回测）
+    short_enabled: bool = False    # True 时 position==0 的 sell 开空（负仓位）
     cash: float = field(init=False)
-    positions: dict[str, dict] = field(default_factory=dict)  # symbol -> {"qty","lots":[(qty,price),...]}
+    # symbol -> {"qty"(带符号净持仓), "lots"(多头FIFO), "short_lots"(空头FIFO)}
+    positions: dict[str, dict] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.cash = self.start_cash
@@ -50,26 +58,57 @@ class PaperAccount:
         # fee 缺省时按 fee_rate 计算
         if fee is None:
             fee = qty * price * self.fee_rate
-        pos = self.positions.get(symbol, {"qty": 0.0, "lots": []})
+        pos = self.positions.get(symbol, {"qty": 0.0, "lots": [], "short_lots": []})
         cost_price = None
         if side == "buy":
-            total_cost = qty * price + fee
-            if total_cost > self.cash:
-                raise ValueError("纸面账户余额不足")
-            pos["qty"] += qty
-            pos["lots"].append((qty, price))
-            self.cash -= total_cost
+            # 平空优先（short_enabled 开空后回补：FIFO 反向摊销，与回测 cover 一致）
+            short_qty = -pos["qty"] if pos["qty"] < 0 else 0.0
+            cover = min(qty, short_qty)
+            if cover > 1e-12:
+                cost_price = fifo_consume(pos["short_lots"], cover)
+                c_cost = cover * price
+                c_fee = c_cost * self.fee_rate
+                if c_cost + c_fee > self.cash and self.leverage <= 1.0:
+                    raise ValueError("纸面账户余额不足")
+                self.cash -= c_cost + c_fee
+                pos["qty"] += cover
+                qty -= cover
+            if qty > 1e-12:
+                # 加仓多头（杠杆>1 允许现金负债，研究口径同回测）
+                if self.leverage <= 1.0:
+                    if qty * price * (1 + self.fee_rate) > self.cash:
+                        raise ValueError("纸面账户余额不足")  # legacy：整单拒绝
+                total = qty * price
+                f = total * self.fee_rate
+                self.cash -= total + f
+                pos["qty"] += qty
+                pos["lots"].append((qty, price))
         else:  # sell
-            if qty > pos["qty"] + 1e-12:
+            long_qty = pos["qty"] if pos["qty"] > 0 else 0.0
+            if not self.short_enabled and qty > long_qty + 1e-12:
+                raise ValueError("纸面账户持仓不足")  # legacy：成交前整单拒绝
+            close = min(qty, long_qty)
+            if close > 1e-12:
+                # 平多：FIFO 摊销（与 order_manager._apply_fifo 共用 fifo_consume）
+                cost_price = fifo_consume(pos["lots"], close)
+                proceeds = close * price
+                f = proceeds * self.fee_rate
+                self.cash += proceeds - f
+                pos["qty"] -= close
+                qty -= close
+            if qty > 1e-12 and self.short_enabled and pos["qty"] <= 1e-12:
+                # 开空（position==0 时卖出开空，口径同 backtest/_matching.py）
+                proceeds = qty * price
+                f = proceeds * self.fee_rate
+                self.cash += proceeds - f
+                pos["qty"] -= qty
+                pos["short_lots"].append((qty, price))
+                if cost_price is None:
+                    cost_price = price  # 开空均价（展示元数据）
+            elif qty > 1e-12 and not self.short_enabled:
                 raise ValueError("纸面账户持仓不足")
-            # FIFO 摊销成本（与 backtest/engine.py 的 lots 逐笔记账一致，
-            # 与 order_manager._apply_fifo 共用 fifo_consume 实现）
-            cost_price = fifo_consume(pos["lots"], qty)
-            pos["qty"] -= qty
-            if pos["qty"] < 1e-12:
-                pos["qty"] = 0.0
-                pos["lots"] = []
-            self.cash += qty * price - fee
+        if abs(pos["qty"]) < 1e-12:
+            pos["qty"] = 0.0
         self.positions[symbol] = pos
         return {"cash": self.cash, "position": pos, "cost_price": cost_price}
 
