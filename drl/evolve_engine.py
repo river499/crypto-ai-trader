@@ -330,6 +330,33 @@ def _run_multi_seed(train_drl_fn, train_cfg: dict, n_seeds: int,
     return chosen_res, meta
 
 
+def _apply_train_result(status: dict, _res, name: str) -> None:
+    """训练轮结果 → 状态账本（_run_loop 与手动触发共用，2026-10 进化状态机修复）。
+
+    - False（增量门/禁用演示跳过）：不更新 last_run/last_success（未发生训练）。
+    - "demo"：训练发生但属降级，不记成功。
+    - "save_error" / "oos_rejected" / "rollback" / "cross_rejected" /
+      "longwindow_rejected"：训练发生但未产生新 best（存档失败/安检被拦/回退/跨标
+      被拦/长窗被拦），一律不得记成功——此前这些路径多数返回裸 None，与成功轮
+      （隐式 None）不可区分，_run_loop 的 else 分支把它们全记成 last_success=True，
+      前端"上次成功训练"系统性撒谎（显示的是被拒/回退轮而非模型落盘轮）。
+    - 其余（含成功轮隐式 None）：训练发生且模型已落盘 → 记成功。
+    """
+    if _res is False:
+        log.debug("[evolve] %s：无新增K线，跳过本轮", name)
+        return
+    status["last_run"] = time.time()
+    if _res == "demo":
+        status["last_success"] = False
+        log.warning("[evolve] %s：交易所故障，本轮为演示数据训练（不记成功）", name)
+    elif _res in ("save_error", "oos_rejected", "rollback",
+                  "cross_rejected", "longwindow_rejected"):
+        status["last_success"] = False
+        log.warning("[evolve] %s：本轮 %s（不记成功）", name, _res)
+    else:
+        status["last_success"] = True
+
+
 def _oos_inactive_reason(oos: dict, min_turnover: float) -> Optional[str]:
     """样本外"一手没做"的判据（活跃度守卫），返回原因或 None。
 
@@ -1518,12 +1545,11 @@ class EvolveEngine(EvolveObservationsMixin):
             try:
                 self._factor_miner_status["last_error"] = ""
                 _res = await self._train_factor_miner_once(force=True)
-                self._factor_miner_status["last_run"] = time.time()
+                # 2026-10 进化状态机修复：统一经 _apply_train_result 记账
+                # （此前对裸 None 的被拒/回退轮也记 last_success=True）
+                _apply_train_result(self._factor_miner_status, _res, "factor_miner")
                 if _res == "demo":
-                    # 演示数据轮：降级不算成功（last_error 已写明故障）
-                    self._factor_miner_status["last_success"] = False
                     return {"ok": True, "model": "factor_miner", "demo": True}
-                self._factor_miner_status["last_success"] = True
                 return {"ok": True, "model": "factor_miner"}
             except asyncio.CancelledError:
                 raise
@@ -1555,11 +1581,10 @@ class EvolveEngine(EvolveObservationsMixin):
                 # （曾只有 _run_loop 调用 _mark_pipeline_done——频繁手动触发时当前标的
                 #  的 cycle 记账滞后，标的轮换被卡住）。
                 self._mark_pipeline_done("strategy_drl")
-                self._strategy_drl_status["last_run"] = time.time()
+                # 2026-10 进化状态机修复：统一经 _apply_train_result 记账
+                _apply_train_result(self._strategy_drl_status, _res, "strategy_drl")
                 if _res == "demo":
-                    self._strategy_drl_status["last_success"] = False
                     return {"ok": True, "model": "strategy_drl", "demo": True}
-                self._strategy_drl_status["last_success"] = True
                 return {"ok": True, "model": "strategy_drl"}
             except asyncio.CancelledError:
                 raise
@@ -2320,31 +2345,10 @@ class EvolveEngine(EvolveObservationsMixin):
                     # 不记 last_success（与 last_error 并存自相矛盾），也不把
                     # demo 轮算进 reject_streak（_log_round 对 demo_blocked 已特殊处理）。
                     _res = await train_fn()
-                    if _res is False:
-                        log.debug("[evolve] %s：无新增K线，跳过本轮", name)
-                    else:
-                        status["last_run"] = time.time()
-                        if _res == "demo":
-                            status["last_success"] = False
-                            log.warning("[evolve] %s：交易所故障，本轮为演示数据训练（不记成功）", name)
-                        elif _res == "save_error":
-                            # 2026-10 bug 搜查修复：模型存档失败轮不得记成功。
-                            # 该分支已置 last_error（"模型存档失败: …"），若同时置
-                            # last_success=True，前端"上次成功训练"会显示一个模型
-                            # 实际没落盘的时刻——正是本函数注释里警告的"自相矛盾"。
-                            status["last_success"] = False
-                            log.warning("[evolve] %s：本轮模型存档失败（不记成功）", name)
-                        elif _res == "oos_rejected":
-                            # 2026-10 bug 搜查修复 R3：因子挖掘被 OOS 安检拒绝轮同样
-                            # 不得记成功——被拒轮在 L2856"保存最佳模型"之前就返回了，
-                            # 没有任何新模型落盘为 best（同 save_error 的"自相矛盾"类）。
-                            status["last_success"] = False
-                            log.warning("[evolve] %s：本轮被 OOS 安检拒绝（不记成功）", name)
-                        else:
-                            status["last_success"] = True
-                        # 真实训练尝试完成 → 标记当前标的该管线已训练（P4-A1）
-                        if pipeline:
-                            self._mark_pipeline_done(pipeline)
+                    _apply_train_result(status, _res, name)
+                    # 真实训练尝试完成 → 标记当前标的该管线已训练（P4-A1）
+                    if _res is not False and pipeline:
+                        self._mark_pipeline_done(pipeline)
                 # 训练轮正常结束：恢复常规间隔（失败分支在上面各自改写）
                 # P4-C1：交易所持续不可达（连续 demo 训练）时自动降频——
                 # 故障 1 小时若仍每 60s 全量训练合成数据，纯烧 CPU 拖垮实盘。
@@ -2803,7 +2807,9 @@ class EvolveEngine(EvolveObservationsMixin):
                         "fitness": float(new_fitness),
                         "status": "rollback",
                     }, source="evolve_engine"))
-                    return
+                    # 2026-10 进化状态机修复：回退轮显式标记（此前裸 return 与成功轮
+                    # 同返回 None → _run_loop else 分支错记 last_success=True）
+                    return "rollback"
         elif best_agent is not None:
             log.warning("[evolve] 因子挖掘锚点不可比（%s），跳过回退保护，本轮模型重建基线",
                         anchor.get("reason") or "未知")
@@ -3517,7 +3523,8 @@ class EvolveEngine(EvolveObservationsMixin):
                     "lineage_name": champion_name,
                     "deployed_version": self.zoo.best_version(champion_name),
                 }, source="evolve_engine"))
-                return
+                # 2026-10 进化状态机修复：回退轮显式标记（防 _run_loop 错记成功）
+                return "rollback"
         elif best_agent is not None:
             log.warning("[evolve] 策略DRL 锚点不可比（%s），跳过回退保护，本轮模型重建基线",
                         anchor.get("reason") or "未知")
@@ -3560,7 +3567,7 @@ class EvolveEngine(EvolveObservationsMixin):
                 "fitness": new_fitness,
                 "oos_rejected": gate_reason,
             }, source="evolve_engine"))
-            return
+            return "oos_rejected"
 
         # 5.7 P1-8：跨标的传导 OOS（低权重附加门）——模型在另一训练标的上
         # 的样本外表现。跨标收益非正时：仅存档不设为最佳（保持旧 best 与 flat 文件），
@@ -3622,7 +3629,7 @@ class EvolveEngine(EvolveObservationsMixin):
                 "fitness": new_fitness,
                 "cross_oos_rejected": True,
             }, source="evolve_engine"))
-            return
+            return "cross_rejected"
 
         # 5.9 部署长窗硬门（2026-09-22，§20 落地）：冠军轮/晋升轮候选模型须过
         # 30 天长窗回放（30d>0）才允许部署；FAIL 仅存档不部署（保留旧 best），
@@ -3663,7 +3670,7 @@ class EvolveEngine(EvolveObservationsMixin):
                     "fitness": new_fitness,
                     "longwindow_rejected": True,
                 }, source="evolve_engine"))
-                return
+                return "longwindow_rejected"
 
         # 6. 保存最佳模型（含训练元数据）
         # P0-2：demo 数据训练只存档不写 best（is_best=False），
