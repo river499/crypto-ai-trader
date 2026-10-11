@@ -458,7 +458,6 @@ def evolve_factors(valid_factors: list[dict], df: pd.DataFrame, h: int = 1,
     返回：原始有效因子（附 OOS 报告）+ 进化出的更优变体（合并后按 |IS rank_ic| 排序去重）
     """
     import re
-    from .analysis import factor_ic
 
     g = {**DEFAULT_GATES, **(gates or {})}
     close = df["close"]
@@ -472,35 +471,8 @@ def evolve_factors(valid_factors: list[dict], df: pd.DataFrame, h: int = 1,
         log.warning("[factor] 数据量不足（%d 根），进化变异跳过独立 OOS 验证", n)
 
     # 原因子在 IS 段的 |rank_ic|（与变体同口径对比，避免全量/分段混用）
-    base_is_ic: dict[str, float] = {}
-    for f in valid_factors:
-        try:
-            s = FactorExecutor(f["expression"]).eval(is_df).astype(float)
-            base_is_ic[f["name"]] = abs(factor_ic(s, close.loc[is_df.index], h=h, method="rank")["rank_ic"])
-        except Exception:  # noqa: BLE001
-            base_is_ic[f["name"]] = 0.0
-
-    # 原因子统一为 IS 段口径 + 补 OOS 报告（与进化变体同口径对比，展示/排序才公平）
-    for f in valid_factors:
-        f["oos_skipped"] = oos_skipped
-        f["oos_rank_ic"] = None
-        try:
-            s_is = FactorExecutor(f["expression"]).eval(is_df).astype(float)
-            if s_is.notna().sum() >= 20:
-                ic_is = factor_ic(s_is, close.loc[is_df.index], h=h, method="rank")
-                f["rank_ic"] = ic_is["rank_ic"]
-                f["ic"] = ic_is["ic"]
-                f["icir"] = ic_is["icir"]
-        except Exception:  # noqa: BLE001
-            pass
-        if oos_skipped:
-            continue
-        try:
-            s_oos = FactorExecutor(f["expression"]).eval(oos_df).astype(float)
-            if s_oos.notna().sum() >= 20:
-                f["oos_rank_ic"] = factor_ic(s_oos, close.loc[oos_df.index], h=h, method="rank")["rank_ic"]
-        except Exception:  # noqa: BLE001
-            pass
+    # 原因子在 IS 段的 |rank_ic|（与变体同口径对比，避免全量/分段混用）
+    base_is_ic = _enrich_base_ic(valid_factors, is_df, oos_df, close, h, oos_skipped)
 
     evolved = []
     seen_exprs = {f["expression"] for f in valid_factors}
@@ -520,45 +492,8 @@ def evolve_factors(valid_factors: list[dict], df: pd.DataFrame, h: int = 1,
                 new_expr = _evolve_expression(expr, w, new_w)
                 if new_expr in seen_exprs:
                     continue
-                try:
-                    fx = FactorExecutor(new_expr)
-                    s_is = fx.eval(is_df).astype(float)
-                    if s_is.notna().sum() < 20:
-                        continue
-                    ic_is = factor_ic(s_is, close.loc[is_df.index], h=h, method="rank")
-                    base = base_is_ic.get(f["name"], 0.0)
-                    # IS 提升门槛：须明显超过原因子且超过最低 IC 门槛
-                    if abs(ic_is["rank_ic"]) <= base * 1.05 or abs(ic_is["rank_ic"]) <= g["min_abs_ic"]:
-                        continue
-                    # 换手门槛（IS 段）
-                    if factor_turnover(s_is) > g["max_turnover"]:
-                        continue
-                    # OOS 验证：|rank_ic| 达标 + 方向与 IS 一致
-                    oos_rank_ic = None
-                    if not oos_skipped:
-                        s_oos = fx.eval(oos_df).astype(float)
-                        if s_oos.notna().sum() < 20:
-                            continue
-                        ic_oos = factor_ic(s_oos, close.loc[oos_df.index], h=h, method="rank")
-                        oos_rank_ic = ic_oos["rank_ic"]
-                        if abs(oos_rank_ic) < g["min_abs_ic"]:
-                            continue
-                        if np.sign(oos_rank_ic) != np.sign(ic_is["rank_ic"]):
-                            continue
-                    seen_exprs.add(new_expr)
-                    evolved.append({
-                        **{k: v for k, v in f.items() if k not in ("rank_ic", "ic", "icir", "samples", "oos_rank_ic")},
-                        "name": f"{f['name']}_e{new_w}",
-                        "title": f"{f.get('title', f['name'])}进化",
-                        "expression": new_expr,
-                        "logic": f"{f.get('logic', '')}（窗口 {w}→{new_w} 进化，IS+OOS 验证）",
-                        "valid": True, "evolved_from": f["name"],
-                        "rank_ic": ic_is["rank_ic"], "ic": ic_is["ic"],
-                        "icir": ic_is["icir"], "samples": int(s_is.notna().sum()),
-                        "oos_rank_ic": oos_rank_ic, "oos_skipped": oos_skipped,
-                    })
-                except Exception:  # noqa: BLE001
-                    continue
+                _eval_evolve_variant(f, new_expr, w, new_w, is_df, oos_df, close, h,
+                                     oos_skipped, g, base_is_ic, seen_exprs, evolved)
 
     # 合并原因子 + 进化变体，按 |IS rank_ic| 排序
     merged = list(valid_factors) + evolved
@@ -679,3 +614,91 @@ def evaluate_mined_factors(candidates: list[dict], df: pd.DataFrame,
             result["cross_detail"] = []
             out.append(result)
     return out
+
+
+def _enrich_base_ic(valid_factors, is_df, oos_df, close, h: int, oos_skipped: bool) -> dict:
+    from .analysis import factor_ic
+    """原因子统一为 IS 段口径 + 补 OOS 报告（与进化变体同口径，展示/排序才公平）。
+
+    拆分自 evolve_factors()；返回 {name: IS 段 |rank_ic|}，供变体 IS 提升门槛对比。
+    """
+    base_is_ic: dict[str, float] = {}
+    for f in valid_factors:
+        try:
+            s = FactorExecutor(f["expression"]).eval(is_df).astype(float)
+            base_is_ic[f["name"]] = abs(factor_ic(s, close.loc[is_df.index], h=h, method="rank")["rank_ic"])
+        except Exception:  # noqa: BLE001
+            base_is_ic[f["name"]] = 0.0
+
+    # 原因子统一为 IS 段口径 + 补 OOS 报告（与进化变体同口径对比，展示/排序才公平）
+    for f in valid_factors:
+        f["oos_skipped"] = oos_skipped
+        f["oos_rank_ic"] = None
+        try:
+            s_is = FactorExecutor(f["expression"]).eval(is_df).astype(float)
+            if s_is.notna().sum() >= 20:
+                ic_is = factor_ic(s_is, close.loc[is_df.index], h=h, method="rank")
+                f["rank_ic"] = ic_is["rank_ic"]
+                f["ic"] = ic_is["ic"]
+                f["icir"] = ic_is["icir"]
+        except Exception:  # noqa: BLE001
+            pass
+        if oos_skipped:
+            continue
+        try:
+            s_oos = FactorExecutor(f["expression"]).eval(oos_df).astype(float)
+            if s_oos.notna().sum() >= 20:
+                f["oos_rank_ic"] = factor_ic(s_oos, close.loc[oos_df.index], h=h, method="rank")["rank_ic"]
+        except Exception:  # noqa: BLE001
+            pass
+    return base_is_ic
+
+
+def _eval_evolve_variant(f: dict, new_expr: str, w: int, new_w: int,
+                       is_df, oos_df, close, h: int,
+                       oos_skipped: bool, g: dict, base_is_ic: dict,
+                       seen_exprs, evolved) -> None:
+    from .analysis import factor_ic
+    """评估一个窗口进化变体：IS 提升门槛 + 换手 + OOS 方向一致，通过则登记 seen/evolved。
+
+    拆分自 evolve_factors()；任何环节失败 return None（原 continue 语义=拒绝该变体）。
+    """
+    try:
+        fx = FactorExecutor(new_expr)
+        s_is = fx.eval(is_df).astype(float)
+        if s_is.notna().sum() < 20:
+            return None
+        ic_is = factor_ic(s_is, close.loc[is_df.index], h=h, method="rank")
+        base = base_is_ic.get(f["name"], 0.0)
+        # IS 提升门槛：须明显超过原因子且超过最低 IC 门槛
+        if abs(ic_is["rank_ic"]) <= base * 1.05 or abs(ic_is["rank_ic"]) <= g["min_abs_ic"]:
+            return None
+        # 换手门槛（IS 段）
+        if factor_turnover(s_is) > g["max_turnover"]:
+            return None
+        # OOS 验证：|rank_ic| 达标 + 方向与 IS 一致
+        oos_rank_ic = None
+        if not oos_skipped:
+            s_oos = fx.eval(oos_df).astype(float)
+            if s_oos.notna().sum() < 20:
+                return None
+            ic_oos = factor_ic(s_oos, close.loc[oos_df.index], h=h, method="rank")
+            oos_rank_ic = ic_oos["rank_ic"]
+            if abs(oos_rank_ic) < g["min_abs_ic"]:
+                return None
+            if np.sign(oos_rank_ic) != np.sign(ic_is["rank_ic"]):
+                return None
+        seen_exprs.add(new_expr)
+        evolved.append({
+            **{k: v for k, v in f.items() if k not in ("rank_ic", "ic", "icir", "samples", "oos_rank_ic")},
+            "name": f"{f['name']}_e{new_w}",
+            "title": f"{f.get('title', f['name'])}进化",
+            "expression": new_expr,
+            "logic": f"{f.get('logic', '')}（窗口 {w}→{new_w} 进化，IS+OOS 验证）",
+            "valid": True, "evolved_from": f["name"],
+            "rank_ic": ic_is["rank_ic"], "ic": ic_is["ic"],
+            "icir": ic_is["icir"], "samples": int(s_is.notna().sum()),
+            "oos_rank_ic": oos_rank_ic, "oos_skipped": oos_skipped,
+        })
+    except Exception:  # noqa: BLE001
+        return None
