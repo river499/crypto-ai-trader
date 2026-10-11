@@ -49,6 +49,8 @@ class OverfitConfig:
     start_cash: float = 10000.0
     fee_rate: float = 0.001
     slippage: float = 0.0005
+    leverage: float = 1.0        # 2026-10 全局做空+杠杆（口径同 BacktestConfig）
+    contract_short: bool = False
     n_folds: int = 5          # 前推验证折数
     fold_ratio: float = 0.2   # 每折验证段占比（前推，非随机）
     min_is_len: int = 200     # 每折训练段最少K线数
@@ -105,7 +107,8 @@ def _run_backtest_on(df: pd.DataFrame, cfg: OverfitConfig,
     bc = BacktestConfig(symbol=cfg.symbol, timeframe=cfg.timeframe,
                         strategy_name=strategy_name, strategy_params=strategy_params,
                         start_cash=cfg.start_cash, fee_rate=cfg.fee_rate,
-                        slippage=cfg.slippage)
+                        slippage=cfg.slippage,
+                        leverage=cfg.leverage, contract_short=cfg.contract_short)
     result = run_backtest_fast(df, bc, bootstrap=False,
                                _external_clean=_external_clean)  # P2-13 统计显著性由 detect_overfit 自身计算
     return result["metrics"]
@@ -219,7 +222,8 @@ def detect_overfit(df: pd.DataFrame, strategy_name: str, strategy_params: dict,
             return BacktestConfig(symbol=cfg.symbol, timeframe=cfg.timeframe,
                                   strategy_name=strategy_name, strategy_params=params,
                                   start_cash=cfg.start_cash, fee_rate=cfg.fee_rate,
-                                  slippage=cfg.slippage)
+                                  slippage=cfg.slippage,
+                                  leverage=cfg.leverage, contract_short=cfg.contract_short)
 
         full = run_backtest_fast(df, _cfg_for(strategy_params), bootstrap=False)  # P2-13 同 OOS 口径
         rets = equity_returns(full.get("equity_curve") or [])

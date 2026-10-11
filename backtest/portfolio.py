@@ -37,7 +37,8 @@ class PortfolioConfig:
     vol_lookback: vol_inv 权重使用的波动率回看K线数。
     start_cash: 组合总资金（按权重分配至各标的）。
     fee_rate / slippage / maker_fee_rate / taker_fee_rate / funding_rate /
-    participation_rate / intrabar_stops / cleaning_mode / limit_order_model:
+    participation_rate / intrabar_stops / cleaning_mode / limit_order_model /
+    leverage / contract_short:
         传给各标的 BacktestConfig（口径与单标的回测一致）。
     params: {symbol: 参数字典}，缺省用 strategy_params 对全部标的生效。
     """
@@ -59,6 +60,9 @@ class PortfolioConfig:
     intrabar_stops: bool = True
     cleaning_mode: str = "mark"
     limit_order_model: str = "none"
+    # 2026-10 全局做空+杠杆（默认关=现货语义，口径同 BacktestConfig）
+    leverage: float = 1.0
+    contract_short: bool = False
     run_backtest: Optional[Callable] = None            # 可注入回测函数
 
 
@@ -129,6 +133,7 @@ def run_portfolio_backtest(data_by_symbol: dict[str, pd.DataFrame],
             funding_rate=cfg.funding_rate, participation_rate=cfg.participation_rate,
             intrabar_stops=cfg.intrabar_stops, cleaning_mode=cfg.cleaning_mode,
             limit_order_model=cfg.limit_order_model,
+            leverage=cfg.leverage, contract_short=cfg.contract_short,
         )
         res = run_fn(df, bcfg)
         metrics = res["metrics"]

@@ -130,6 +130,9 @@ class BacktestRequest(BaseModel):
     participation_rate: float = Field(default=0.0, ge=0, le=1.0, allow_inf_nan=False)
     intrabar_stops: bool = True              # intrabar 止损/止盈触价建模
     cleaning_mode: str = "mark"              # 数据清洗：mark（默认标记）| replace
+    # 2026-10 全局做空+杠杆（回测 UI 入口；默认关闭=现货语义，与 BacktestConfig 同口径）
+    leverage: float = Field(default=1.0, ge=1.0, le=100.0, allow_inf_nan=False)
+    contract_short: bool = False             # True 时 position==0 的 sell 开空（负仓位）
     windows: list[list[int]] = []           # F-03 多历史窗口对比 [[start,end],...]
     # 2026-10 费率档位（opt-in，默认空=legacy 0.001 不改变行为）：
     #   ""=沿用 fee_rate/maker/taker 显式值（旧行为）
@@ -165,6 +168,9 @@ class GridScanIn(BaseModel):
     cleaning_mode: str = "mark"
     # 2026-10 费率档位（与 BacktestRequest 同语义，opt-in）
     fee_profile: str = ""
+    # 2026-10 全局做空+杠杆（默认关闭=现货语义）
+    leverage: float = Field(default=1.0, ge=1.0, le=100.0, allow_inf_nan=False)
+    contract_short: bool = False
 
 
 class CostScanRequest(BacktestRequest):
@@ -202,6 +208,9 @@ class PortfolioRequest(BaseModel):
     limit: int = Field(default=1000, ge=100, le=5000)
     # 2026-10 费率档位（与 BacktestRequest 同语义，opt-in）
     fee_profile: str = ""
+    # 2026-10 全局做空+杠杆（默认关闭=现货语义）
+    leverage: float = Field(default=1.0, ge=1.0, le=100.0, allow_inf_nan=False)
+    contract_short: bool = False
 
 
 def _fee_kwargs(body) -> dict:
@@ -255,6 +264,8 @@ def _grid_run_one(df, body: GridScanIn, params: dict) -> dict | None:
                              participation_rate=body.participation_rate,
                              intrabar_stops=body.intrabar_stops,
                              cleaning_mode=body.cleaning_mode,
+                             leverage=getattr(body, 'leverage', 1.0),
+                             contract_short=getattr(body, 'contract_short', False),
                              **_fee_kwargs(body))
         r = run_backtest_fast(df, cfg, bootstrap=False)  # P2-13 扫描只消费基础指标
         m = r["metrics"]
@@ -400,6 +411,8 @@ async def _schedule_backtest(body: BacktestRequest, db: Database, engine) -> int
                                      intrabar_stops=body.intrabar_stops,
                                      cleaning_mode=body.cleaning_mode,
                                      # 2026-10 费率档位（opt-in）：fee_profile 覆盖默认费率
+                                     leverage=getattr(body, 'leverage', 1.0),
+                                     contract_short=getattr(body, 'contract_short', False),
                                      **_fee_kwargs(body))
                 # 选择后端：显式 GPU，但 GPU 真正不可用时自动回退 numpy
                 from indicators.vectorized import gpu_available
@@ -584,7 +597,9 @@ async def detect_overfit_api(body: BacktestRequest):
                         start_cash=body.start_cash,
                         # R4：fee_profile 档位同样作用于过拟合检测的回测口径
                         fee_rate=(_fee_kwargs(body) or {}).get("fee_rate", body.fee_rate),
-                        slippage=body.slippage)
+                        slippage=body.slippage,
+                        leverage=getattr(body, 'leverage', 1.0),
+                        contract_short=getattr(body, 'contract_short', False))
     # 获取并发上限许可（CSCV/PBO 计算量大，需纳入上限）
     if not _BT_SEM.acquire(blocking=False):
         raise HTTPException(status_code=429, detail="回测任务繁忙：最多 3 个并发回测，请稍后再试")
@@ -704,6 +719,8 @@ async def grid_scan(body: GridScanIn):
                                  start_cash=body.start_cash, fee_rate=body.fee_rate,
                                  slippage=body.slippage,
                                  limit_order_model=body.limit_order_model,
+                                 leverage=getattr(body, 'leverage', 1.0),
+                                 contract_short=getattr(body, 'contract_short', False),
                                  **_fee_kwargs(body))
             rr = await asyncio.to_thread(run_backtest_fast, df, cfg)
             rets = equity_returns(rr.get("equity_curve") or [])
@@ -747,6 +764,8 @@ async def compare_strategies(body: BacktestRequest):
                                  start_cash=body.start_cash, fee_rate=body.fee_rate,
                                  slippage=body.slippage,
                                  limit_order_model=body.limit_order_model,
+                                 leverage=getattr(body, 'leverage', 1.0),
+                                 contract_short=getattr(body, 'contract_short', False),
                                  **_fee_kwargs(body))
             r = run_backtest_fast(df, cfg, bootstrap=False)  # P2-13 对比扫描只消费基础指标
             m = r["metrics"]
@@ -859,6 +878,8 @@ async def portfolio_api(body: PortfolioRequest):
         maker_fee_rate=body.maker_fee_rate, taker_fee_rate=body.taker_fee_rate,
         funding_rate=body.funding_rate, participation_rate=body.participation_rate,
         intrabar_stops=body.intrabar_stops, cleaning_mode=body.cleaning_mode,
+ leverage=getattr(body, 'leverage', 1.0),
+ contract_short=getattr(body, 'contract_short', False),
  **_fee_kwargs(body))
 
     if not _BT_SEM.acquire(blocking=False):
@@ -920,6 +941,8 @@ async def run_multi_window_api(body: BacktestRequest, db: Database = Depends(get
                          funding_rate=body.funding_rate,
                          participation_rate=body.participation_rate,
                          cleaning_mode=body.cleaning_mode,
+                         leverage=getattr(body, 'leverage', 1.0),
+                         contract_short=getattr(body, 'contract_short', False),
                          **_fee_kwargs(body))
     # 多窗口 = 每个窗口一次完整撮合循环（纯 Python），放后台线程执行：
     # 曾直接在事件循环上跑，实测 windows=[[0,100000]] 冻结事件循环 669ms
