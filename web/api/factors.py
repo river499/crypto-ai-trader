@@ -69,8 +69,23 @@ async def _load_df(body):
         from web.deps import resolve_data_path
         return await asyncio.to_thread(load_csv, str(resolve_data_path(body.csv_path)))
     if body.data_source == "exchange":
-        return await load_klines_cached(body.exchange, body.symbol,
-                                        body.timeframe, limit=body.limit)
+        # 2026-10 量化研究可用性修复：exchange 拉取失败必须给出可行动提示
+        # （此前失败静默返回空/异常，页面只有空表，用户不知是缺 Key 还是网络）
+        try:
+            df = await load_klines_cached(body.exchange, body.symbol,
+                                          body.timeframe, limit=body.limit)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(
+                status_code=502,
+                detail=f"交易所数据拉取失败：{str(e)[:160]}。请检查 config/config.yaml "
+                       "中对应交易所的 API Key/代理是否就绪，或在本页切换 demo / CSV 数据源。")
+        if df is None or len(df) == 0:
+            raise HTTPException(
+                status_code=400,
+                detail=f"交易所返回空数据（{body.exchange} {body.symbol} "
+                       f"{body.timeframe} 无K线）。请检查 symbol/timeframe 是否有效，"
+                       "或切换 demo / CSV 数据源。")
+        return df
     raise HTTPException(status_code=400, detail="未知数据源")
 
 
@@ -126,8 +141,13 @@ async def compute_factors(body: FactorComputeIn):
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
+    _note = "" if body.data_source == "exchange" else (
+        "演示合成数据，仅供流程演示，不可作为实盘依据" if body.data_source == "demo"
+        else "CSV 数据，口径取决于文件内容")
     return {
         "ok": True,
+        "data_source": body.data_source if hasattr(body, "data_source") else "",
+        "data_note": _note,
         "n_candles": len(df),
         "n_factors": len(mat.columns),
         "factors": list(mat.columns),
@@ -237,12 +257,25 @@ async def factor_usage(body: FactorComputeIn):
                 "max_drawdown": m["max_drawdown"], "win_rate": m["win_rate"],
                 "total_trades": m["total_trades"],
             }
-            strategy_spec = {"name": "factor_signal", "params": params, "based_on": best["key"]}
+            strategy_spec = {"name": "factor_signal", "params": params, "based_on": best["key"],
+                             # 2026-10 产出可落地性：推荐方案自带回测绩效摘要，
+                             # 页面可在部署按钮旁直接展示"预期收益/夏普/回撤"
+                             "backtest_summary": {
+                                 "total_return": m["total_return"], "sharpe": m["sharpe"],
+                                 "max_drawdown": m["max_drawdown"],
+                                 "win_rate": m["win_rate"], "total_trades": m["total_trades"],
+                                 "timeframe": body.timeframe, "symbol": body.symbol,
+                             }}
         except Exception:  # noqa: BLE001
             pass
 
+    _note = "" if body.data_source == "exchange" else (
+        "演示合成数据，仅供流程演示，不可作为实盘依据" if body.data_source == "demo"
+        else "CSV 数据，口径取决于文件内容")
     return {"ok": True, "signals": signals,
             "recommended": strategy_spec, "backtest": backtest,
+            "data_source": body.data_source if hasattr(body, "data_source") else "",
+            "data_note": _note,
             "latest": {"close": float(latest["close"]), "ts": str(latest.name)}}
 
 
