@@ -2334,6 +2334,12 @@ class EvolveEngine(EvolveObservationsMixin):
                             # 实际没落盘的时刻——正是本函数注释里警告的"自相矛盾"。
                             status["last_success"] = False
                             log.warning("[evolve] %s：本轮模型存档失败（不记成功）", name)
+                        elif _res == "oos_rejected":
+                            # 2026-10 bug 搜查修复 R3：因子挖掘被 OOS 安检拒绝轮同样
+                            # 不得记成功——被拒轮在 L2856"保存最佳模型"之前就返回了，
+                            # 没有任何新模型落盘为 best（同 save_error 的"自相矛盾"类）。
+                            status["last_success"] = False
+                            log.warning("[evolve] %s：本轮被 OOS 安检拒绝（不记成功）", name)
                         else:
                             status["last_success"] = True
                         # 真实训练尝试完成 → 标记当前标的该管线已训练（P4-A1）
