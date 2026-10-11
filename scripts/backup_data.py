@@ -44,9 +44,32 @@ def _sha256(p: Path, buf: int = 1 << 20) -> str:
     return h.hexdigest()
 
 
-def snapshot_db(src_db: Path, dst_db: Path, dry: bool) -> dict:
-    """SQLite 在线一致性快照 + 校验。返回记录。"""
+def _src_state(db: Path) -> dict:
+    """源库状态指纹：主库 + WAL/SHM 的 (size, mtime)。用于判断"值不值得重做快照"。"""
+    out: dict = {}
+    for p in (db, Path(str(db) + "-wal"), Path(str(db) + "-shm")):
+        if p.exists():
+            st = p.stat()
+            out[p.name] = [st.st_size, int(st.st_mtime)]
+    return out
+
+
+def snapshot_db(src_db: Path, dst_db: Path, dry: bool, prev: dict | None = None) -> dict:
+    """SQLite 在线一致性快照 + 校验。返回记录。
+
+    前置短路：源库（含 WAL/SHM）的 (size, mtime) 与上次清单完全一致且目标存在 ⇒ 跳过。
+    没有这道判断，klines.db（58MB）每次都会整份重做，而它多数时间并无新数据。
+    """
     rec: dict = {"file": src_db.name, "kind": "sqlite", "src_bytes": src_db.stat().st_size}
+    state = _src_state(src_db)
+    rec["src_state"] = state
+    if (not dry and dst_db.exists() and prev
+            and prev.get("action") == "snapshot" and prev.get("src_state") == state):
+        rec["action"] = "skip-unchanged"
+        rec["table_rows"] = prev.get("table_rows")
+        rec["integrity_check"] = prev.get("integrity_check")
+        rec["sha256"] = prev.get("sha256")
+        return rec
     if dry:
         rec["action"] = "would-snapshot"
         return rec
@@ -129,6 +152,15 @@ def main() -> int:
     print(f"排除目录: {sorted(excludes)}\n")
 
     records: list[dict] = []
+    # 上次清单：用于库快照的"源未变则跳过"判断（文件镜像自带 size/mtime 比较）
+    mp = dest / "_snapshot_manifest.json"
+    prev_index: dict[str, dict] = {}
+    if mp.exists():
+        try:
+            raw = json.loads(mp.read_text(encoding="utf-8"))
+            prev_index = {r.get("file", ""): r for r in raw.get("records", [])}
+        except (OSError, ValueError):
+            prev_index = {}
     for p in sorted(SRC.rglob("*")):
         if not p.is_file():
             continue
@@ -139,7 +171,7 @@ def main() -> int:
             continue
         out = dest / rel
         if p.suffix == ".db":
-            records.append(snapshot_db(p, out, args.dry_run))
+            records.append(snapshot_db(p, out, args.dry_run, prev_index.get(rel.as_posix())))
         else:
             records.append(mirror_file(p, out, args.dry_run))
 
