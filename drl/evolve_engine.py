@@ -935,9 +935,11 @@ class EvolveEngine(EvolveObservationsMixin):
             # 保活监督：两条循环任一条意外退出，都由巡检发现并重建
             self._spawn_supervisor()
             self._supervise_status["alive"] = True
-            log.info("[evolve] 持续进化引擎已启动（因子挖掘=%ds，策略DRL=%ds，"
+            log.info("[evolve] 持续进化引擎已启动（因子挖掘=%ds，%s，"
                      "首次训练将在15s后开始；保活巡检间隔=%ds）",
-                     self._factor_miner_interval, self._strategy_drl_interval,
+                     self._factor_miner_interval,
+                     ("策略DRL=%ds" % self._strategy_drl_interval) if STRATEGY_TRAINING_ENABLED
+                     else "策略DRL训练已停用（软件强制）",
                      int(self._supervise_interval))
         else:
             log.info("[evolve] 持续进化引擎已禁用（engine_enabled=false）")

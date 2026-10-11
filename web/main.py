@@ -112,10 +112,15 @@ async def lifespan(app: FastAPI):
         log.info("[main] 已恢复 %d 个动态策略（回测/实盘/AI 页共用同一注册表）", restored)
     app.state.engine = TradingEngine(db, app.state.bus)
     # 持续进化引擎独立启动（不依赖交易引擎状态）：即使交易引擎未启动，
-    # 因子挖掘和策略训练仍可用演示数据运行，用户可随时查看训练进度
+    # 因子挖掘仍可用演示数据运行，用户可随时查看训练进度
+    # （2026-10-11 起策略 DRL 训练由软件强制停用，只剩因子挖掘管线）
     try:
         await app.state.engine.evolve.start()
-        log.info("[main] 持续进化引擎已启动（后台训练循环，因子挖掘15s后开始，策略DRL 30s后开始）")
+        # 2026-10-11：策略 DRL 训练已被软件强制停用（drl/evolve_engine.py::
+        # STRATEGY_TRAINING_ENABLED），启动横幅如实反映，避免日志说"策略DRL将开始"
+        from drl.evolve_engine import STRATEGY_TRAINING_ENABLED as _STRAT_ON
+        log.info("[main] 持续进化引擎已启动（后台训练循环，因子挖掘15s后开始，%s）",
+                 "策略DRL 30s后开始" if _STRAT_ON else "策略DRL训练已停用（软件强制）")
     except Exception as e:  # noqa: BLE001
         log.warning("[main] 持续进化引擎启动失败（不影响主服务）: %s", e)
     # 2026-09-27：重启后恢复本地加速客户端（必须在代理预热**之前**，
