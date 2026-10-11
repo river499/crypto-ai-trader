@@ -492,3 +492,62 @@ async def test_health_refreshed_on_reject_round_for_deployed(tmp_path, monkeypat
         assert any(f["factor"] == "vol_ratio" for f in health["factors"])
     finally:
         _cleanup("evolve_combo_BTC_USDT")
+
+
+# ============ 2026-10 修复：轮次落库的 position_ratio 不再是占位 0.0 ============
+
+def test_fm_position_ratio_helper_guards():
+    """_fm_position_ratio：真实值透传；缺键/NaN/坏值一律 0.0（列 NOT NULL，
+    且 NaN 进响应体会被 JSONResponse 的 allow_nan=False 打成 500）。"""
+    from drl.evolve_engine import _fm_position_ratio
+    assert _fm_position_ratio({"position_ratio": 0.63}) == 0.63
+    assert _fm_position_ratio({"position_ratio": 0.0}) == 0.0      # 真实 0 仍可表达
+    assert _fm_position_ratio({}) == 0.0                            # 桩结果缺键=旧行为
+    assert _fm_position_ratio(None) == 0.0
+    assert _fm_position_ratio({"position_ratio": float("nan")}) == 0.0
+    assert _fm_position_ratio({"position_ratio": "bad"}) == 0.0
+
+
+async def test_ok_round_logs_real_position_ratio(tmp_path, monkeypatch):
+    """factor_miner 轮次必须把训练实测的隐含仓位写进 evolve_rounds（此前 501/501 全 0）。
+
+    现场取证：5 条 _log_round("factor_miner", ...) 都没传 position_ratio ⇒ 落库
+    恒为函数默认 0.0，前端"仓位"读数长期显示"从不建仓"，而 net 口径的 fitness
+    恰恰按 pos=sign(combo) 每根在场记账（自相矛盾）。
+    """
+    import drl.evolve_engine as ev
+    from backtest.data_loader import generate_demo
+    eng = _engine(tmp_path)
+    eng._rolling_window = 200
+    df = generate_demo(timeframe="1h", n=400, seed=42)
+
+    async def _stub_fetch(symbol="", bars: int = 0):
+        return df
+    monkeypatch.setattr(eng, "_fetch_latest_data", _stub_fetch)
+    result = _factor_result()          # 走"安检通过 → status=ok"路径
+    result["position_ratio"] = 0.63
+    monkeypatch.setattr(ev, "train_factor_miner",
+                        lambda df_, mat=None, cfg=None, on_progress=None: result)
+    monkeypatch.setattr(eng.zoo, "save_agent",
+                        lambda agent, name, *, meta=None, is_best=True: None)
+
+    async def _stub_refresh(name, symbol, df_, version):
+        return None
+    monkeypatch.setattr(eng, "_refresh_factor_strategy_backtest", _stub_refresh)
+
+    added = []
+    monkeypatch.setattr(eng.db.session_obj, "add", added.append)
+
+    _symbol = None
+    try:
+        await eng._train_factor_miner_once(force=True)
+        await asyncio.sleep(0)
+        rows = [r for r in added if hasattr(r, "position_ratio")]
+        assert rows, "本轮必须落库一条 EvolveRound"
+        assert rows[-1].status == "ok"
+        assert rows[-1].position_ratio == 0.63, (
+            f"position_ratio 必须是训练实测值，实际 {rows[-1].position_ratio}")
+        _symbol = eng._factor_miner_status["symbol"]
+    finally:
+        if _symbol:
+            _cleanup(f"evolve_combo_{_symbol.replace('/', '_')}")

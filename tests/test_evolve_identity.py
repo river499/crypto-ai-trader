@@ -142,3 +142,33 @@ def test_factor_identity_fingerprint_includes_fitness_mode():
     assert net["config_fingerprint"] != ic["config_fingerprint"], "net 与 ic 指纹应不同"
     assert _identity_mismatch({"config_fingerprint": base["config_fingerprint"]}, net) is not None
     assert _identity_mismatch({"config_fingerprint": net["config_fingerprint"]}, ic) is not None
+
+
+def test_factor_identity_fingerprint_includes_net_clip():
+    """net_clip（净分是否钳到 ≥0）纳入 config 指纹（2026-10 fitness 恒 0 修复）。
+
+    量纲/符号口径变了就必须重建基线：修复后新轮 fitness 是**负数**（净亏），
+    而旧锚点是 0.0（max(0,·) 压出来的平线）。若指纹不变 → _identity_mismatch
+    判"可比" → _should_rollback(-0.09, 0.0)（old<=0 分支：new < old）为真 ⇒
+    每一轮新模型都被压回旧 0.0 锚点、训练永远推不动。入指纹后旧锚点自动判
+    不可比、重建基线（与 2026-09-29 切 net 口径时同一处理）。
+    """
+    from drl.evolve_rules import _should_rollback
+    cfg = {"episodes": 8, "ic_window": 120, "corr_threshold": 0.85,
+           "train_ratio": 0.6, "val_ratio": 0.2, "action_masking": True,
+           "fitness_mode": "net", "cost_per_turn": 0.002}
+    legacy = _training_identity("factor_miner", "BTC/USDT", "15m",
+                                state_window=1, config=dict(cfg))
+    signed = _training_identity("factor_miner", "BTC/USDT", "15m",
+                                state_window=1, config={**cfg, "net_clip": False})
+    clipped = _training_identity("factor_miner", "BTC/USDT", "15m",
+                                 state_window=1, config={**cfg, "net_clip": True})
+
+    assert legacy["config_fingerprint"] != signed["config_fingerprint"], \
+        "旧锚点（无 net_clip）必须与新口径判不可比"
+    assert signed["config_fingerprint"] != clipped["config_fingerprint"], \
+        "开关两态必须互不可比（不得拿负分口径去和钳制口径比）"
+    assert _identity_mismatch(
+        {"config_fingerprint": legacy["config_fingerprint"]}, signed) is not None
+    # 反向确认：若不判不可比，回退保护真的会把新负分压回旧 0.0 锚点
+    assert _should_rollback(-0.0922, 0.0, 0.95) is True

@@ -255,12 +255,16 @@ def test_factor_net_fitness_costs_penalize():
        （实测 f_ic 对该组合 = 0.0267，rank_ic 仅 ~0.011，属噪声量级）。
 
     产品口径（由 test_factor_net_fitness_matches_manual 逐位锁定）：
-        fitness = round(max(0, gross − turnover×cost_per_turn) × net_fitness_scale, 4)
+        fitness = round((gross − turnover×cost_per_turn) × net_fitness_scale, 4)
+    **有符号**：净亏为负（2026-10 口径修复，见下），旧式 max(0, ·) 由
+    net_clip=True 一行回退（本用例两种都锁定）。
     本用例改用**受控变量**验证"成本惩罚确实生效"：同一组合、同一决策时点，
     只改 cost_per_turn，逐档核对该式；并锁定
       (a) 成本被真实减去（若忽略成本，三档 fitness 会完全相同）；
-      (b) 扣减额与换手率成正比 → 同成本下换手越高扣得越多（"压制高换手"）。
-    为保证 gross 稳定高于成本（否则 max(0,·) 把所有档都钳到 0，用例沦为空转），
+      (b) 扣减额与换手率成正比 → 同成本下换手越高扣得越多（"压制高换手"）；
+      (c) 净分为负时输出负值（旧式 max(0,·) 把它压成 0.0 ⇒ 候选之间不可区分，
+          这正是现场 501 轮 fitness 全 0 的成因）。
+    为保证 gross 稳定高于成本（否则净亏档全是负数，用例只能验证符号），
     额外构造一列"完美预测"因子（= 下一根收益本身）作为被选组合。
     """
     from factors.engine import compute_factor_matrix
@@ -282,17 +286,18 @@ def test_factor_net_fitness_costs_penalize():
                   / (mat[c].expanding().std() + 1e-12)).fillna(0.0)
               for c in mat.columns}
 
-    def _mk(cost):
+    def _mk(cost, clip=False):
         e = FactorMiningEnv(mat, close, h=1, ic_window=120, max_steps=4,
                             train_ratio=0.6, val_ratio=0.2, corr_threshold=0.85,
                             seed=7, precomputed_ics=_ics, precomputed_icir=_icir,
                             precomputed_z=_z_exp, use_action_mask=True,
-                            fitness_mode="net", cost_per_turn=cost)
+                            fitness_mode="net", cost_per_turn=cost, net_clip=clip)
         e.reset()  # 运行态决策时点：滚动 IC 已实现，不再走 0.01 占位权重
         e._selected = [mat.columns.get_loc("perfect_fwd")]
         return e
 
     e_free, e_base, e_heavy = _mk(0.0), _mk(0.002), _mk(0.02)
+    e_heavy_clip = _mk(0.02, clip=True)  # 旧式 max(0, ·) 回退档
     assert e_free._t == e_base._t == e_heavy._t, "同 seed 同基线的决策时点应一致"
 
     # 手动重算（与 env 同式同输入），逐档核对成本项
@@ -312,17 +317,23 @@ def test_factor_net_fitness_costs_penalize():
     scale = e_free.net_fitness_scale
     f_free, f_base, f_heavy = (e._composite_fitness() for e in (e_free, e_base, e_heavy))
     for cost, actual in ((0.0, f_free), (0.002, f_base), (0.02, f_heavy)):
-        expected = round(max(0.0, gross - turn * cost) * scale, 4)
+        expected = round((gross - turn * cost) * scale, 4)
         assert abs(actual - expected) < 1e-9, (
             f"cost={cost} 的 fitness 与 (gross−turnover×cost)×scale 不一致："
             f"env={actual} 手算={expected} (gross={gross:.8f} turnover={turn:.6f})")
 
-    # (a) 成本被真实减去：严格更低（0.02 档被 max(0,·) 钳到 0）
-    assert f_free > f_base > f_heavy == 0.0, (f_free, f_base, f_heavy)
+    # (a) 成本被真实减去：同组合下严格更低（若忽略成本三档会全等）
+    assert f_free > f_base > f_heavy, (f_free, f_base, f_heavy)
     # (b) 扣减额与换手率成正比：penalty = turnover × cost × scale（差别仅来自 round(...,4)）
     assert abs((f_free - f_base) - turn * 0.002 * scale) < 5e-4, (
         f"成本扣减额应 = 换手×成本×scale：实际 {f_free - f_base:.6f} "
         f"期望 {turn * 0.002 * scale:.6f}")
+    # (c) 2026-10 口径修复：净亏档必须输出**负值**（旧式 max(0,·) 把它压成 0.0，
+    #     所有候选因而不分优劣——现场 net 口径 501 轮 fitness 全 0 的成因）。
+    assert turn * 0.02 > gross, f"受控前提（重成本档确实净亏）不成立: {turn * 0.02} vs {gross}"
+    assert f_heavy < 0.0, f"重成本档必须为负净分，实际 {f_heavy}"
+    assert e_heavy_clip._composite_fitness() == 0.0, (
+        "net_clip=True 必须逐位回退到旧行为 max(0, 净分)=0.0")
 
     # 真实因子矩阵（无合成列）上同一不变式同样成立：用旧用例的 top4 选择，
     # 逐档核对 —— 无论 gross 正负，fitness 必须等于该式（成本被忽略时会全等而失败）
@@ -355,15 +366,15 @@ def test_factor_net_fitness_costs_penalize():
     gross_r = float(np.mean(np.nan_to_num(np.sign(vsr.to_numpy(float)), nan=0.0)
                             * np.nan_to_num(fwdr, nan=0.0)))
     turn_r = factor_turnover(vsr)
-    exp_free = round(max(0.0, gross_r) * scale, 4)
-    exp_base = round(max(0.0, gross_r - turn_r * 0.002) * scale, 4)
+    exp_free = round(gross_r * scale, 4)
+    exp_base = round((gross_r - turn_r * 0.002) * scale, 4)
     assert abs(er_free._composite_fitness() - exp_free) < 1e-9
     assert abs(er_base._composite_fitness() - exp_base) < 1e-9
     assert er_free._composite_fitness() >= er_base._composite_fitness()
 
 
 def test_factor_net_fitness_matches_manual():
-    """net fitness 的手动重算逐位一致（gross − turnover×cost）× scale。"""
+    """net fitness 的手动重算逐位一致：(gross − turnover×cost) × scale（有符号）。"""
     from factors.engine import compute_factor_matrix
     from drl.factor_env import FactorMiningEnv
     from factors.analysis import _rolling_ic, factor_turnover, forward_returns
@@ -399,8 +410,158 @@ def test_factor_net_fitness_matches_manual():
     fwd_a = np.nan_to_num(fwd, nan=0.0)
     gross = float(np.mean(sig * fwd_a))
     cost = factor_turnover(vs) * 0.002
-    expected = round(max(0.0, gross - cost) * 500.0, 4)
+    expected = round((gross - cost) * 500.0, 4)
     assert abs(actual - expected) < 1e-9, f"逐位不一致: env={actual} manual={expected}"
+
+
+# ============ T6b. net 口径有符号（2026-10 fitness 恒 0 修复） ============
+
+def _directional_fixture(n: int = 600, block: int = 10, step: float = 0.01):
+    """有方向性收益的合成行情 + 两个"完美预测"因子（正向 / 反向）。
+
+    行情按 ±step 分块交替（每块 block 根），因此：
+      - 每根 K 线都有明确方向，|下一根收益| = step（信号远大于 0.1%×2 的换手成本）；
+      - 块长 block ⇒ 方向翻转率 ≈ 1/block（换手成本被压到 gross 的 1/50）；
+      - 涨跌块数量相等 ⇒ 因子 expanding z 的均值≈0，sign(z(x)) == sign(x) 稳定成立。
+    mat 两列：
+      fwd_pos = 下一根收益（持多 = 赚）  → 净分为正
+      fwd_neg = 负的下一根收益（持多 = 亏）→ 净分为负
+    """
+    seg = np.resize(np.concatenate([np.full(block, step), np.full(block, -step)]), n)
+    close = 100.0 * np.cumprod(1.0 + seg)
+    idx = pd.date_range("2024-01-01", periods=n, freq="15min")
+    df = pd.DataFrame({"close": close, "high": close, "low": close,
+                       "open": close, "volume": 1000.0}, index=idx)
+    from factors.analysis import forward_returns
+    fwd = forward_returns(df["close"], 1)
+    mat = pd.DataFrame({"fwd_pos": fwd.to_numpy(float),
+                        "fwd_neg": -fwd.to_numpy(float)}, index=idx)
+    # 决策时点的滚动 IC 固定为正（排除"权重符号翻转"对断言方向的干扰：
+    # 组合权重 = 已实现 IC，正权重 ⇒ 组合方向 = 因子方向）
+    ics = pd.DataFrame({"fwd_pos": 0.2, "fwd_neg": 0.2}, index=idx)
+    return df, mat, ics
+
+
+def _directional_env(mat, close, ics, max_steps=1):
+    from drl.factor_env import FactorMiningEnv
+    return FactorMiningEnv(mat, close, h=1, ic_window=30, max_steps=max_steps,
+                           train_ratio=0.6, val_ratio=0.2, seed=1,
+                           precomputed_ics=ics,
+                           fitness_mode="net", cost_per_turn=0.002,
+                           net_fitness_scale=500.0, use_action_mask=True)
+
+
+def test_factor_net_fitness_nonzero_and_signed_on_directional_market():
+    """回归（现场：net 口径 501 轮 fitness 全 0.0）：有方向性收益的行情上，
+    final_fitness 必须非 0 **且符号正确**——正向配方为正、反向配方为负。
+
+    修复前 `max(0, gross − cost)` 把负净分一律压成 0.0（反向配方与"什么都没做"
+    不可区分）；本用例在旧实现下必然失败（反向档期望 <0，实测 0.0）。
+    """
+    df, mat, ics = _directional_fixture()
+    # 正向：pos = sign(fwd) ⇒ gross = mean|fwd| ≈ 1e-2，cost ≈ 0.002×(1/10) ≈ 2e-4
+    e_pos = _directional_env(mat, df["close"], ics)
+    e_pos.reset()
+    _s, _r, done, info = e_pos.step(mat.columns.get_loc("fwd_pos"))
+    assert done and "final_fitness" in info
+    bd = e_pos.fitness_breakdown()
+    assert bd["gross"] > 0.0, bd
+    assert bd["gross"] > bd["cost"], bd
+    assert bd["net"] > 0.0 and info["final_fitness"] > 0.0, (bd, info["final_fitness"])
+    assert bd["fitness"] == info["final_fitness"]
+
+    # 反向：同样成本下方向做反 ⇒ 净分必须为负（修复前被钳成 0.0）
+    e_neg = _directional_env(mat, df["close"], ics)
+    e_neg.reset()
+    _s, _r, done, info_neg = e_neg.step(mat.columns.get_loc("fwd_neg"))
+    bd_neg = e_neg.fitness_breakdown()
+    assert bd_neg["gross"] < 0.0, bd_neg
+    assert bd_neg["net"] < 0.0
+    assert info_neg["final_fitness"] < 0.0, info_neg
+    # 同一行情、同一成本下两个方向的结论必须相反（判别力的最小要求）
+    assert info["final_fitness"] > 0 > info_neg["final_fitness"]
+
+
+def test_factor_net_fitness_rewards_direction_over_flat():
+    """判别力：正向配方的 net 分必须严格高于反向配方（且 reward 增量非 0，
+    否则 PPO 的 reward = reward_scale × Δfitness 恒 0 = 学不到任何东西）。"""
+    df, mat, ics = _directional_fixture()
+    e = _directional_env(mat, df["close"], ics, max_steps=2)
+    # 第一步选正向因子：奖励必须是真实增量（非 0）
+    e.reset()
+    _s, r_pos, _d, _i = e.step(mat.columns.get_loc("fwd_pos"))
+    assert r_pos != 0.0, "选中第一个因子必须产生非零 reward 增量"
+    e.reset()
+    _s, r_neg, _d, _i = e.step(mat.columns.get_loc("fwd_neg"))
+    assert r_pos > r_neg, f"正向配方的奖励应高于反向: {r_pos} vs {r_neg}"
+
+
+def test_factor_net_fitness_clip_switch_restores_legacy_zero():
+    """一行开关回退：net_clip=True 时净亏档输出 0.0（旧行为逐位一致）。"""
+    from drl.factor_env import FactorMiningEnv
+    df, mat, ics = _directional_fixture()
+    e = FactorMiningEnv(mat, df["close"], h=1, ic_window=30, max_steps=1,
+                        train_ratio=0.6, val_ratio=0.2, seed=1, precomputed_ics=ics,
+                        fitness_mode="net", cost_per_turn=0.002,
+                        net_fitness_scale=500.0, net_clip=True, use_action_mask=True)
+    e.reset()
+    _s, _r, done, info = e.step(mat.columns.get_loc("fwd_neg"))
+    assert done and info["final_fitness"] == 0.0, info
+    bd = e.fitness_breakdown()
+    assert bd["clipped"] is True and bd["net"] < 0.0, bd
+
+
+def test_factor_miner_reports_real_position_ratio():
+    """factor_miner 必须返回真实隐含持仓比例（回归：落库占位 0.0）。
+
+    现场取证：factor_miner 的 5 条 _log_round 都没传 position_ratio，evolve_rounds
+    501/501 全 0（含 fitness 非零的轮次），前端"仓位"读数长期显示"从不建仓"——
+    而 net 口径的 gross 恰恰按 pos=sign(combo) 每根在场记账。本用例在同一"有方向
+    性收益"的合成行情上断言该值为**实测值**：该行情下配方每根 K 线都在场，
+    只有末根（forward_return 无标签 → z 填 0）落在场外 ⇒ 119/120 ≈ 0.9917。
+    """
+    from drl.factor_miner import train_factor_miner
+    df, mat, _ics = _directional_fixture()
+    res = train_factor_miner(df, mat=mat, cfg={
+        "episodes": 1, "n_episodes": 1, "ppo_epochs": 1, "mini_batch_size": 8,
+        "max_steps": 1, "ic_window": 30, "seed": 42,
+        "fitness_mode": "net", "cost_per_turn": 0.002, "net_fitness_scale": 500.0})
+    assert res["position_ratio"] > 0.0, "落库值不得是占位 0.0（现场 501/501 全 0 的根因）"
+    assert 0.99 <= res["position_ratio"] <= 1.0, res["position_ratio"]
+    assert res["meta"]["position_ratio"] == res["position_ratio"]
+    assert res["meta"]["fitness_mode"] == "net" and res["meta"]["net_clip"] is False
+    # 诊断中间量必须带上（解释"分为什么长这样"），且与 env 记账同源
+    for k in ("val_gross", "val_cost", "val_net", "val_turnover"):
+        assert k in res["meta"], k
+
+
+def test_factor_miner_history_best_fitness_keeps_sign():
+    """history 的 best_fitness 不得被钳到 ≥0：net 口径净亏时必须是负数，
+    否则 evolve_engine 读 history[-1]["best_fitness"] 落库的曲线仍是 0 平线。
+
+    受控构造：单列"反向预测"因子 + 把 cost_per_turn 放大到必然净亏
+    （换手成本 0.05 ≫ |gross| 0.0098），此时**任何**选择都净亏 ⇒ best 必为负。
+    同一输入下 net_clip=True（旧行为）必须给出 0.0 —— 这一对断言正是修复的 A/B。
+    """
+    from drl.factor_miner import train_factor_miner
+    df, mat, _ics = _directional_fixture()
+    mat_neg = mat[["fwd_neg"]]
+    cfg = {"episodes": 2, "n_episodes": 1, "ppo_epochs": 1, "mini_batch_size": 8,
+           "max_steps": 1, "ic_window": 30, "seed": 7,
+           "fitness_mode": "net", "cost_per_turn": 0.5,
+           "net_fitness_scale": 500.0}
+    res = train_factor_miner(df, mat=mat_neg, cfg=cfg)
+    last = res["history"][-1]
+    assert all(h["fitness"] < 0.0 for h in res["history"]), res["history"]
+    assert last["best_fitness"] < 0.0, last
+    assert last["best_fitness"] == max(h["fitness"] for h in res["history"]), (
+        "best_fitness 必须是各轮 fitness 的真实最优（有符号比较）", res["history"])
+
+    res_clip = train_factor_miner(df, mat=mat_neg,
+                                  cfg={**cfg, "episodes": 1, "net_clip": True})
+    assert res_clip["meta"]["net_clip"] is True
+    assert res_clip["history"][-1]["best_fitness"] == 0.0, (
+        "net_clip=True 必须复现旧行为（净亏 → best_fitness 0.0 平线）", res_clip["history"])
 
 
 def test_vol_penalty_unified():

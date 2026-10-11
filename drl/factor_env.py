@@ -29,6 +29,17 @@ from factors.mining import composite_factor
 
 log = logging.getLogger(__name__)
 
+# net 口径是否把净分钳到 ≥0 —— 2026-10 "fitness 恒 0" 修复的**总开关（一行回退）**。
+#   False（默认）= 有符号净分：净赚为正、净亏为负（排序/奖励信号完整）
+#   True         = 旧行为 max(0, 净分)：净亏一律 0.0（现场 501 轮全 0 的成因）
+# 现场数据（.optim/probe_net_fitness.py，真实 BTC 15m/5000 根/0.1% 费率）：
+#   93 个 (因子, 决策时点) 样本里 gross > cost 的为 0 个（gross 中位 1.8e-5，
+#   盈亏平衡需 2.4e-4，缺口 13×）⇒ 钳制把全部候选压成同一个 0.0。
+# 覆盖优先级：显式参数 net_clip=... > 本常量 > 调用方默认。
+# 注：config.yaml 里的新键会被 Settings(extra="ignore") 静默忽略，因此回退开关
+# 落在代码常量上（改这一行即回退），而不是靠配置文件。
+NET_FITNESS_CLIP = False
+
 # 每因子状态特征维度：滚动IC, |滚动IC|, ICIR, 换手, 与已选最大相关, 是否已选
 _FEAT_PER_FACTOR = 6
 
@@ -50,6 +61,7 @@ class FactorMiningEnv:
                  fitness_mode: str = "ic",
                  cost_per_turn: float = 0.0,
                  net_fitness_scale: float = 500.0,
+                 net_clip: Optional[bool] = None,
                  symbol: str = "") -> None:
         # 限本标挖掘：动作空间只保留本标列（预计算 IC/ICIR/z 随 mat 同步过滤）
         mat, precomputed_ics, precomputed_icir, precomputed_z = _filter_symbol_cols(
@@ -68,9 +80,19 @@ class FactorMiningEnv:
         #           与真实回测收益脱节（现场实测：5m ETH 300+ 笔交易 -34.6%）。
         #   "net" = 验证段可交易净收益（方向收益 − 换手成本）× scale，训练目标
         #           直接对齐"扣成本后能赚多少"，高换手组合被真实成本压制。
+        #           2026-10：净分**有符号**（net_clip=False 默认）——净亏为负，
+        #           不再被 max(0,·) 压成同一个 0.0（详见 _composite_parts）。
         self.fitness_mode = str(fitness_mode or "ic").lower()
         self.cost_per_turn = float(cost_per_turn or 0.0)
         self.net_fitness_scale = float(net_fitness_scale or 1.0)
+        # 2026-10 fitness 恒 0 修复（口径开关，一行回退）：
+        #   False（新默认）= 有符号净分：净赚为正、净亏为负。
+        #   True （旧行为） = max(0, 净分)：净亏一律压成同一个 0.0。
+        # 旧式钳制的后果（现场取证 .optim/probe_net_fitness.py）：15m/0.1% 费率下
+        # 全部候选 gross < cost ⇒ 501 轮 fitness 全 0.0 ⇒ 排序信息与 PPO 奖励
+        # （reward = reward_scale × Δfitness）同时归零，训练曲线长期平线。
+        # net_clip=None（默认）跟随模块常量 NET_FITNESS_CLIP（改那一行即整体回退）。
+        self.net_clip = NET_FITNESS_CLIP if net_clip is None else bool(net_clip)
         # 动作掩码（E-EXP）：True 时 collect/greedy 每步只允许选未加入的因子
         # （valid_actions），组合大小恒为 max_steps 且无重复选择浪费步数。
         # 训练与最终决策同口径（_greedy_select 传 mask）。
@@ -107,9 +129,10 @@ class FactorMiningEnv:
         self._steps = 0        # 已执行步数（重复选择也推进，保证 episode 必终止）
         self._selected: list[int] = []  # 已选因子索引
         self._done = False
-        # P2-12：fitness 缓存 {(t, tuple(sorted(selected))): fitness}——
+        # P2-12：fitness 缓存 {(t, tuple(sorted(selected))): parts}——
         # 同一步内 old/new fitness 与状态构造会重复计算同一集合，直接命中
-        self._fitness_cache: dict[tuple, float] = {}
+        # （2026-10：value 由 float 改为 _composite_parts() 的中间量结构体）
+        self._fitness_cache: dict[tuple, dict] = {}
 
 
     def _precompute_ics(self, mat, close, n: int, ic_window: int,
@@ -203,7 +226,22 @@ class FactorMiningEnv:
         return feats
 
     def _composite_fitness(self) -> float:
-        """当前已选组合在验证段的 fitness（0=未选）。
+        """当前已选组合在验证段的 fitness（0=未选）。"""
+        parts = self._composite_parts()
+        return 0.0 if parts is None else float(parts["fitness"])
+
+    def fitness_breakdown(self) -> Optional[dict]:
+        """当前组合验证段中间量的只读快照（诊断/落库用；未选因子返回 None）。
+
+        2026-10 fitness 恒 0 修复配套：把 net 口径的 gross / cost / turnover /
+        net（未钳制）/ rank_ic 暴露出来，训练曲线与报告才能解释"分为什么长这样"
+        （此前这些中间量算完即丢，现场只能看到 fitness=0.0）。
+        """
+        parts = self._composite_parts()
+        return None if parts is None else dict(parts)
+
+    def _composite_parts(self) -> Optional[dict]:
+        """当前已选组合在验证段的 fitness 与中间量（单一源，0=未选）。
 
         P2-12：结果按 (决策时点 t, 已选因子集合) 缓存——同一 t 内集合单调增长，
         old/new fitness 与状态构造重复计算同一集合时直接命中（奖励路径只对
@@ -216,9 +254,12 @@ class FactorMiningEnv:
         合成组合因子、再过完整 gate（滚动 IR/Newey-West/分层收益全部丢弃），
         每步 miss 约 5.4ms；轻量路径逐位一致（.optim/verify_evolve_e1_fitness.py
         600 组含 NaN/并列/常数 PASS），回合级耗时约降 80%。
+
+        2026-10：返回值由 float 改为结构体（fitness + gross/cost/turnover/net），
+        缓存键与命中语义不变；ic 分支的数值路径逐位不变。
         """
         if not self._selected:
-            return 0.0
+            return None
         key = (self._t, tuple(sorted(self._selected)))
         cached = self._fitness_cache.get(key)
         if cached is not None:
@@ -242,19 +283,37 @@ class FactorMiningEnv:
             #           （无杠杆多头；方向错则亏 fwd）
             #   cost  = turnover × cost_per_turn：方向翻转的换手成本（双边费率
             #           由调用方折算，如 fee 0.1% → cost_per_turn≈0.002）
-            #   fitness = max(0, gross − cost) × net_fitness_scale
+            #   fitness = (gross − cost) × net_fitness_scale
             # 选择目标直接从"IC × 低换手奖励"变成"扣成本后能赚多少"——
             # 高换手组合（5m 上实测 300+ 笔 → -34.6%）被真实成本压制。
+            #
+            # 2026-10 口径修复（fitness 恒 0 的根因）：旧式 `max(0, ·)` 在上述
+            # 经济事实下（15m/0.1% 费率：全部候选 gross≈1e-5 << cost≈4e-4）
+            # 把所有候选一律压成同一个 0.0 —— 既丢掉候选之间的排序，也让 PPO
+            # 奖励 reward = reward_scale × (new − old) 恒为 0（智能体学不到东西）。
+            # 现在输出**有符号净分**（净赚>0 / 净亏<0，符号正确）；旧行为一行
+            # 开关回退：模块常量 NET_FITNESS_CLIP=True 或 net_clip=True。
             fwd_a = np.nan_to_num(fwd, nan=0.0)
             sig = np.nan_to_num(np.sign(s), nan=0.0)
             gross = float(np.mean(sig * fwd_a)) if len(fwd_a) else 0.0
             cost = turnover * self.cost_per_turn
-            fitness = round(max(0.0, gross - cost) * self.net_fitness_scale, 4)
+            net = gross - cost
+            fitness = round((max(0.0, net) if self.net_clip else net)
+                            * self.net_fitness_scale, 4)
+            parts = {"fitness": fitness, "mode": "net", "turnover": float(turnover),
+                     "gross": gross, "cost": float(cost), "net": float(net),
+                     "rank_ic": None, "clipped": self.net_clip,
+                     "scale": float(self.net_fitness_scale),
+                     "cost_per_turn": float(self.cost_per_turn)}
         else:
             rank_ic = float(round(_spearman(s, fwd), 6))
             fitness = round(factor_fitness(rank_ic, turnover), 4)
-        self._fitness_cache[key] = fitness
-        return fitness
+            parts = {"fitness": fitness, "mode": "ic", "turnover": float(turnover),
+                     "gross": None, "cost": None, "net": None,
+                     "rank_ic": rank_ic, "clipped": False,
+                     "scale": None, "cost_per_turn": float(self.cost_per_turn)}
+        self._fitness_cache[key] = parts
+        return parts
 
     def valid_actions(self) -> np.ndarray:
         """未选因子索引（动作掩码）。use_action_mask=True 时每步强制选新因子，

@@ -35,6 +35,7 @@ from core.database import Database
 from core.events import Event, EventType
 from drl.agent import ReplayBuffer, train_drl
 from drl.factor_miner import train_factor_miner
+from drl import factor_env  # noqa: I001  (net 口径回退开关 NET_FITNESS_CLIP 的读取处)
 from factors.engine import compute_factor_matrix
 from strategies import get_dynamic, register_dynamic
 from strategies.rl_adaptive import RLAdaptiveStrategy
@@ -680,6 +681,25 @@ def _make_cross_oos_env(df, *, state_window: int, decision_interval: int,
         decision_interval=max(1, int(decision_interval or 1)),
         short_enabled=bool(short_enabled),
     )
+
+
+def _fm_position_ratio(result: dict) -> float:
+    """因子挖掘轮次的隐含持仓比例（落库用）——替代"从未传入 ⇒ 默认 0.0"的占位值。
+
+    2026-10 取证：factor_miner 的 5 条 _log_round 调用都没传 position_ratio，
+    evolve_rounds.position_ratio 因此 501/501 全 0（含 fitness 非零的轮次），
+    前端"仓位=0"读数是假的——而 net 口径 fitness 恰恰按 pos=sign(combo)
+    **每根 K 线都在场**记账（自相矛盾）。train_factor_miner 现在实测该占比
+    （result["position_ratio"]，见 drl/factor_miner.py::_implied_position_ratio）；
+    桩结果缺该键时保持旧行为 0.0（不改变既有测试语义）。
+    """
+    try:
+        v = float((result or {}).get("position_ratio") or 0.0)
+    except (TypeError, ValueError, AttributeError):
+        return 0.0
+    if v != v:  # NaN 守卫：列 NOT NULL，且 NaN 进响应体会被 allow_nan=False 打成 500
+        return 0.0
+    return v
 
 
 def _build_multi_factor_matrix(df, syms, bars) -> Optional[Any]:
@@ -2804,6 +2824,12 @@ class EvolveEngine(EvolveObservationsMixin):
                     "fitness_mode": str(getattr(settings, "factor_fitness_mode", "net") or "ic"),
                     "cost_per_turn": float(getattr(settings, "factor_cost_per_turn", 0.002) or 0.0),
                     "net_fitness_scale": float(getattr(settings, "factor_net_fitness_scale", 500.0) or 1.0),
+                    # 2026-10 fitness 恒 0 修复（口径开关，一行回退）：默认 False =
+                    # net 口径输出**有符号净分**（净亏为负）；回退到旧式 max(0, ·)
+                    # 只需把 drl/factor_env.py 的 NET_FITNESS_CLIP 改成 True。
+                    # 口径开关是**代码常量**，不暴露为配置项（参数面已收窄为软件强制；
+                    # 且 getattr(settings, 未声明键) 会被 test_param_rename_lock 判为死设置）。
+                    "net_clip": bool(factor_env.NET_FITNESS_CLIP),
                     "base_agent": best_agent,   # 续训起点（None=首轮从零）
                     "time_budget": float(getattr(settings, "factor_train_time_budget", 300.0) or 0.0),
                     # 2026-10 架构决策（限本标挖掘）：传入主标 → 因子选择空间只
@@ -2833,7 +2859,8 @@ class EvolveEngine(EvolveObservationsMixin):
             except Exception as e:  # noqa: BLE001
                 log.warning("[evolve] 因子挖掘 demo 存档失败: %s", e)
             await self._log_round("factor_miner", symbol, self._effective_timeframe(),
-                                  "demo", new_fitness, status="demo_blocked")
+                                  "demo", new_fitness, status="demo_blocked",
+                                  position_ratio=_fm_position_ratio(result))
             # demo 轮不发布组合因子（防污染下游），状态里标记
             self._factor_miner_status["oos_rejected"] = "演示数据训练，禁止级联发布"
             return "demo"
@@ -2864,6 +2891,11 @@ class EvolveEngine(EvolveObservationsMixin):
                     # 强制判不可比、重建基线（缺失=旧模型，同样判不可比）。
                     "fitness_mode": str(getattr(settings, "factor_fitness_mode", "net") or "ic"),
                     "cost_per_turn": float(getattr(settings, "factor_cost_per_turn", 0.002) or 0.0),
+                    # 2026-10 fitness 符号口径修复：net 口径由"净亏一律钳成 0.0"
+                    # 改为有符号净分（量纲变了 → 与旧锚点不可比，重建基线而非
+                    # 拿新负分去和旧 0.0 锚点比出"每轮必回退"）。
+                    # 口径开关取代码常量（见上处注释：不暴露配置项，避免死设置）。
+                    "net_clip": bool(factor_env.NET_FITNESS_CLIP),
                 })
         if best_agent is not None and anchor.get("comparable"):
             _factor_mismatch = _identity_mismatch(anchor, _factor_identity)
@@ -2894,7 +2926,8 @@ class EvolveEngine(EvolveObservationsMixin):
                     # P2-13：回退轮次也要落库（此前回退路径漏记，曲线因此长期空白）
                     await self._log_round(
                         "factor_miner", symbol, self._effective_timeframe(),
-                        data_source_used, new_fitness, status="rollback")
+                        data_source_used, new_fitness, status="rollback",
+                        position_ratio=_fm_position_ratio(result))
                     # P4-E1：回退轮补发 evolve_train 事件——此前各条 rollback 分支
                     # 不发事件，前端若依赖事件流刷新进度，回退轮完全看不到更新
                     await self.bus.publish(Event(EventType.SYSTEM, {
@@ -2925,7 +2958,8 @@ class EvolveEngine(EvolveObservationsMixin):
             except Exception as e:  # noqa: BLE001
                 log.warning("[evolve] 因子挖掘 demo 存档失败: %s", e)
             await self._log_round("factor_miner", symbol, self._effective_timeframe(),
-                                  "demo", new_fitness, status="demo_blocked")
+                                  "demo", new_fitness, status="demo_blocked",
+                                  position_ratio=_fm_position_ratio(result))
             return "demo"
         if not gate_ok:
             self._factor_miner_status["oos_rejected"] = gate_reason
@@ -2950,7 +2984,8 @@ class EvolveEngine(EvolveObservationsMixin):
                 pass
             await self._log_round("factor_miner", symbol, self._effective_timeframe(),
                                   data_source_used, new_fitness, status="oos_rejected",
-                                  selected_factors=result.get("selected_factors", []))
+                                  selected_factors=result.get("selected_factors", []),
+                                  position_ratio=_fm_position_ratio(result))
             await self.bus.publish(Event(EventType.SYSTEM, {
                 "kind": "evolve_train",
                 "model": "factor_miner",
@@ -3068,11 +3103,12 @@ class EvolveEngine(EvolveObservationsMixin):
                      cascade_path, len(aligned))
 
         # 8. 发布系统事件
-        # P2-13：训练轮次落库（fitness/选中因子/数据源）
+        # P2-13：训练轮次落库（fitness/选中因子/数据源/真实隐含仓位）
         await self._log_round(
             "factor_miner", symbol, self._effective_timeframe(),
             data_source_used, new_fitness,
-            status="ok", selected_factors=result.get("selected_factors", []))
+            status="ok", selected_factors=result.get("selected_factors", []),
+            position_ratio=_fm_position_ratio(result))
         await self.bus.publish(Event(EventType.SYSTEM, {
             "kind": "evolve_train",
             "model": "factor_miner",

@@ -24,6 +24,7 @@ from typing import Any, Callable, Optional
 import numpy as np
 import pandas as pd
 
+from . import factor_env
 from .agent import ACAgent
 from .factor_env import FactorMiningEnv
 from factors.analysis import factor_quality_gate
@@ -87,12 +88,18 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
     fitness_mode = str(cfg.get("fitness_mode", "ic") or "ic").lower()
     cost_per_turn = float(cfg.get("cost_per_turn", 0.0) or 0.0)
     net_fitness_scale = float(cfg.get("net_fitness_scale", 500.0) or 1.0)
+    # 2026-10 口径开关（一行回退，见 factor_env.NET_FITNESS_CLIP）：
+    # net_clip=True 恢复旧式 max(0, 净分)（净亏一律 0.0）。
+    # 取值优先级：cfg["net_clip"] 显式值 > 模块常量 NET_FITNESS_CLIP。
+    _net_clip_cfg = cfg.get("net_clip")
+    net_clip = (factor_env.NET_FITNESS_CLIP if _net_clip_cfg is None
+                else bool(_net_clip_cfg))
     _env_kwargs = dict(
         h=h, ic_window=ic_window, max_steps=max_steps,
         train_ratio=train_ratio, val_ratio=val_ratio,
         corr_threshold=corr_threshold,
         fitness_mode=fitness_mode, cost_per_turn=cost_per_turn,
-        net_fitness_scale=net_fitness_scale,
+        net_fitness_scale=net_fitness_scale, net_clip=net_clip,
         # 2026-10 架构决策（限本标挖掘）：传入主标 → env 动作空间只保留本标列，
         # 配方 100% 单标可部署（曾混入他标列导致单标部署权重丢失 combo 大亏）
         symbol=str(cfg.get("symbol", "") or ""),
@@ -198,7 +205,13 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
             row = {
                 "episode": ep,
                 "fitness": round(fit, 5),
-                "best_fitness": round(max(best_fitness, 0.0), 5),
+                # 2026-10 接线修复：旧式 `round(max(best_fitness, 0.0), 5)` 把
+                # best 也钳在 ≥0 —— ic 口径（fitness 恒 ≥0）下是空操作，但 net
+                # 口径一旦输出有符号净分（净亏为负），这里会把真实 best 抹成
+                # 0.0，evolve_engine 读 history[-1]["best_fitness"] 落库的曲线
+                # 依旧是一条 0 平线（口径改了也看不到）。best_fitness 初值
+                # -1e9 只在 episodes>=1 的第一轮之前存在，不会泄漏到返回值。
+                "best_fitness": round(best_fitness, 5),
                 "policy_loss": round(stats["policy_loss"], 6),
                 "value_loss": round(stats["value_loss"], 6),
                 "steps": int(np.mean([t["steps"] for t in trajs])),
@@ -227,6 +240,12 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
     # 最终决策：greedy 跑一个完整 episode，选因子 + 组合权重 + 组合合成
     selected, weights, combo = _fm_finalize(final_agent, env, action_masking)
 
+    # ---- 2026-10 接线修复：落库的 position_ratio 不再是占位 0.0 ----
+    # env 此刻停在最终 greedy 决策（_t/_selected = 部署配方），其验证段中间量就是
+    # 该配方的经济性诊断（gross/cost/turnover/net）；position_ratio 取隐含持仓序列。
+    position_ratio = _implied_position_ratio(combo, n_val)
+    _val_parts = env.fitness_breakdown() or {}
+
     # ---- OOS 段安检（agent 从未见过，只报告） ----
     report: dict[str, Any] = {"enabled": False}
     if oos_mat is not None:
@@ -240,6 +259,15 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
             "samples": gate["samples"],
         }
 
+    def _val_num(key: str):
+        """验证段中间量（不存在/无定义的键返回 None——不写"看起来像真实数据"的 0.0）。
+
+        ic 口径没有 gross/cost/net 三个量（它们只属于 net 口径），写成 0.0 会让
+        "经济性为 0" 与 "本口径不适用" 无法区分。
+        """
+        v = _val_parts.get(key)
+        return None if v is None else round(float(v), 10)
+
     meta = {
         "algo": "ppo",
         "h": h, "ic_window": ic_window, "max_steps": max_steps,
@@ -252,7 +280,24 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
         "train_bars": n_train, "val_bars": n_val - n_train,
         "oos_bars": n - n_val,
         "elapsed_sec": round(time.time() - t0, 2),
+        # 训练目标口径（回退/曲线诊断用：口径变了量纲就变了，供身份指纹与前端解释）
+        "fitness_mode": fitness_mode, "net_clip": net_clip,
+        "cost_per_turn": cost_per_turn, "net_fitness_scale": net_fitness_scale,
+        # 部署配方的验证段经济性（meta 只做诊断，不参与任何判定）
+        "val_turnover": _val_num("turnover"),
+        "val_gross": _val_num("gross"),
+        "val_cost": _val_num("cost"),
+        "val_net": _val_num("net"),
+        "val_rank_ic": _val_parts.get("rank_ic"),
+        "position_ratio": round(position_ratio, 6),
     }
+    log.info("[factor_miner] 口径=%s(clip=%s) 验证段：turnover=%.4f gross=%s cost=%s "
+             "net=%s → best_fitness=%.4f；position_ratio=%.4f",
+             fitness_mode, net_clip, float(_val_parts.get("turnover") or 0.0),
+             "n/a" if meta["val_gross"] is None else f"{meta['val_gross']:.3e}",
+             "n/a" if meta["val_cost"] is None else f"{meta['val_cost']:.3e}",
+             "n/a" if meta["val_net"] is None else f"{meta['val_net']:.3e}",
+             float(history[-1]["best_fitness"]), position_ratio)
     return {
         "agent": final_agent,
         "history": history,
@@ -261,7 +306,32 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
         "composite": combo,
         "report": report,
         "meta": meta,
+        # 轮次落库用（evolve_engine._log_round(position_ratio=...)）：组合因子隐含
+        # 持仓的真实统计量，替代此前"从未传入 ⇒ 一律默认 0.0"的占位值。
+        "position_ratio": round(position_ratio, 6),
     }
+
+
+def _implied_position_ratio(combo: pd.Series, n_val: int) -> float:
+    """组合因子隐含持仓比例：样本外段 pos=sign(combo) 非零的 bar 占比（0-1）。
+
+    2026-10 取证：factor_miner 各条 _log_round 都没传 position_ratio → 落库一律
+    是函数默认值 0.0（列 NOT NULL，写不了 NULL），而 net 口径的 gross 恰恰是按
+    pos=sign(combo) **每根 K 线都在场**记账的——"0.0" 与事实相反，前端"仓位"
+    读数因此长期显示"从不建仓"。这里按与 fitness 记账**同一持仓序列**实测占比：
+    组合因子连续取值时恒为 1.0（在场），仅当合成因子恰为 0 的 bar 才不计入。
+
+    n_val：OOS 段起点（与 _fm_prepare_data 的切分同源）；样本外不足 30 根时
+    退化为全段统计（与 OOS 报告缺失时"只报告验证段"的口径一致）。
+    """
+    vals = np.asarray(combo.to_numpy(dtype=float), dtype=float)
+    if vals.size == 0:
+        return 0.0
+    seg = vals[int(n_val):] if 0 < int(n_val) < vals.size else vals
+    pos = np.nan_to_num(np.sign(seg), nan=0.0)
+    if pos.size == 0:
+        return 0.0
+    return float(np.mean(np.abs(pos) > 0.0))
 
 
 def _greedy_fitness(agent: ACAgent, env: FactorMiningEnv,
