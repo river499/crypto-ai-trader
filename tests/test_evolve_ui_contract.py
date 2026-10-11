@@ -91,6 +91,22 @@ def test_header_keeps_existing_actions():
     assert 'disabled title="进化日志导出尚未提供接口"' in v
 
 
+def test_section_and_overview_are_mutually_exclusive():
+    """二级分区与总览互斥：进分区时总览区块不渲染，回总览时分区区块不渲染。
+
+    否则"子项即入口"会退化成"分区块叠在整页总览上"，且菜单收起后面板仍留在屏上。
+    """
+    v = _evolve_view()
+    for cls in ("evolve-kpis", "mac-window evolve-main-curve",
+                "mac-window evolve-main-models", "mac-window evolve-lab"):
+        assert f'<div class="{cls}" v-if="evolvePanelSection===\'overview\'">' in v, cls
+    # 父项语义：停在分区时点父项 = 回总览（不再只是收起菜单）；从其它视图进来重置为总览
+    assert "const onEvolve = view.value === 'evolve';" in HTML
+    assert "evolvePanelSection.value = 'overview';\n        evolveNavOpen.value = true;\n        return;" in HTML
+    # 锚点磁贴切分区时同步展开二级菜单（否则子项高亮不可见）
+    assert "evolvePanelSection.value = 'anchor'; evolveNavOpen.value = true;" in HTML
+
+
 def test_evolve_view_has_no_emoji():
     v = _evolve_view()
     # 约束 4：文件内不落 emoji 字面量——用码点表构造等价的禁用字符表
