@@ -414,7 +414,9 @@ class Settings(BaseSettings):
     # 含做空档的模型会被部署门显式阻断（_strategy_deploy_gate），Pine 导出同样拒绝。
     # 要真正部署做空，需先完成交易内核改造（撮合/纸面/实盘/Pine 四处，见
     # docs/DRL做空支持-评估与落地.md）。
+    # 2026-10 全局做空+杠杆（实盘/纸面引擎开关；默认关=现货语义，与回测 BacktestConfig 口径一致）
     strategy_short_enabled: bool = False
+    contract_leverage: float = 1.0
     # ============ 2026-10 训练种子与多 seed 选模（解决"单轮判据像抽奖"）============
     # 实测（docs/DRL做空支持-评估与落地.md §4，生产配置 3 个 seed）：
     # 验证段超额 13.1%/6.4%/16.0%、OOS 超额 +2.4%/−1.5%/−5.3%——单次训练成败接近抛硬币。

@@ -1718,7 +1718,10 @@ class TradingEngine:
         # 纸面：用模拟账户撮合（不下真实单）
         if mode == "paper":
             self.paper_account = PaperAccount(start_cash=self.start_cash, fee_rate=self.paper_fee_rate,
-                                              slippage=self.paper_slippage)
+                                              slippage=self.paper_slippage,
+                                              # 2026-10 全局做空+杠杆（settings 开关；默认关=现货语义）
+                                              leverage=settings.contract_leverage,
+                                              short_enabled=settings.strategy_short_enabled)
             self.order_manager = OrderManager(self.db, self.bus, True, self.paper_account)
             self.portfolio = PortfolioManager(self.db, self.bus, True, self.paper_account, None)
         # 模拟实盘：真实走 _place_live 订单状态机（本地撮合交易所）——
