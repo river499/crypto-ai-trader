@@ -239,7 +239,9 @@ class FactorSignalStrategy(Strategy):
         mode = p.get("mode", "trend")
 
         # ---- 持仓管理：止损止盈 ----
-        self._bars_held = (self._bars_held + 1) if position > 0 else 0
+        # 2026-10 bug 搜查修复 R6：持仓期对空头同样累计（此前 position>0 时空头恒为 0，
+        # zhold 模式空头离场受 min_hold 门控时永不触发——只靠止损离场，多空不对称）
+        self._bars_held = (self._bars_held + 1) if position != 0 else 0
         min_hold = int(p.get("min_hold_bars", 0) or 0)
         if position > 0 and self._entry:
             chg = (price - self._entry) / self._entry

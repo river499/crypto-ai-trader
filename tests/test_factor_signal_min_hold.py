@@ -63,3 +63,24 @@ def test_min_hold_zero_preserves_old_behavior():
     ctx = _ctx(position=0.1, macd_hist=-0.5)
     sig = st.on_candle(ctx)
     assert sig is not None and sig.side == "sell"
+
+
+def test_short_zhold_exit_respects_min_hold():
+    """做空侧 zhold：z 转正平空同样受 min_hold_bars 约束（R6）。
+
+    _bars_held 曾对空头持仓恒为 0（`if position > 0 else 0`），min_hold>0 时
+    空头 z 翻转平空永远不会触发（只能靠止损离场）——多头/空头不对称。
+    """
+    st = FactorSignalStrategy()
+    st.update_params({
+        "factor": "macd_hist", "mode": "zhold",
+        "stop_loss_pct": 1.0, "take_profit_pct": 1.0,
+        "size_pct": 0.5, "min_hold_bars": 2,
+    })
+    st.reset()
+    st._entry = 100.0  # 模拟已开空（负仓位）
+    ctx = _ctx(price=90.0, position=-0.1, macd_hist=0.5)  # z 转正 → 应平空
+    assert st.on_candle(ctx) is None, "未满 min_hold 不得 z 翻转平空"
+    st.on_candle(ctx)  # held=1
+    sig = st.on_candle(ctx)  # held=2 → 应允许平空
+    assert sig is not None and sig.side == "buy" and "平空" in sig.reason
