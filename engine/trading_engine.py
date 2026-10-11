@@ -1537,7 +1537,7 @@ class TradingEngine:
                 return False, {"reason": f"建议参数回测无交易（{prop_m.get('total_trades', 0)} 笔），跳过应用",
                                "current": cur_m, "proposed": prop_m}
 
-            overfit, _reject = self._overfit_gate(fit_df, name, proposed, cur_m, prop_m)
+            overfit, _reject = _overfit_gate(fit_df, name, proposed, cur_m, prop_m)
             if _reject:
                 return False, _reject
 
@@ -1552,7 +1552,7 @@ class TradingEngine:
                 return False, {"reason": f"建议参数未通过收益/回撤门槛（ret {cur_ret:.4f}→{prop_ret:.4f}，dd {cur_dd:.4f}→{prop_dd:.4f}）",
                                "overfit": overfit, "current": cur_m, "proposed": prop_m}
 
-            oos_info, _reject = self._oos_gate(oos_df, _run, oos_len, overfit, cur_m, prop_m,
+            oos_info, _reject = _oos_gate(oos_df, _run, oos_len, overfit, cur_m, prop_m,
                                                 current, proposed)
             if _reject:
                 return False, _reject
@@ -1564,68 +1564,7 @@ class TradingEngine:
         return await asyncio.to_thread(_compute)
 
 
-    def _overfit_gate(self, fit_df, name: str, proposed: dict, cur_m, prop_m) -> tuple:
-        """过拟合检测（数据够长才做；失败不阻断，仅降级为回测对比）。只在 fit 段上做。
 
-        返回 (overfit, reject)：reject 为 info 时调用方 return False, reject（拆分自 _compute）。
-        """
-        # 过拟合检测（数据够长才做；失败不阻断，仅降级为回测对比）。
-        # 只在 fit 段上做：walk-forward 末折 OOS 与纯 OOS 段重叠时，
-        # 建议参数会"提前见过"尾部行情，纯 OOS 校验就失去意义。
-        overfit = None
-        if len(fit_df) >= 400:
-            try:
-                from backtest.overfit import OverfitConfig, detect_overfit
-                rep = detect_overfit(fit_df, name, proposed, OverfitConfig())
-                overfit = {"verdict": rep.verdict, "score": rep.score,
-                           "oos_ret": rep.oos_ret, "pbo": rep.pbo,
-                           "decay": rep.decay, "n_folds": rep.n_folds}
-                if rep.verdict in ("严重过拟合", "无法判定", "疑似过拟合"):
-                    # 无法判定＝证据不足（样本外交易太少）：可以留在策略库里人工用，
-                    # 但不允许 AI 无人值守地接管实盘。
-                    # "疑似过拟合" 同样拦截（2026-09-12）：verdict=通过 现在要求
-                    # 统计显著（DSR≥0.95 或 bootstrap 夏普 CI 下界>0），达不到的会被
-                    # 降级为"疑似过拟合"——若这里放行，降级就形同虚设。
-                    # 实测 BTC/USDT 1h 近 3000 根上内置执行器默认参数的 DSR 全在
-                    # 0.0002~0.13，即"检测不出技术优势"，本就不该无人值守接管实盘。
-                    return overfit, {"reason": f"过拟合检测未通过（{rep.verdict}，score={rep.score}）",
-                                   "overfit": overfit, "current": cur_m, "proposed": prop_m}
-            except Exception as e:  # noqa: BLE001
-                log.warning("[ai] 参数验证过拟合检测失败（降级为回测对比）: %s", e)
-        return overfit, None
-
-    def _oos_gate(self, oos_df, _run, oos_len: int, overfit, cur_m, prop_m,
-                  current, proposed) -> tuple:
-        """P1-8 纯 OOS 硬校验：建议参数在预留尾部 OOS 上不得劣于当前（OOS 过短降级普通对比）。
-
-        返回 (oos_info, reject)：reject 为 info 时调用方 return False, reject（拆分自 _compute）。
-        """
-        # ---- P1-8 纯 OOS 硬校验：建议参数在预留尾部 OOS 上不得劣于当前 ----
-        oos_info: dict = {"enabled": False, "reason": "OOS 段过短，降级为普通对比"}
-        if oos_df is not None:
-            cur_oos = _run(current, oos_df)
-            prop_oos = _run(proposed, oos_df)
-            if not cur_oos or not prop_oos:
-                oos_info = {"enabled": True,
-                            "reason": "纯 OOS 回测失败，跳过（保守）"}
-            elif int(prop_oos.get("total_trades", 0)) < 1 or int(cur_oos.get("total_trades", 0)) < 1:
-                # OOS 段交易过少 → 收益噪音大，不硬拦但如实标注
-                oos_info = {"enabled": True,
-                            "reason": f"纯 OOS 交易过少（cur {cur_oos.get('total_trades', 0)} / prop {prop_oos.get('total_trades', 0)}），不构成可靠证据",
-                            "oos_bars": oos_len,
-                            "cur_oos_ret": cur_oos.get("total_return", 0.0),
-                            "prop_oos_ret": prop_oos.get("total_return", 0.0)}
-            else:
-                cur_oos_ret = float(cur_oos.get("total_return", -1.0) or -1.0)
-                prop_oos_ret = float(prop_oos.get("total_return", -1.0) or -1.0)
-                oos_info = {"enabled": True, "oos_bars": oos_len,
-                            "cur_oos_ret": cur_oos_ret, "prop_oos_ret": prop_oos_ret}
-                # 纯 OOS 门槛（容忍 0.5%）
-                if prop_oos_ret < cur_oos_ret - 0.005:
-                    return oos_info, {"reason": f"建议参数在纯 OOS 段劣于当前（ret {cur_oos_ret:.4f}→{prop_oos_ret:.4f}），跳过应用",
-                                   "overfit": overfit, "oos": oos_info,
-                                   "current": cur_m, "proposed": prop_m}
-        return oos_info, None
 
     async def validate_and_apply_ai_params(self, name: str, proposed: dict,
                                            current: Optional[dict] = None) -> tuple[bool, dict]:
@@ -1826,3 +1765,68 @@ class TradingEngine:
                     asyncio.gather(*tasks_created, return_exceptions=True), timeout=5.0)
             except asyncio.TimeoutError:
                 pass
+
+
+def _overfit_gate(fit_df, name: str, proposed: dict, cur_m, prop_m) -> tuple:
+    """过拟合检测（数据够长才做；失败不阻断，仅降级为回测对比）。只在 fit 段上做。
+
+    返回 (overfit, reject)：reject 为 info 时调用方 return False, reject（拆分自 _compute）。
+    """
+    # 过拟合检测（数据够长才做；失败不阻断，仅降级为回测对比）。
+    # 只在 fit 段上做：walk-forward 末折 OOS 与纯 OOS 段重叠时，
+    # 建议参数会"提前见过"尾部行情，纯 OOS 校验就失去意义。
+    overfit = None
+    if len(fit_df) >= 400:
+        try:
+            from backtest.overfit import OverfitConfig, detect_overfit
+            rep = detect_overfit(fit_df, name, proposed, OverfitConfig())
+            overfit = {"verdict": rep.verdict, "score": rep.score,
+                       "oos_ret": rep.oos_ret, "pbo": rep.pbo,
+                       "decay": rep.decay, "n_folds": rep.n_folds}
+            if rep.verdict in ("严重过拟合", "无法判定", "疑似过拟合"):
+                # 无法判定＝证据不足（样本外交易太少）：可以留在策略库里人工用，
+                # 但不允许 AI 无人值守地接管实盘。
+                # "疑似过拟合" 同样拦截（2026-09-12）：verdict=通过 现在要求
+                # 统计显著（DSR≥0.95 或 bootstrap 夏普 CI 下界>0），达不到的会被
+                # 降级为"疑似过拟合"——若这里放行，降级就形同虚设。
+                # 实测 BTC/USDT 1h 近 3000 根上内置执行器默认参数的 DSR 全在
+                # 0.0002~0.13，即"检测不出技术优势"，本就不该无人值守接管实盘。
+                return overfit, {"reason": f"过拟合检测未通过（{rep.verdict}，score={rep.score}）",
+                               "overfit": overfit, "current": cur_m, "proposed": prop_m}
+        except Exception as e:  # noqa: BLE001
+            log.warning("[ai] 参数验证过拟合检测失败（降级为回测对比）: %s", e)
+    return overfit, None
+
+
+def _oos_gate(oos_df, _run, oos_len: int, overfit, cur_m, prop_m,
+              current, proposed) -> tuple:
+    """P1-8 纯 OOS 硬校验：建议参数在预留尾部 OOS 上不得劣于当前（OOS 过短降级普通对比）。
+
+    返回 (oos_info, reject)：reject 为 info 时调用方 return False, reject（拆分自 _compute）。
+    """
+    # ---- P1-8 纯 OOS 硬校验：建议参数在预留尾部 OOS 上不得劣于当前 ----
+    oos_info: dict = {"enabled": False, "reason": "OOS 段过短，降级为普通对比"}
+    if oos_df is not None:
+        cur_oos = _run(current, oos_df)
+        prop_oos = _run(proposed, oos_df)
+        if not cur_oos or not prop_oos:
+            oos_info = {"enabled": True,
+                        "reason": "纯 OOS 回测失败，跳过（保守）"}
+        elif int(prop_oos.get("total_trades", 0)) < 1 or int(cur_oos.get("total_trades", 0)) < 1:
+            # OOS 段交易过少 → 收益噪音大，不硬拦但如实标注
+            oos_info = {"enabled": True,
+                        "reason": f"纯 OOS 交易过少（cur {cur_oos.get('total_trades', 0)} / prop {prop_oos.get('total_trades', 0)}），不构成可靠证据",
+                        "oos_bars": oos_len,
+                        "cur_oos_ret": cur_oos.get("total_return", 0.0),
+                        "prop_oos_ret": prop_oos.get("total_return", 0.0)}
+        else:
+            cur_oos_ret = float(cur_oos.get("total_return", -1.0) or -1.0)
+            prop_oos_ret = float(prop_oos.get("total_return", -1.0) or -1.0)
+            oos_info = {"enabled": True, "oos_bars": oos_len,
+                        "cur_oos_ret": cur_oos_ret, "prop_oos_ret": prop_oos_ret}
+            # 纯 OOS 门槛（容忍 0.5%）
+            if prop_oos_ret < cur_oos_ret - 0.005:
+                return oos_info, {"reason": f"建议参数在纯 OOS 段劣于当前（ret {cur_oos_ret:.4f}→{prop_oos_ret:.4f}），跳过应用",
+                               "overfit": overfit, "oos": oos_info,
+                               "current": cur_m, "proposed": prop_m}
+    return oos_info, None
