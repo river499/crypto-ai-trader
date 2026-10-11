@@ -79,8 +79,9 @@ def test_kpi_grid_rendered_in_evolve_view():
 
 def test_header_has_panel_button():
     v = _evolve_view()
-    assert "toggleEvolvePanel()" in v
-    assert "配置 / 触发" in v
+    # 2026-10-11：页头「配置 / 触发」按钮已移除 → 改由左侧导航「持续进化」二级菜单进入
+    assert "evolvePanelSectionTitle" in v
+    assert "goEvolveSection('overview')" in v
 
 
 def test_header_keeps_existing_actions():
@@ -103,9 +104,10 @@ def test_kpi_glow_css_present():
     assert ".evolve-kpi.on-red" in HTML
 
 
-def test_panel_pop_contains_all_functionality():
+def test_sections_contain_all_functionality():
     v = _evolve_view()
-    assert 'class="menu-sub evolve-panel-pop"' in v
+    # 2026-10-11：配置/触发内容内嵌为持续进化页各分区块（不再浮层）
+    assert 'class="evolve-sections"' in v
     assert "保存配置（热更新）" in v
     assert "triggerFactorMiner()" in v
     assert "triggerStrategyDrl()" in v
@@ -130,10 +132,12 @@ def test_doc_click_closes_panel():
     assert "evolvePanelOpen" in body and ".evolve-panel" in body
 
 
-def test_panel_pop_anchored_to_button():
-    # spec §3.6：浮层必须按页头按钮位置锚定（popPos + 右对齐覆盖），不能裸 fixed
-    assert "evolvePanelStyle" in _setup_return()
-    assert ':style="evolvePanelStyle"' in _evolve_view()
+def test_sections_inline_not_floating():
+    # 2026-10-11：配置/触发内容内嵌为持续进化页分区（不再浮层锚定）
+    v = _evolve_view()
+    assert 'class="evolve-sections"' in v
+    assert ':style="evolvePanelStyle"' not in v
+    assert "evolvePanelSection!=='overview'" in v
 
 
 def test_dual_column_layout_retired():
@@ -202,7 +206,7 @@ def test_doc_click_closes_panel_full_selector():
 def test_final_review_fixes_present():
     assert ".evolve-panel-btn{border-color:rgba(125,59,237,.5)" in HTML
     assert "evolve-pop-anchor" in HTML
-    assert "toggleEvolvePanel(true, 'anchor')" in HTML
+    assert "evolvePanelSection.value = 'anchor'" in HTML
     assert "_evolvePanelOffEsc" in HTML and "'Escape'" in HTML
     assert ".evolve-kpi-dot.purple" in HTML
     assert ".evolve-kpi.clickable" in HTML
