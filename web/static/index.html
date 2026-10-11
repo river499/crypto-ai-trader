@@ -1371,20 +1371,24 @@
     background:linear-gradient(180deg,rgba(245,158,10,.06),var(--bg-1))}
   .evolve-run-state.on-off{color:var(--text3);border-style:dashed}
   /* 训练配置（左，唯一可编辑区）+ 运行情况（右，只读）两栏并排；窄屏堆叠。
-     2026-10-11：原先用 max-width:420px 限宽单列，右半幅整片留白 —— 按用户要求
-     右栏改为运行情况面板（字段全部来自 /api/evolve/status，不额外造数据）。 */
-  .evolve-config-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);
-    gap:18px;align-items:start}
+     2026-10-11：原先单列限宽 420px，右半幅整片留白 —— 右栏改为运行情况面板
+     （字段全部来自 /api/evolve/status，不额外造数据）。
+     比例（用户反馈"排版很奇怪"后修正）：左栏限宽 280~360px（表单不该被拉到半屏宽），
+     右栏自适应；运行情况 11 项 + 强制参数 6 项若竖排会堆成 17 行长条把卡片拉高，
+     故改**磁贴网格**：每项标签在上、值在下，按列自动铺开。 */
+  .evolve-config-grid{display:grid;grid-template-columns:minmax(280px,360px) minmax(0,1fr);
+    gap:22px;align-items:start}
   .evolve-config-grid>.evolve-config-col{min-width:0}
-  .evolve-runtime{display:flex;flex-direction:column;gap:5px}
-  .evolve-runtime-row{display:flex;align-items:baseline;gap:10px;font-size:var(--fs-caption);line-height:1.5}
-  .evolve-runtime-k{flex:none;width:92px;color:var(--muted)}
-  .evolve-runtime-v{flex:1;min-width:0;color:var(--text);overflow-wrap:anywhere;
-    font-variant-numeric:tabular-nums}
+  .evolve-runtime{display:grid;grid-template-columns:repeat(auto-fill,minmax(172px,1fr));
+    gap:9px 18px;margin-top:2px}
+  .evolve-runtime-row{display:flex;flex-direction:column;gap:1px;min-width:0}
+  .evolve-runtime-k{color:var(--muted);font-size:var(--fs-micro);line-height:1.35}
+  .evolve-runtime-v{color:var(--text);font-size:var(--fs-caption);font-weight:600;
+    font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
   .evolve-runtime-v.pos{color:var(--green)}
   .evolve-runtime-v.warn{color:var(--orange)}
   .evolve-runtime-v.neg{color:var(--red)}
-  @media (max-width:980px){.evolve-config-grid{grid-template-columns:minmax(0,1fr)}}
+  @media (max-width:1100px){.evolve-config-grid{grid-template-columns:minmax(0,1fr)}}
   /* 外壳：右对齐 + 收窄；内部放范围切换 .mac-seg。
      ⚠️ 若把 .mac-seg 直接放成块级 flex，它会撑满整行并把按钮拉开 —— 必须由外壳约束宽度。 */
   .evolve-curve-tabs{margin:0 0 10px auto;width:max-content;max-width:100%;overflow:auto;display:flex;gap:8px;align-items:center}
@@ -4565,13 +4569,12 @@ const app = createApp({
     });
     const evolveForcedRows = computed(() => {
       const s = evolveStatus;
+      // 只列真正"软件强制"的项；训练标的/周期是左侧可编辑项，不得混进这里
       return [
         { k: '挖掘间隔', v: `${Number(s.factor_interval || 0)}s` },
         { k: '滚动窗口', v: `${Number(s.engine_rolling_window || 0)} 根` },
         { k: '回退阈值', v: String(s.engine_rollback_threshold ?? '—') },
         { k: '停滞判定', v: `${Number(s.stall_rounds || 0)} 轮` },
-        { k: '训练标的', v: (s.engine_symbols || []).join('、') || '—' },
-        { k: '训练周期', v: s.engine_timeframe || '—' },
       ];
     });
     // ---- 进化组合因子部署（Task 5）----

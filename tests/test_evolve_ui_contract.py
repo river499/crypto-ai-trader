@@ -277,5 +277,8 @@ def test_runtime_panel_present_readonly_and_data_backed():
     js2 = HTML[HTML.find("const evolveForcedRows = computed"):]
     js2 = js2[:js2.find("});")]
     for key in ("factor_interval", "engine_rolling_window", "engine_rollback_threshold",
-                "stall_rounds", "engine_symbols", "engine_timeframe"):
+                "stall_rounds"):
         assert key in js2, f"软件强制参数引用了不存在的字段: {key}"
+    # 训练标的/周期是左侧可编辑项，不得混进"软件强制"清单（语义自相矛盾）
+    for key in ("engine_symbols", "engine_timeframe"):
+        assert key not in js2, f"{key} 是可编辑项，不得列为软件强制"
