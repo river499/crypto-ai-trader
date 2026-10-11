@@ -1370,8 +1370,21 @@
   .evolve-run-state.on-paused{color:var(--orange);border-color:rgba(245,158,10,.45);
     background:linear-gradient(180deg,rgba(245,158,10,.06),var(--bg-1))}
   .evolve-run-state.on-off{color:var(--text3);border-style:dashed}
-  /* 品种/周期：本页唯一可编辑区，限宽避免单列输入被拉到整页宽 */
-  .evolve-config-bar .mac-body{max-width:420px}
+  /* 训练配置（左，唯一可编辑区）+ 运行情况（右，只读）两栏并排；窄屏堆叠。
+     2026-10-11：原先用 max-width:420px 限宽单列，右半幅整片留白 —— 按用户要求
+     右栏改为运行情况面板（字段全部来自 /api/evolve/status，不额外造数据）。 */
+  .evolve-config-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);
+    gap:18px;align-items:start}
+  .evolve-config-grid>.evolve-config-col{min-width:0}
+  .evolve-runtime{display:flex;flex-direction:column;gap:5px}
+  .evolve-runtime-row{display:flex;align-items:baseline;gap:10px;font-size:var(--fs-caption);line-height:1.5}
+  .evolve-runtime-k{flex:none;width:92px;color:var(--muted)}
+  .evolve-runtime-v{flex:1;min-width:0;color:var(--text);overflow-wrap:anywhere;
+    font-variant-numeric:tabular-nums}
+  .evolve-runtime-v.pos{color:var(--green)}
+  .evolve-runtime-v.warn{color:var(--orange)}
+  .evolve-runtime-v.neg{color:var(--red)}
+  @media (max-width:980px){.evolve-config-grid{grid-template-columns:minmax(0,1fr)}}
   /* 外壳：右对齐 + 收窄；内部放范围切换 .mac-seg。
      ⚠️ 若把 .mac-seg 直接放成块级 flex，它会撑满整行并把按钮拉开 —— 必须由外壳约束宽度。 */
   .evolve-curve-tabs{margin:0 0 10px auto;width:max-content;max-width:100%;overflow:auto;display:flex;gap:8px;align-items:center}
@@ -3485,9 +3498,11 @@
       <!-- 训练标的 + 周期：本页唯一可编辑处 -->
       <div class="mac-window evolve-config-bar">
         <div class="mac-titlebar">
-          <span class="mac-title"><svg><use href="#i-coins"/></svg>训练标的与周期</span>
+          <span class="mac-title"><svg><use href="#i-coins"/></svg>训练配置与运行情况</span>
         </div>
-        <div class="mac-body">
+        <div class="mac-body evolve-config-grid">
+          <!-- 左栏：本页唯一可编辑处（训练标的 / 周期） -->
+          <div class="evolve-config-col">
           <div class="mac-label">训练标的池（可多选）</div>
           <div class="menu-drop" :class="{open: formDrop==='evolveSymbols'}" style="width:100%">
             <button class="mac-input" style="width:100%;display:flex;align-items:center;gap:6px" :data-form-key="'evolveSymbols'"
@@ -3515,6 +3530,25 @@
           <div class="mac-label" style="margin-top:9px">训练时间周期</div>
           <mac-select v-model="evolveConfig.engine_timeframe" :options="evolveTfOptions" style="width:100%"></mac-select>
           <button class="mac-btn primary" style="width:100%;margin-top:10px;justify-content:center" @click="saveEvolveConfig()"><svg width="13" height="13"><use href="#i-check"/></svg>保存配置（热更新）</button>
+          </div>
+
+          <!-- 右栏：运行情况（只读；字段全部取自 /api/evolve/status 与组合因子列表） -->
+          <div class="evolve-config-col">
+            <div class="mac-label">运行情况</div>
+            <div class="evolve-runtime">
+              <div v-for="r in evolveRuntimeRows" :key="r.k" class="evolve-runtime-row">
+                <span class="evolve-runtime-k">{{r.k}}</span>
+                <span class="evolve-runtime-v" :class="r.tone" :title="r.v">{{r.v}}</span>
+              </div>
+            </div>
+            <div class="mac-label" style="margin-top:12px">训练参数（软件强制 · 只读）</div>
+            <div class="evolve-runtime">
+              <div v-for="r in evolveForcedRows" :key="r.k" class="evolve-runtime-row">
+                <span class="evolve-runtime-k">{{r.k}}</span>
+                <span class="evolve-runtime-v" :title="r.v">{{r.v}}</span>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -4487,6 +4521,58 @@ const app = createApp({
       if (evolveStatus.paused)
         return { label:'已暂停', tone:'on-paused', hint:'持续进化已暂停（进程未停止）' };
       return { label:'运行中', tone:'on-running', hint:'持续因子挖掘进行中' };
+    });
+    // ---- 运行情况（只读）：字段全部来自 /api/evolve/status，不额外造数据 ----
+    function _evolveClock(ts) {
+      const n = Number(ts || 0);
+      return n > 0 ? new Date(n * 1000).toLocaleTimeString('zh-CN', { hour12: false }) : '—';
+    }
+    function _evolveCountdown(ts) {
+      const n = Number(ts || 0);
+      if (!(n > 0)) return '';
+      const rest = Math.round(n - Date.now() / 1000);
+      return rest > 0 ? `（${rest}s 后）` : '（即将开始）';
+    }
+    const evolveRuntimeRows = computed(() => {
+      void clock.value;                       // 挂秒级时钟：下一轮倒计时每秒刷新
+      const s = evolveStatus;
+      const fm = s.factor_miner || {};
+      const sup = s.supervisor || {};
+      const alive = (sup.loops_alive || {}).factor_miner;
+      const stall = Number(s.stall_rounds || 0);
+      const streak = Number(fm.reject_streak || 0);
+      const combos = (evolveComboStrategies.value || []).length;
+      const rows = [
+        { k: '引擎状态', v: evolveRunState.value.label,
+          tone: (!s.running || !s.engine_enabled) ? 'neg' : (s.paused ? 'warn' : 'pos') },
+        { k: '因子挖掘', v: alive === false ? '循环未在跑（巡检将重建）' : (fm.active ? '训练中' : '等待下一轮'),
+          tone: alive === false ? 'neg' : '' },
+        { k: '当前标的', v: s.current_symbol || '—' },
+        { k: '已训练轮次', v: `${Number(fm.rounds_total ?? fm.episode ?? 0)} 轮` },
+        { k: '最近 fitness', v: Number(fm.fitness ?? 0).toFixed(4) },
+        { k: '连续未接受', v: `${streak} / ${stall} 轮${fm.stalled ? '（已判停滞）' : ''}`,
+          tone: fm.stalled ? 'warn' : '' },
+        { k: '上一轮', v: `${_evolveClock(fm.last_run)}${fm.last_success === false ? ' · 失败' : ''}`,
+          tone: fm.last_success === false ? 'neg' : '' },
+        { k: '下一轮', v: `${_evolveClock(fm.next_run)}${_evolveCountdown(fm.next_run)}` },
+        { k: '保活巡检', v: (sup.heartbeat_age == null ? '—' : `${Math.round(sup.heartbeat_age)}s 前`)
+            + (sup.degraded ? ' · 异常' : ''), tone: sup.degraded ? 'neg' : '' },
+        { k: '已部署组合因子', v: combos ? `${combos} 个` : '暂无' },
+        { k: '策略 DRL 训练', v: '已停用（软件强制）', tone: 'warn' },
+      ];
+      if (fm.last_error) rows.push({ k: '最近错误', v: String(fm.last_error).slice(0, 80), tone: 'neg' });
+      return rows;
+    });
+    const evolveForcedRows = computed(() => {
+      const s = evolveStatus;
+      return [
+        { k: '挖掘间隔', v: `${Number(s.factor_interval || 0)}s` },
+        { k: '滚动窗口', v: `${Number(s.engine_rolling_window || 0)} 根` },
+        { k: '回退阈值', v: String(s.engine_rollback_threshold ?? '—') },
+        { k: '停滞判定', v: `${Number(s.stall_rounds || 0)} 轮` },
+        { k: '训练标的', v: (s.engine_symbols || []).join('、') || '—' },
+        { k: '训练周期', v: s.engine_timeframe || '—' },
+      ];
     });
     // ---- 进化组合因子部署（Task 5）----
     const evolveComboStrategies = ref([]);
@@ -7930,6 +8016,7 @@ const app = createApp({
       synthMethod, synthTopN, synthLoading, synthResult, synthesizeFactors,
       drlCfg, drlTrain, drlModels, drlEvalResult, drlCurveShown, drlOos,
       evolveStatus, fetchEvolveStatus, evolvePause, evolveResume, evolveRunState,
+      evolveRuntimeRows, evolveForcedRows,
       deployEvolveFactor, goEvolveComboBacktest,
       EVOLVE_MODELS, evolveModel, evolveNextRun,
       evolveEnable, evolveDisable, triggerFactorMiner, triggerStrategyDrl,

@@ -243,3 +243,39 @@ def test_sidebar_evolve_is_plain_nav_item():
     assert "it.key==='evolve'" not in sb, "不得再对 evolve 做导航特判"
     assert "sb-item-sub" not in HTML, "二级子项样式/标记不得残留"
     assert "template v-for=\"it in g.items\"" not in sb, "导航项不得再包一层 template"
+
+
+def test_runtime_panel_present_readonly_and_data_backed():
+    """右栏「运行情况」（2026-10-11 用户要求：配置卡右侧留白改显示运行情况）。
+
+    ① 两栏布局存在（左=唯一可编辑处，右=运行情况 + 软件强制参数）；
+    ② 运行情况是**只读**的（列内不得出现按钮/输入/下拉控件）；
+    ③ 字段必须取自 /api/evolve/status 的真实键，不得凭空造字段（曾有过前科风险）；
+    ④ 挂秒级时钟，下一轮倒计时才会动。
+    """
+    v = _evolve_view()
+    assert 'class="mac-body evolve-config-grid"' in v
+    assert "训练配置与运行情况" in v
+    assert '<div class="mac-label">运行情况</div>' in v
+    assert "训练参数（软件强制 · 只读）" in v
+    assert "evolveRuntimeRows" in v and "evolveForcedRows" in v
+    ret = _setup_return()
+    assert "evolveRuntimeRows, evolveForcedRows," in ret, "新增响应式量未导出到模板"
+
+    start = v.find('<div class="mac-label">运行情况</div>')
+    assert start != -1
+    blk = v[start:v.find("训练轮次曲线", start)]
+    for bad in ("<button", "<input", "<mac-select"):
+        assert bad not in blk, f"运行情况必须只读，列内出现了 {bad}"
+
+    js = HTML[HTML.find("const evolveRuntimeRows = computed"):HTML.find("const evolveForcedRows")]
+    for key in ("factor_miner", "supervisor", "current_symbol", "reject_streak", "next_run",
+                "last_success", "stalled", "heartbeat_age", "loops_alive", "combo"):
+        assert key in js, f"运行情况引用了不存在的字段: {key}"
+    assert "void clock.value" in js, "未挂秒级时钟：下一轮倒计时不会刷新"
+
+    js2 = HTML[HTML.find("const evolveForcedRows = computed"):]
+    js2 = js2[:js2.find("});")]
+    for key in ("factor_interval", "engine_rolling_window", "engine_rollback_threshold",
+                "stall_rounds", "engine_symbols", "engine_timeframe"):
+        assert key in js2, f"软件强制参数引用了不存在的字段: {key}"
