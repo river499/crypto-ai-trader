@@ -702,6 +702,28 @@ def _fm_position_ratio(result: dict) -> float:
     return v
 
 
+def _fm_decay(result: dict) -> float:
+    """因子挖掘轮次的样本外衰减（decay 列）——替代"从未传入 ⇒ 默认 0.0"的占位值。
+
+    同一类缺陷（2026-10 取证）：factor_miner 的 5 条 _log_round 都没传 decay，
+    evolve_rounds.decay 501/501 全 0，而浮窗把它当真实"衰减"显示（index.html）。
+
+    真实值 = 验证段 rank IC − 样本外 rank IC（落差口径，见
+    drl/factor_miner.py::_factor_decay），由 train_factor_miner 实测后经
+    result["decay"] 传出。**不可判定时训练端写哨兵 FACTOR_DECAY_NA(-9.0)，
+    这里对缺键/NaN/坏值同样落哨兵而不是 0.0**——0.0 是"零衰减"这个真实含义，
+    拿它当"没测"会让曲线说谎（本列 NOT NULL，写不了 NULL）。
+    """
+    from drl.factor_miner import FACTOR_DECAY_NA
+    try:
+        v = float((result or {}).get("decay", FACTOR_DECAY_NA))
+    except (TypeError, ValueError, AttributeError):
+        return FACTOR_DECAY_NA
+    if v != v:  # NaN 守卫（同上）
+        return FACTOR_DECAY_NA
+    return v
+
+
 def _build_multi_factor_matrix(df, syms, bars) -> Optional[Any]:
     """构建 5 标跨标因子矩阵（列名 {sym}/{factor} + 跨标相对聚合列），对齐 df.index。
 
@@ -2860,7 +2882,8 @@ class EvolveEngine(EvolveObservationsMixin):
                 log.warning("[evolve] 因子挖掘 demo 存档失败: %s", e)
             await self._log_round("factor_miner", symbol, self._effective_timeframe(),
                                   "demo", new_fitness, status="demo_blocked",
-                                  position_ratio=_fm_position_ratio(result))
+                                  position_ratio=_fm_position_ratio(result),
+                                  decay=_fm_decay(result))
             # demo 轮不发布组合因子（防污染下游），状态里标记
             self._factor_miner_status["oos_rejected"] = "演示数据训练，禁止级联发布"
             return "demo"
@@ -2927,7 +2950,8 @@ class EvolveEngine(EvolveObservationsMixin):
                     await self._log_round(
                         "factor_miner", symbol, self._effective_timeframe(),
                         data_source_used, new_fitness, status="rollback",
-                        position_ratio=_fm_position_ratio(result))
+                        position_ratio=_fm_position_ratio(result),
+                        decay=_fm_decay(result))
                     # P4-E1：回退轮补发 evolve_train 事件——此前各条 rollback 分支
                     # 不发事件，前端若依赖事件流刷新进度，回退轮完全看不到更新
                     await self.bus.publish(Event(EventType.SYSTEM, {
@@ -2959,7 +2983,8 @@ class EvolveEngine(EvolveObservationsMixin):
                 log.warning("[evolve] 因子挖掘 demo 存档失败: %s", e)
             await self._log_round("factor_miner", symbol, self._effective_timeframe(),
                                   "demo", new_fitness, status="demo_blocked",
-                                  position_ratio=_fm_position_ratio(result))
+                                  position_ratio=_fm_position_ratio(result),
+                                  decay=_fm_decay(result))
             return "demo"
         if not gate_ok:
             self._factor_miner_status["oos_rejected"] = gate_reason
@@ -2985,7 +3010,8 @@ class EvolveEngine(EvolveObservationsMixin):
             await self._log_round("factor_miner", symbol, self._effective_timeframe(),
                                   data_source_used, new_fitness, status="oos_rejected",
                                   selected_factors=result.get("selected_factors", []),
-                                  position_ratio=_fm_position_ratio(result))
+                                  position_ratio=_fm_position_ratio(result),
+                                  decay=_fm_decay(result))
             await self.bus.publish(Event(EventType.SYSTEM, {
                 "kind": "evolve_train",
                 "model": "factor_miner",
@@ -3103,12 +3129,13 @@ class EvolveEngine(EvolveObservationsMixin):
                      cascade_path, len(aligned))
 
         # 8. 发布系统事件
-        # P2-13：训练轮次落库（fitness/选中因子/数据源/真实隐含仓位）
+        # P2-13：训练轮次落库（fitness/选中因子/数据源/真实隐含仓位/真实样本外衰减）
         await self._log_round(
             "factor_miner", symbol, self._effective_timeframe(),
             data_source_used, new_fitness,
             status="ok", selected_factors=result.get("selected_factors", []),
-            position_ratio=_fm_position_ratio(result))
+            position_ratio=_fm_position_ratio(result),
+            decay=_fm_decay(result))
         await self.bus.publish(Event(EventType.SYSTEM, {
             "kind": "evolve_train",
             "model": "factor_miner",
@@ -4155,6 +4182,15 @@ class EvolveEngine(EvolveObservationsMixin):
         lineage：族群谱系（strategy_drl 冠军/挑战者），前端曲线据此分系显示。
         2026-10 谱系隔离：lineage_name = 训练谱系名（DRL_<品种>_<周期>_<指纹>），
         strategy_drl 的轮次按谱系名记 model 键（曲线/接口按谱系过滤）。
+
+        列语义（两列都是 **FLOAT NOT NULL**，写不了 NULL，因此"没测量"必须用
+        哨兵而不是 0.0——0.0 是有真实含义的值，拿它当"没测"会让曲线说谎）：
+        - position_ratio：策略路径 = 段末持仓比例；factor_miner = 组合因子隐含
+          持仓（pos=sign(combo)）非零的样本外 bar 占比（见 _fm_position_ratio）。
+        - decay：策略路径 = [0,1] 的**比例**衰减（_oos_decay）；factor_miner =
+          **rank IC 落差**（验证段 IC − 样本外 IC，值域 [-2,2]），量纲不同，
+          **不可判定时写哨兵 drl.factor_miner.FACTOR_DECAY_NA = -9.0**（值域外，
+          前端据此显示「—」，见 _fm_decay）。缺键/NaN 一律落哨兵，绝不落 0.0。
         """
         # 连续拒绝计数先于落库：锁死判定要在落库失败时依然有效（前端提示依赖它）
         self._rounds_total[model] = int(self._rounds_total.get(model, 0)) + 1

@@ -14,6 +14,9 @@
 - weights: 各因子权重（决策时点的已实现滚动 IC 方向，负 IC 反向暴露）
 - composite: 组合因子序列（全量，供回测/实盘消费）
 - report: OOS 段安检报告（valid/rank_ic/icir/turnover/fitness）
+- position_ratio: 组合因子隐含持仓非零的样本外 bar 占比（轮次落库用，真实测量）
+- decay: 样本外衰减 = 验证段 rank IC − 样本外 rank IC（落差口径；不可判定时为
+  哨兵 FACTOR_DECAY_NA，绝不写 0.0 冒充"零衰减"，语义见 _factor_decay）
 """
 import copy
 import logging
@@ -27,10 +30,17 @@ import pandas as pd
 from . import factor_env
 from .agent import ACAgent
 from .factor_env import FactorMiningEnv
-from factors.analysis import factor_quality_gate
+from factors.analysis import _spearman, factor_quality_gate, forward_returns
 from factors.mining import composite_factor
 
 log = logging.getLogger(__name__)
+
+# 轮次 decay 的"不适用"哨兵（evolve_rounds.decay 是 FLOAT NOT NULL，写不了 NULL）。
+# 为什么 -9.0 不会与真实值混淆：decay = 验证段 rank IC − 样本外 rank IC，两个
+# rank IC 都落在 [-1, 1] ⇒ 真实值域恰好是 [-2, 2]，永远到不了 -9.0。
+# 前端可据此把该值渲染成「—」（本哨兵只在 factor_miner 轮次出现，策略路径
+# 的 decay 是 [0,1] 比例口径，两者量纲不同，标签应分别写「IC 落差」/「衰减」）。
+FACTOR_DECAY_NA = -9.0
 
 
 def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
@@ -268,6 +278,17 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
         v = _val_parts.get(key)
         return None if v is None else round(float(v), 10)
 
+    # ---- 2026-10 接线修复：轮次 decay（样本外衰减）不再写占位 0.0 ----
+    # 样本外衰减 = 验证段 rank IC（RL 优化所在段）− 样本外 rank IC（安检门所在段）。
+    # 两段切片用 env 的权威切分（env.n_train/env.n_val，与 prep 同式同值）；
+    # OOS 侧优先取安检门算出的 rank_ic —— 与 _oos_gate_passed 判的是同一个数，
+    # 避免"曲线显示的衰减"和"门实际判的 IC"漂移（门没跑时才自己算）。
+    val_ic = _rank_ic_of(combo.iloc[env.n_train:env.n_val],
+                         close.iloc[env.n_train:env.n_val], h)
+    oos_ic = (report.get("rank_ic") if report.get("enabled")
+              else _rank_ic_of(combo.iloc[env.n_val:], close.iloc[env.n_val:], h))
+    decay, decay_reason = _factor_decay(val_ic, oos_ic)
+
     meta = {
         "algo": "ppo",
         "h": h, "ic_window": ic_window, "max_steps": max_steps,
@@ -288,16 +309,25 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
         "val_gross": _val_num("gross"),
         "val_cost": _val_num("cost"),
         "val_net": _val_num("net"),
-        "val_rank_ic": _val_parts.get("rank_ic"),
+        # 样本外衰减（decay 列）的口径与参照：不可判定时 decay=哨兵、reason 注明原因
+        "val_rank_ic": (None if val_ic is None else round(val_ic, 6)),
+        "oos_rank_ic": (None if oos_ic is None else round(float(oos_ic), 6)),
+        "decay": round(decay, 4),
+        "decay_basis": "rank_ic_drop",
+        "decay_reason": decay_reason,
         "position_ratio": round(position_ratio, 6),
     }
     log.info("[factor_miner] 口径=%s(clip=%s) 验证段：turnover=%.4f gross=%s cost=%s "
-             "net=%s → best_fitness=%.4f；position_ratio=%.4f",
+             "net=%s → best_fitness=%.4f；position_ratio=%.4f；decay=%s（val_ic=%s "
+             "oos_ic=%s%s）",
              fitness_mode, net_clip, float(_val_parts.get("turnover") or 0.0),
              "n/a" if meta["val_gross"] is None else f"{meta['val_gross']:.3e}",
              "n/a" if meta["val_cost"] is None else f"{meta['val_cost']:.3e}",
              "n/a" if meta["val_net"] is None else f"{meta['val_net']:.3e}",
-             float(history[-1]["best_fitness"]), position_ratio)
+             float(history[-1]["best_fitness"]), position_ratio,
+             f"{decay:+.4f}" if not decay_reason else f"n/a({decay_reason})",
+             meta["val_rank_ic"], meta["oos_rank_ic"],
+             "" if not decay_reason else f"；{decay_reason}")
     return {
         "agent": final_agent,
         "history": history,
@@ -306,10 +336,58 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
         "composite": combo,
         "report": report,
         "meta": meta,
-        # 轮次落库用（evolve_engine._log_round(position_ratio=...)）：组合因子隐含
-        # 持仓的真实统计量，替代此前"从未传入 ⇒ 一律默认 0.0"的占位值。
+        # 轮次落库用（evolve_engine._log_round(position_ratio=..., decay=...)）：
+        # 组合因子隐含持仓的真实统计量 + 真实样本外衰减，替代此前"从未传入 ⇒
+        # 一律默认 0.0"的两个占位值。
         "position_ratio": round(position_ratio, 6),
+        "decay": round(decay, 4),
     }
+
+
+def _rank_ic_of(factor_slice: pd.Series, close_slice: pd.Series,
+                h: int) -> Optional[float]:
+    """切片上的 rank IC（与 factor_quality_gate / factor_env ic 分支同式同舍入）。
+
+    有效样本对 <10 返回 **None**：`_spearman` 内部对样本不足是返回 0.0 的
+    （"算不出来"与"相关性真的为 0"同值），下游若把它当衰减参照就会写出一个
+    看起来真实的 0.0 —— 正是本轮要消灭的"假数据"缺陷，故这里显式区分。
+    """
+    s = factor_slice.to_numpy(dtype=float)
+    fwd = forward_returns(close_slice, h).to_numpy(dtype=float)
+    mask = np.isfinite(s) & np.isfinite(fwd)
+    if int(mask.sum()) < 10:
+        return None
+    return float(round(_spearman(s, fwd), 6))
+
+
+def _factor_decay(val_rank_ic: Optional[float],
+                  oos_rank_ic: Optional[float]) -> tuple[float, str]:
+    """因子配方的样本外衰减：返回 ``(decay, na_reason)``（na_reason 为空串=真实值）。
+
+    口径：**落差** = 验证段 rank IC − 样本外 rank IC（不是比例）。为什么不用比例：
+    net 口径下验证段 rank IC 可以为负（权重按决策时点 IC 定向，不保证验证段正向），
+    比例的参照系会失效；落差对任意两个值都有定义、且量纲就是 rank IC 本身。
+
+    可判定条件（任一不满足 → 哨兵 FACTOR_DECAY_NA，**不写 0.0 冒充"零衰减"**）：
+      1) 两个 IC 都算得出来（有效样本对 ≥10，见 _rank_ic_of）；
+      2) 验证段 rank IC > 0 —— 与策略路径 `_oos_decay` 的 train<=0 保护同源：
+         验证段没有正向预测力时"衰减"不可判定（否则"样本外反着做"会被算成改善）。
+
+    值域：两个 rank IC ∈ [-1, 1] ⇒ 真实落差 ∈ [-2, 2]；哨兵 -9.0 在值域之外，
+    因此"真实零落差(0.0)"与"不可判定(-9.0)"可以区分。
+    """
+    if val_rank_ic is None or oos_rank_ic is None:
+        return FACTOR_DECAY_NA, "缺 rank IC（有效样本对不足 10 或该段未评估）"
+    try:
+        v = float(val_rank_ic)
+        o = float(oos_rank_ic)
+    except (TypeError, ValueError):
+        return FACTOR_DECAY_NA, "rank IC 非数值"
+    if not (np.isfinite(v) and np.isfinite(o)):
+        return FACTOR_DECAY_NA, "rank IC 非有限值"
+    if v <= 0:
+        return FACTOR_DECAY_NA, f"验证段 rank IC 非正({v:.4f})，衰减不可判定"
+    return v - o, ""
 
 
 def _implied_position_ratio(combo: pd.Series, n_val: int) -> float:

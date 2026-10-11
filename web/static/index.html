@@ -5463,9 +5463,29 @@ const app = createApp({
                                      (r.fitness > yMax + 1e-12 || r.fitness < yMin - 1e-12);
                       const fitLine = pinned ? `fitness=${fitnessNum}（超量程，显示于量程边缘）`
                                              : `fitness=${fitnessNum}`;
+                      // 2026-10-11 字段诚实化（三个字段此前都在冒充真实数据）：
+                      //  · factor 行 decay = 验证段 IC − 样本外 IC「IC落差」，量纲 [−2,2]；
+                      //    −9.0 是"不可判定"哨兵（drl.factor_miner.FACTOR_DECAY_NA），
+                      //    0.0 是修复前的占位值（与"真实零落差"无法区分）⇒ 两者都显示 —
+                      //  · 策略行 decay 仍是 [0,1] 比例 ⇒ 标签保留「衰减」（同列两种量纲，
+                      //    标签必须分开，否则两条管线对照会误读）
+                      //  · factor 行 oos_ret / position_ratio 的 0 亦为修复前占位（尚未接线 / 当年未传参）⇒ 显示 —
+                      const isFactor = evolveCurveModel.value === 'factor_miner';
+                      const _decayTxt = (() => {
+                        const d = r.decay;
+                        if (d == null || !isFinite(d)) return '—';
+                        if (isFactor) {
+                          if (d === -9.0 || d === 0) return '—';
+                          return (d > 0 ? '+' : '') + Number(d).toFixed(4);   // 带符号：负=样本外不比验证段差
+                        }
+                        return num(d);
+                      })();
+                      const _oosTxt = (isFactor && !r.oos_ret) ? '—' : num(r.oos_ret);
+                      const _posTxt = (isFactor && !r.position_ratio) ? '—' : num(r.position_ratio);
+                      const _decayLabel = isFactor ? 'IC落差' : '衰减';
                       return `${r.symbol||''} ${r.timeframe||''} 轮${r.round_no||r.id}<br/>` +
                              `${fitLine}<br/>` +
-                            `OOS=${num(r.oos_ret)} 衰减=${num(r.decay)} 仓位=${num(r.position_ratio)}<br/>` +
+                            `OOS=${_oosTxt} ${_decayLabel}=${_decayTxt} 仓位=${_posTxt}<br/>` +
                             `状态:${st} (${r.data_source})` +
                             `<br/>谱系:${lin}`;
                    }},

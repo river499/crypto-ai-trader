@@ -551,3 +551,76 @@ async def test_ok_round_logs_real_position_ratio(tmp_path, monkeypatch):
     finally:
         if _symbol:
             _cleanup(f"evolve_combo_{_symbol.replace('/', '_')}")
+
+
+# ============ 2026-10 修复：轮次落库的 decay 不再是占位 0.0 ============
+
+def test_fm_decay_helper_guards():
+    """_fm_decay：真实落差透传；缺键/NaN/坏值落**哨兵**而不是 0.0。
+
+    与 _fm_position_ratio（缺键 → 0.0，语义上"没仓位"是真值）不同：decay 的 0.0
+    有真实含义（零落差），拿它当"没测量"会让曲线说谎，所以缺键 → FACTOR_DECAY_NA。
+    """
+    from drl.evolve_engine import _fm_decay
+    from drl.factor_miner import FACTOR_DECAY_NA
+    assert _fm_decay({"decay": 0.015}) == 0.015
+    assert _fm_decay({"decay": 0.0}) == 0.0                    # 真实零落差仍可表达
+    assert _fm_decay({"decay": FACTOR_DECAY_NA}) == FACTOR_DECAY_NA
+    assert _fm_decay({}) == FACTOR_DECAY_NA != 0.0             # 缺键=未测量 → 哨兵
+    assert _fm_decay(None) == FACTOR_DECAY_NA
+    assert _fm_decay({"decay": float("nan")}) == FACTOR_DECAY_NA
+    assert _fm_decay({"decay": None}) == FACTOR_DECAY_NA
+    assert _fm_decay({"decay": "bad"}) == FACTOR_DECAY_NA
+
+
+async def test_ok_round_logs_real_decay(tmp_path, monkeypatch):
+    """factor_miner 轮次必须把训练实测的样本外衰减写进 evolve_rounds（此前 501/501 全 0）。
+
+    现场取证：5 条 _log_round("factor_miner", ...) 都没传 decay ⇒ 落库恒为函数默认
+    0.0，而浮窗把该列当真实"衰减"显示 —— 与刚修的 position_ratio 同一类缺陷。
+    """
+    import drl.evolve_engine as ev
+    from backtest.data_loader import generate_demo
+    from drl.factor_miner import FACTOR_DECAY_NA
+    eng = _engine(tmp_path)
+    eng._rolling_window = 200
+    df = generate_demo(timeframe="1h", n=400, seed=42)
+
+    async def _stub_fetch(symbol="", bars: int = 0):
+        return df
+    monkeypatch.setattr(eng, "_fetch_latest_data", _stub_fetch)
+    result = _factor_result()          # 走"安检通过 → status=ok"路径
+    result["decay"] = 0.021
+    monkeypatch.setattr(ev, "train_factor_miner",
+                        lambda df_, mat=None, cfg=None, on_progress=None: result)
+    monkeypatch.setattr(eng.zoo, "save_agent",
+                        lambda agent, name, *, meta=None, is_best=True: None)
+
+    async def _stub_refresh(name, symbol, df_, version):
+        return None
+    monkeypatch.setattr(eng, "_refresh_factor_strategy_backtest", _stub_refresh)
+
+    added = []
+    monkeypatch.setattr(eng.db.session_obj, "add", added.append)
+
+    _symbol = None
+    try:
+        await eng._train_factor_miner_once(force=True)
+        await asyncio.sleep(0)
+        rows = [r for r in added if hasattr(r, "decay")]
+        assert rows, "本轮必须落库一条 EvolveRound"
+        assert rows[-1].decay == 0.021, f"decay 必须是训练实测值，实际 {rows[-1].decay}"
+        _symbol = eng._factor_miner_status["symbol"]
+
+        # 未测量（桩结果缺 decay 键）→ 哨兵，而不是 0.0
+        added.clear()
+        del result["decay"]
+        await eng._train_factor_miner_once(force=True)
+        await asyncio.sleep(0)
+        rows2 = [r for r in added if hasattr(r, "decay")]
+        assert rows2 and rows2[-1].decay == FACTOR_DECAY_NA != 0.0, (
+            "未测量的衰减必须落哨兵，不得落 0.0 冒充'零衰减'",
+            [r.decay for r in rows2])
+    finally:
+        if _symbol:
+            _cleanup(f"evolve_combo_{_symbol.replace('/', '_')}")

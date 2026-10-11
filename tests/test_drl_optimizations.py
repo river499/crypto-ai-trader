@@ -1,6 +1,7 @@
 """DRL 引擎优化（M4 统一 + 经验回放 + 风控）与元策略运行时专项测试。"""
 import numpy as np
 import pandas as pd
+import pytest
 
 from backtest.engine import BacktestConfig, run_backtest
 from backtest.data_loader import generate_demo
@@ -562,6 +563,98 @@ def test_factor_miner_history_best_fitness_keeps_sign():
     assert res_clip["meta"]["net_clip"] is True
     assert res_clip["history"][-1]["best_fitness"] == 0.0, (
         "net_clip=True 必须复现旧行为（净亏 → best_fitness 0.0 平线）", res_clip["history"])
+
+
+# ============ T6c. 轮次 decay（样本外衰减）不得写占位 0.0 ============
+
+def test_factor_decay_formula_and_sentinel():
+    """decay = 验证段 rank IC − 样本外 rank IC（落差）；不可判定 → 哨兵，不写 0.0。
+
+    现场取证：factor_miner 的 5 条 _log_round 都没传 decay ⇒ 501/501 落库 0.0，
+    而浮窗把它当真实"衰减"显示（与 position_ratio 同一类"假数据"缺陷）。
+    """
+    from drl.factor_miner import FACTOR_DECAY_NA, _factor_decay
+
+    # 真实落差：正落差 / 反向（样本外反着做）/ 真实零落差
+    assert _factor_decay(0.045, 0.030) == (pytest.approx(0.015), "")
+    assert _factor_decay(0.045, -0.02) == (pytest.approx(0.065), "")
+    d0, r0 = _factor_decay(0.030, 0.030)
+    assert d0 == 0.0 and r0 == "", "真实零落差是合法值（0.0），必须与'不可判定'区分"
+
+    # 不可判定：缺 IC / 非有限 / 验证段 IC 非正 → 哨兵 + 原因，且绝不等于 0.0
+    for v, o in ((None, 0.03), (0.03, None), (None, None), (float("nan"), 0.03),
+                 (0.03, float("inf")), (-0.01, 0.02), (0.0, 0.0)):
+        d, reason = _factor_decay(v, o)
+        assert d == FACTOR_DECAY_NA, (v, o, d)
+        assert d != 0.0, (v, o, "不可判定不得写成 0.0（那会被当成'零衰减'）")
+        assert reason, (v, o, "不可判定必须给出原因（供前端提示/排查）")
+
+    # 哨兵可判别性：rank IC ∈ [-1,1] ⇒ 落差 ∈ [-2,2] ⇒ 哨兵在值域之外
+    assert abs(FACTOR_DECAY_NA) > 2.0
+    assert _factor_decay(1.0, -1.0)[0] == pytest.approx(2.0)   # 值域上界仍 ≠ 哨兵
+
+
+def test_rank_ic_of_distinguishes_insufficient_samples_from_zero():
+    """样本不足必须返回 None —— `_spearman` 内部对样本不足返回 0.0（与"真的零相关"
+    同值），直接拿来当衰减参照就会写出一个"看起来真实"的 0.0。"""
+    from drl.factor_miner import _rank_ic_of
+    idx = pd.date_range("2024-01-01", periods=20, freq="15min")
+    close = pd.Series(np.linspace(100.0, 110.0, 20), index=idx)
+    # 只有 3 个有效点（<10）→ None，而不是 0.0
+    s_few = pd.Series([np.nan] * 17 + [1.0, 2.0, 3.0], index=idx)
+    assert _rank_ic_of(s_few, close, 1) is None
+    # 全 NaN → None
+    assert _rank_ic_of(pd.Series([np.nan] * 20, index=idx), close, 1) is None
+    # 样本充足 → 数值（与 factor_quality_gate 同式：round(_spearman, 6)）
+    from factors.analysis import _spearman, forward_returns
+    s_ok = pd.Series(np.sin(np.arange(20.0)), index=idx)
+    got = _rank_ic_of(s_ok, close, 1)
+    exp = round(_spearman(s_ok.to_numpy(float),
+                          forward_returns(close, 1).to_numpy(float)), 6)
+    assert got == exp
+
+
+def test_factor_miner_decay_is_measured_not_placeholder_zero():
+    """集成：train_factor_miner 必须返回**实测** decay（= 验证段 IC − 样本外 IC），
+    且同一输入下手算逐位一致；多 seed 下不得恒为 0.0（回归：501/501 全 0）。"""
+    from drl.factor_miner import FACTOR_DECAY_NA, _rank_ic_of, train_factor_miner
+    df, mat, _ics = _directional_fixture()
+    cfg = {"episodes": 1, "n_episodes": 1, "ppo_epochs": 1, "mini_batch_size": 8,
+           "max_steps": 1, "ic_window": 30,
+           "fitness_mode": "net", "cost_per_turn": 0.002, "net_fitness_scale": 500.0}
+    decs = []
+    for seed in (42, 7, 11):
+        res = train_factor_miner(df, mat=mat, cfg={**cfg, "seed": seed})
+        m = res["meta"]
+        assert res["decay"] == m["decay"] and m["decay_basis"] == "rank_ic_drop"
+        assert m["decay_reason"] == "", f"该行情下应可判定: {m['decay_reason']}"
+        assert res["decay"] != FACTOR_DECAY_NA, res["decay"]
+        # 独立重算：用返回的 combo 与同一 close，按同一切分复算两个 IC
+        n_train = m["train_bars"]
+        n_val = n_train + m["val_bars"]
+        combo = res["composite"]
+        val_ic = _rank_ic_of(combo.iloc[n_train:n_val], df["close"].iloc[n_train:n_val], 1)
+        assert m["val_rank_ic"] == val_ic, (m["val_rank_ic"], val_ic)
+        assert m["oos_rank_ic"] == res["report"]["rank_ic"], \
+            "OOS 侧必须与安检门判的是同一个 rank_ic"
+        assert res["decay"] == round(val_ic - m["oos_rank_ic"], 4)
+        decs.append(res["decay"])
+    assert any(d != 0.0 for d in decs), f"decay 不得恒 0.0（实测 {decs}）"
+
+
+def test_factor_miner_decay_sentinel_when_not_applicable(monkeypatch):
+    """不可判定时落库哨兵而不是 0.0（缺 rank IC 的路径，端到端）。"""
+    import drl.factor_miner as fm_mod
+    from drl.factor_miner import FACTOR_DECAY_NA, train_factor_miner
+    df, mat, _ics = _directional_fixture()
+    monkeypatch.setattr(fm_mod, "_rank_ic_of", lambda *a, **k: None)  # 模拟有效样本不足
+    res = train_factor_miner(df, mat=mat, cfg={
+        "episodes": 1, "n_episodes": 1, "ppo_epochs": 1, "mini_batch_size": 8,
+        "max_steps": 1, "ic_window": 30, "seed": 42,
+        "fitness_mode": "net", "cost_per_turn": 0.002, "net_fitness_scale": 500.0})
+    assert res["decay"] == FACTOR_DECAY_NA != 0.0, res["decay"]
+    assert res["meta"]["val_rank_ic"] is None
+    assert res["meta"]["decay_reason"], "哨兵必须带原因（供前端「—」提示）"
 
 
 def test_vol_penalty_unified():

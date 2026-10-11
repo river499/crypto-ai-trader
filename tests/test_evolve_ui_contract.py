@@ -298,3 +298,25 @@ def test_curve_range_shortcut_has_active_state():
     assert "evolveRangeWin.value = win ? win : null;" in HTML, "setEvolveRange 未记录所选档位"
     assert "if (_w !== Math.min(total, evolveRangeWin.value)) evolveRangeWin.value = null;" in HTML, \
         "手动缩放后未清除档位高亮（会谎报当前范围）"
+
+
+def test_curve_tooltip_fields_are_honest():
+    """曲线浮窗字段诚实化（2026-10-11）：不得再把占位 0 当真实数据显示。
+
+    背景：`decay` / `position_ratio` / `oos_ret` 三列在 factor_miner 行曾是占位 0
+    （前两者已由引擎改为实测值，oos_ret 尚未接线），旧浮窗直接打印数字 ⇒ 用户看到
+    "衰减=0 仓位=0"这种与事实相反的读数。
+
+    · factor 行 decay：−9.0 哨兵（不可判定）与 0.0 占位（无法与真实零落差区分）都显示「—」；
+      真实值带符号（负 = 样本外不比验证段差），标签用「IC落差」
+    · 策略行同列是 [0,1] 比例 ⇒ 标签保留「衰减」（同列两种量纲，标签必须分开）
+    · factor 行 oos_ret / position_ratio 的 0 亦为历史占位 ⇒ 显示「—」
+    """
+    assert "const isFactor = evolveCurveModel.value === 'factor_miner';" in HTML
+    assert "if (d === -9.0 || d === 0) return '—';" in HTML, "哨兵/占位未拦成「—」"
+    assert "const _decayLabel = isFactor ? 'IC落差' : '衰减';" in HTML, "同列两种量纲的标签未分开"
+    assert "const _oosTxt = (isFactor && !r.oos_ret) ? '—' : num(r.oos_ret);" in HTML
+    assert "const _posTxt = (isFactor && !r.position_ratio) ? '—' : num(r.position_ratio);" in HTML
+    # 旧写法（直接打印三个可能为占位的数字）不得复活
+    assert "OOS=${num(r.oos_ret)} 衰减=${num(r.decay)} 仓位=${num(r.position_ratio)}" not in HTML, \
+        "旧的占位直显写法复活了"
