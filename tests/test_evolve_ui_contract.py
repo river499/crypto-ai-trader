@@ -282,3 +282,19 @@ def test_runtime_panel_present_readonly_and_data_backed():
     # 训练标的/周期是左侧可编辑项，不得混进"软件强制"清单（语义自相矛盾）
     for key in ("engine_symbols", "engine_timeframe"):
         assert key not in js2, f"{key} 是可编辑项，不得列为软件强制"
+
+
+def test_curve_range_shortcut_has_active_state():
+    """曲线范围快捷按钮（全部/最近120/最近50）必须有选中态。
+
+    2026-10-11 修复：原三个按钮没有任何 :class 绑定，点了看不出当前档位；
+    且高亮必须跟随**真实视窗**——用户手动缩放后不得继续谎报"最近 N"。
+    """
+    v = _evolve_view()
+    for expr in ('{active: evolveRangeWin===null}', '{active: evolveRangeWin===120}',
+                 '{active: evolveRangeWin===50}'):
+        assert expr in v, f"范围按钮缺选中态绑定: {expr}"
+    assert "evolveRangeWin" in _setup_return(), "evolveRangeWin 未导出到模板"
+    assert "evolveRangeWin.value = win ? win : null;" in HTML, "setEvolveRange 未记录所选档位"
+    assert "if (_w !== Math.min(total, evolveRangeWin.value)) evolveRangeWin.value = null;" in HTML, \
+        "手动缩放后未清除档位高亮（会谎报当前范围）"

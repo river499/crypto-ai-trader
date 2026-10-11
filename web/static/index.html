@@ -3565,9 +3565,9 @@
           <!-- 快捷范围：默认已是全量，这里给"快速回到最近一段"的入口（曲线固定因子挖掘，无模型切换） -->
           <div class="evolve-curve-tabs">
             <div class="mac-seg">
-              <button class="mac-seg-btn" @click="setEvolveRange(null)">全部</button>
-              <button class="mac-seg-btn" @click="setEvolveRange(120)">最近 120</button>
-              <button class="mac-seg-btn" @click="setEvolveRange(50)">最近 50</button>
+              <button class="mac-seg-btn" :class="{active: evolveRangeWin===null}" @click="setEvolveRange(null)">全部</button>
+              <button class="mac-seg-btn" :class="{active: evolveRangeWin===120}" @click="setEvolveRange(120)">最近 120</button>
+              <button class="mac-seg-btn" :class="{active: evolveRangeWin===50}" @click="setEvolveRange(50)">最近 50</button>
             </div>
           </div>
           <div class="evolve-curve-stats"><span>{{evolveCurveStat}}</span></div>
@@ -4863,6 +4863,8 @@ const app = createApp({
     const evolveRoundsTotal = reactive({factor_miner:0, strategy_drl:0});
     // 曲线固定因子挖掘（策略 DRL 训练已弃用；模型切换 seg 已从模板删除）
     const evolveCurveModel = ref('factor_miner');
+    // 快捷范围高亮（null=全部）：用户手动缩放后由 dataZoom 回调清空，避免谎报"最近 N"
+    const evolveRangeWin = ref(null);
     const evolveCurveHasData = computed(()=> (evolveRounds[evolveCurveModel.value]||[]).length > 0);
     // 轮次状态语义（两级，取自 drl/evolve_engine.py 的实际判定，不混为一色）：
     //   拦截/回退 = oos_rejected / cross_rejected / rollback / demo_blocked
@@ -5308,6 +5310,11 @@ const app = createApp({
                 i1: Math.round(end / 100 * total),
                 atEnd: end >= 99.5,   // 贴在右端 ⇒ 数据增长时跟随最新轮次
               };
+              // 快捷范围高亮跟随真实视窗：手动缩放后视窗宽度不再等于所选档位 ⇒ 取消高亮
+              if (evolveRangeWin.value) {
+                const _w = evolveZoomState[m].i1 - evolveZoomState[m].i0;
+                if (_w !== Math.min(total, evolveRangeWin.value)) evolveRangeWin.value = null;
+              }
             } catch (e) { /* 视窗记忆失败不影响出图 */ }
           });
         }
@@ -5501,6 +5508,7 @@ const app = createApp({
       if (!n) return;
       const w = win ? Math.min(n, win) : n;
       evolveZoomState[m] = { n, i0: n - w, i1: n, atEnd: true };
+      evolveRangeWin.value = win ? win : null;
       renderEvolveCurve(true);
     }
     // 状态里新字段聚合（跨标/regime/增量门/拦截原因）
@@ -8027,7 +8035,7 @@ const app = createApp({
       evolveConfig, fetchEvolveConfig, saveEvolveConfig,
       aiMeta, aiGroupOpen, aiLegacyKeys, saveAiParams, useRecommended,
       evolveFailStreak, evolveRoundsErr,
-      evolveRounds, evolveCurveModel, evolveCurveHasData, evolveCurveStat, fetchEvolveRounds, renderEvolveCurve, setEvolveCurveModel, setEvolveRange, evolveCurveNote, evolveExtra,
+      evolveRounds, evolveCurveModel, evolveCurveHasData, evolveCurveStat, fetchEvolveRounds, renderEvolveCurve, setEvolveCurveModel, setEvolveRange, evolveRangeWin, evolveCurveNote, evolveExtra,
       // 2026-10 谱系隔离：曲线谱系切换（/evolve/lineages）
       evolveLineages, evolveLineageOpen, fetchEvolveLineages, setEvolveLineage, toggleEvolveLineageMenu,
       evolvePanelOpen, evolvePanelStyle, toggleEvolvePanel, evolveMenuOpen, evolveMenuStyle, toggleEvolveTopMenu,
