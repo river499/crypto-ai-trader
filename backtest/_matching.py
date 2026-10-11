@@ -212,7 +212,11 @@ def _execute_fill(cfg, sig: Signal, fill_price: float, symbol: str,
             position -= qty        # 负仓位 = 空头
             lots.append((qty, fill_price, max(entry_i, 0)))  # 空头 lots
             pnl = 0.0
-            cost_basis = 0.0
+            # 2026-10 bug 搜查修复 R3：cost_basis 置为开空金额（=qty×开空价），
+            # 否则成交记录 entry_price=cost_basis/qty=0.0——F-⑤"平均建仓价"
+            # 对开空轮显示 0（平多/平空都有真实均价）。该值仅展示元数据；
+            # 与 FIFO 空头 lot_price（开空价）同源，语义一致。
+            cost_basis = qty * fill_price
             first_entry_i = max(entry_i, 0)
         if stats is not None:
             stats["traded_notional"] += qty * fill_price

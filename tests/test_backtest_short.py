@@ -81,6 +81,10 @@ def test_short_open_and_cover_accounting():
     assert len(trades) >= 2 and "sell" in sides and "buy" in sides, f"sides={sides}"
     open_t, cover_t = trades[0], next(t for t in trades if t["side"] == "buy")
     assert open_t["reason"] == "开空" and cover_t["reason"] == "平空"
+    # R3：开空轮的平均建仓价必须是开空成交价（曾为 0.0）
+    assert open_t["entry_price"] > 0, f"开空轮 entry_price 应为开空价: {open_t['entry_price']}"
+    assert abs(open_t["entry_price"] - open_t["price"]) < 1e-6, \
+        f"开空轮 entry_price 应等于成交价: {open_t['entry_price']} vs {open_t['price']}"
     # 空头卖高买低 → 盈利（行情第 150 根已从峰值回落）
     assert cover_t["pnl"] > 0, f"空头应卖高买低盈利: {cover_t['pnl']}"
     assert abs(r["position"]) < 1e-6, f"平空后仓位应归零: {r['position']}"
