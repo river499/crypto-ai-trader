@@ -72,3 +72,38 @@ def test_contract_profile_backtest_runs():
     r = run_backtest(df, cfg, bootstrap=False)
     assert r["metrics"] is not None
     assert len(r["trades"]) > 0, "应产生交易"
+
+
+def test_fee_profile_applied_across_endpoints():
+    """R4：fee_profile 必须在所有回测端点生效（grid/对比/成本/组合/多窗口/过拟合），
+    且显式 maker/taker 优先于 profile（docstring 语义）。"""
+    import inspect
+    from web.api import backtest as B
+
+    # 1) _fee_kwargs 优先级（R4 修复核心）
+    class _B:
+        pass
+    b = _B()
+    b.fee_profile = "contract"
+    b.maker_fee_rate = None
+    b.taker_fee_rate = None
+    kw = B._fee_kwargs(b)
+    assert kw["fee_rate"] == 0.0005 and kw["maker_fee_rate"] == 0.0002
+    b2 = _B()
+    b2.fee_profile = "spot"
+    b2.maker_fee_rate = 0.0005
+    b2.taker_fee_rate = None
+    kw2 = B._fee_kwargs(b2)
+    assert "maker_fee_rate" not in kw2 and kw2["fee_rate"] == 0.001, kw2
+
+    # 2) 各请求模型带 fee_profile 字段（grid/组合此前缺失 → profile 静默失效）
+    assert "fee_profile" in B.GridScanIn.model_fields
+    assert "fee_profile" in B.PortfolioRequest.model_fields
+    assert "fee_profile" in B.CostScanRequest.model_fields
+
+    # 3) 所有回测 cfg 构造都应用 _fee_kwargs（防止端点漏接回归）
+    src = inspect.getsource(B)
+    import re
+    # 单跑端点至少 5 处 _fee_kwargs 调用（def 之外），并确认构造函数里都有
+    calls = len(re.findall(r"_fee_kwargs\(body\)", src))
+    assert calls >= 7, f"fee_kwargs 调用点应为 7（含 def），实际 {calls}"

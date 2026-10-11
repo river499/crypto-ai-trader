@@ -163,6 +163,8 @@ class GridScanIn(BaseModel):
     participation_rate: float = Field(default=0.0, ge=0, le=1.0, allow_inf_nan=False)
     intrabar_stops: bool = True
     cleaning_mode: str = "mark"
+    # 2026-10 费率档位（与 BacktestRequest 同语义，opt-in）
+    fee_profile: str = ""
 
 
 class CostScanRequest(BacktestRequest):
@@ -198,6 +200,8 @@ class PortfolioRequest(BaseModel):
     intrabar_stops: bool = True
     cleaning_mode: str = "mark"
     limit: int = Field(default=1000, ge=100, le=5000)
+    # 2026-10 费率档位（与 BacktestRequest 同语义，opt-in）
+    fee_profile: str = ""
 
 
 def _fee_kwargs(body) -> dict:
@@ -215,12 +219,20 @@ def _fee_kwargs(body) -> dict:
     if profile == "spot":
         mk = getattr(settings, "exchange_spot_maker_fee", 0.0008)
         tk = getattr(settings, "exchange_spot_taker_fee", 0.0010)
-        return {"fee_rate": tk, "maker_fee_rate": mk, "taker_fee_rate": tk}
-    mk = getattr(settings, "exchange_contract_maker_fee", 0.0002)
-    tk = getattr(settings, "exchange_contract_taker_fee", 0.0005)
-    fund = getattr(settings, "exchange_contract_funding_rate", 0.00000313)
-    return {"fee_rate": tk, "maker_fee_rate": mk, "taker_fee_rate": tk,
-            "funding_rate": fund}
+        out = {"fee_rate": tk, "maker_fee_rate": mk, "taker_fee_rate": tk}
+    else:
+        mk = getattr(settings, "exchange_contract_maker_fee", 0.0002)
+        tk = getattr(settings, "exchange_contract_taker_fee", 0.0005)
+        fund = getattr(settings, "exchange_contract_funding_rate", 0.00000313)
+        out = {"fee_rate": tk, "maker_fee_rate": mk, "taker_fee_rate": tk,
+               "funding_rate": fund}
+    # 2026-10 bug 搜查修复 R4：显式传入的 maker/taker 优先于 profile（docstring 声明的
+    # 语义，此前实现无条件覆盖）。fee_rate 仍由 profile 决定（它是 quick-pick 的主值）。
+    if getattr(body, "maker_fee_rate", None) is not None:
+        out.pop("maker_fee_rate", None)
+    if getattr(body, "taker_fee_rate", None) is not None:
+        out.pop("taker_fee_rate", None)
+    return out
 
 
 def _grid_run_one(df, body: GridScanIn, params: dict) -> dict | None:
@@ -242,7 +254,8 @@ def _grid_run_one(df, body: GridScanIn, params: dict) -> dict | None:
                              funding_rate=body.funding_rate,
                              participation_rate=body.participation_rate,
                              intrabar_stops=body.intrabar_stops,
-                             cleaning_mode=body.cleaning_mode)
+                             cleaning_mode=body.cleaning_mode,
+                             **_fee_kwargs(body))
         r = run_backtest_fast(df, cfg, bootstrap=False)  # P2-13 扫描只消费基础指标
         m = r["metrics"]
         return {"params": params,
@@ -568,7 +581,9 @@ async def detect_overfit_api(body: BacktestRequest):
         raise HTTPException(status_code=400, detail="过拟合检测需要至少 600 根K线（训练+验证）")
 
     cfg = OverfitConfig(symbol=body.symbol, timeframe=body.timeframe,
-                        start_cash=body.start_cash, fee_rate=body.fee_rate,
+                        start_cash=body.start_cash,
+                        # R4：fee_profile 档位同样作用于过拟合检测的回测口径
+                        fee_rate=(_fee_kwargs(body) or {}).get("fee_rate", body.fee_rate),
                         slippage=body.slippage)
     # 获取并发上限许可（CSCV/PBO 计算量大，需纳入上限）
     if not _BT_SEM.acquire(blocking=False):
@@ -688,7 +703,8 @@ async def grid_scan(body: GridScanIn):
                                  strategy_name=body.strategy_name, strategy_params=best["params"],
                                  start_cash=body.start_cash, fee_rate=body.fee_rate,
                                  slippage=body.slippage,
-                                 limit_order_model=body.limit_order_model)
+                                 limit_order_model=body.limit_order_model,
+                                 **_fee_kwargs(body))
             rr = await asyncio.to_thread(run_backtest_fast, df, cfg)
             rets = equity_returns(rr.get("equity_curve") or [])
             trial_srs = [x["sharpe"] / _math.sqrt(ppy) for x in results
@@ -730,7 +746,8 @@ async def compare_strategies(body: BacktestRequest):
                                  strategy_name=st["name"], strategy_params={},
                                  start_cash=body.start_cash, fee_rate=body.fee_rate,
                                  slippage=body.slippage,
-                                 limit_order_model=body.limit_order_model)
+                                 limit_order_model=body.limit_order_model,
+                                 **_fee_kwargs(body))
             r = run_backtest_fast(df, cfg, bootstrap=False)  # P2-13 对比扫描只消费基础指标
             m = r["metrics"]
             return {"name": st["name"], "description": st["description"],
@@ -841,7 +858,8 @@ async def portfolio_api(body: PortfolioRequest):
         timeframe=body.timeframe, fee_rate=body.fee_rate, slippage=body.slippage,
         maker_fee_rate=body.maker_fee_rate, taker_fee_rate=body.taker_fee_rate,
         funding_rate=body.funding_rate, participation_rate=body.participation_rate,
-        intrabar_stops=body.intrabar_stops, cleaning_mode=body.cleaning_mode)
+        intrabar_stops=body.intrabar_stops, cleaning_mode=body.cleaning_mode,
+ **_fee_kwargs(body))
 
     if not _BT_SEM.acquire(blocking=False):
         raise HTTPException(status_code=429, detail="回测任务繁忙：最多 3 个并发回测，请稍后再试")
@@ -901,7 +919,8 @@ async def run_multi_window_api(body: BacktestRequest, db: Database = Depends(get
                          limit_order_model=body.limit_order_model,
                          funding_rate=body.funding_rate,
                          participation_rate=body.participation_rate,
-                         cleaning_mode=body.cleaning_mode)
+                         cleaning_mode=body.cleaning_mode,
+                         **_fee_kwargs(body))
     # 多窗口 = 每个窗口一次完整撮合循环（纯 Python），放后台线程执行：
     # 曾直接在事件循环上跑，实测 windows=[[0,100000]] 冻结事件循环 669ms
     # （期间行情推送/交易事件/其它请求全部停摆），其余回测端点均为线程池口径
