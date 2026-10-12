@@ -210,6 +210,10 @@ class Settings(BaseSettings):
     # 由 factor_long_history_min_interval_sec 按时长触发，且**跳过"必须有新K线"增量门**。
     factor_history_bars: int = 0                    # 长历史挖掘窗口（如 1h×10年≈87600）
     factor_long_history_min_interval_sec: int = 0   # 长历史轨最小重训间隔秒（如 86400=每日）
+    # 低峰执行：首轮延迟（等服务启动/预热跑完再动重活）；静默时段为 UTC 小时列表，
+    # 逗号分隔（如 "13,14"）——命中时段不启动长历史轮，且不消耗节流计时（时段过后即跑）
+    factor_long_history_startup_delay_sec: int = 0
+    factor_long_history_quiet_hours: str = ""
     # 2026-10 遗留清理（阶段二「参数全层重命名」遗留缺陷项 1）：以下 3 个字段此前只是
     # evolve_engine.py 里 `getattr(settings, "<名>", <兜底>)` 的内联兜底，settings 从未
     # 声明对应字段 → 永远无法配置（恒走兜底）。补为真实字段，默认值 = 原兜底值（行为

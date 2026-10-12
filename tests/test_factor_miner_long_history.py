@@ -24,6 +24,10 @@ def _dummy(**kw):
     eng._factor_history_bars = kw.get("history_bars", 0)
     eng._factor_long_min_interval = kw.get("long_interval", 0)
     eng._factor_miner_status = {}
+    # 低峰执行相关（默认关，等价旧行为）
+    eng._long_startup_delay = kw.get("startup_delay", 0)
+    eng._long_quiet_hours_raw = kw.get("quiet_hours", "")
+    eng._evolve_start_ts = kw.get("start_ts", 0.0)
     return eng
 
 
@@ -121,3 +125,52 @@ def test_negative_settings_clamped_to_zero(bad):
                  long_interval=max(0, int(s.factor_long_history_min_interval_sec)))
     assert eng._factor_miner_window() == 5000
     assert eng._long_history_mode() is False
+
+
+def test_startup_delay_defers_first_long_round():
+    """低峰执行①：启动延迟内不跑，且不消耗节流计时。"""
+    eng = _dummy(history_bars=320000, long_interval=86400,
+                 startup_delay=600, start_ts=10_000.0)
+    assert eng._long_history_due(now=10_000.0 + 599) is False
+    assert "_long_last_ts" not in eng._factor_miner_status
+    assert eng._long_history_due(now=10_000.0 + 600) is True
+
+
+def test_quiet_hours_skip_without_consuming_throttle():
+    """低峰执行②：静默时段（UTC 小时）不启动；时段一过即可跑。"""
+    import calendar
+    eng = _dummy(history_bars=320000, long_interval=86400, quiet_hours="13,14")
+    ts13 = float(calendar.timegm((2026, 1, 1, 13, 30, 0, 0, 0, 0)))
+    assert eng._long_history_due(now=ts13) is False
+    assert "_long_last_ts" not in eng._factor_miner_status
+    assert eng._long_history_due(now=ts13 + 3600) is False      # 14 点仍在静默
+    assert eng._long_history_due(now=ts13 + 7200) is True       # 15 点放行
+
+
+def test_quiet_hours_parsing_ignores_out_of_range():
+    eng = _dummy(history_bars=320000, long_interval=86400, quiet_hours="3, 25, abc, 7")
+    import calendar
+    for hour, expect_skip in ((3, True), (7, True), (15, False)):
+        ts = float(calendar.timegm((2026, 1, 1, hour, 5, 0, 0, 0, 0)))
+        if expect_skip:
+            assert eng._long_history_due(now=ts) is False, hour
+        else:
+            assert eng._long_history_due(now=ts) is True, hour
+            eng._factor_miner_status.clear()      # 复位，避免节流干扰下一档
+
+
+def test_settings_defaults_are_off():
+    s = Settings()
+    assert s.factor_long_history_startup_delay_sec == 0
+    assert s.factor_long_history_quiet_hours == ""
+
+
+def test_apply_config_exposes_long_history_keys():
+    """面板热更：长历史四键必须在 apply_config 校验清单里（否则改配置要重启）。"""
+    src = textwrap.dedent(inspect.getsource(EE.EvolveEngine.apply_config))
+    for key, attr in (("factor_history_bars", "_factor_history_bars"),
+                      ("factor_long_history_min_interval_sec", "_factor_long_min_interval"),
+                      ("factor_long_history_startup_delay_sec", "_long_startup_delay"),
+                      ("factor_long_history_quiet_hours", "_long_quiet_hours_raw")):
+        assert f'"{key}"' in src and f'"{attr}"' in src, key
+    assert "0-23 的小时列表" in src, "静默时段需在热更时校验小时范围"

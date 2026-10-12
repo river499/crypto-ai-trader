@@ -933,6 +933,12 @@ class EvolveEngine(EvolveObservationsMixin):
         self._factor_history_bars = max(0, int(getattr(settings, "factor_history_bars", 0) or 0))
         self._factor_long_min_interval = max(
             0, int(getattr(settings, "factor_long_history_min_interval_sec", 0) or 0))
+        self._long_startup_delay = max(
+            0, int(getattr(settings, "factor_long_history_startup_delay_sec", 0) or 0))
+        # 原始字符串保留（面板热更改这一项）；判定时就地解析，避免热更后类型不一致
+        self._long_quiet_hours_raw = str(
+            getattr(settings, "factor_long_history_quiet_hours", "") or "")
+        self._evolve_start_ts = time.time()
         self._rollback_threshold = getattr(settings, "engine_rollback_threshold", 0.95)
         self._enabled = getattr(settings, "engine_enabled", True)
         # 训练标的池（用户指定：仅 BTC/ETH/SOL），训练时轮换使用
@@ -2270,6 +2276,22 @@ class EvolveEngine(EvolveObservationsMixin):
                    conv=int, min_v=1)
             _check("engine_rolling_window", "engine_rolling_window", "_rolling_window",
                    conv=lambda v: max(1000, int(v)), min_v=1000)
+            # 2026-10 长历史轨（面板可热更，无需重启）
+            _check("factor_history_bars", "factor_history_bars", "_factor_history_bars",
+                   conv=int, min_v=0, max_v=10000000)
+            _check("factor_long_history_min_interval_sec", "factor_long_history_min_interval_sec",
+                   "_factor_long_min_interval", conv=int, min_v=0, max_v=86400000)
+            _check("factor_long_history_startup_delay_sec", "factor_long_history_startup_delay_sec",
+                   "_long_startup_delay", conv=int, min_v=0, max_v=86400)
+            if ("factor_long_history_quiet_hours" in changes
+                    and changes["factor_long_history_quiet_hours"] is not None):
+                _qh_raw = str(changes["factor_long_history_quiet_hours"] or "")
+                _bad = [x for x in re.findall(r"\d+", _qh_raw) if not (0 <= int(x) <= 23)]
+                if _bad:
+                    raise ValueError(
+                        f"factor_long_history_quiet_hours 必须是 0-23 的小时列表，收到: {_qh_raw!r}")
+                pending.append(("factor_long_history_quiet_hours", _qh_raw,
+                                "_long_quiet_hours_raw"))
             _check("engine_rollback_threshold", "engine_rollback_threshold", "_rollback_threshold",
                    conv=float, min_v=0.0, max_v=1.0)
             # 2026-10 遗留清理（项 1）：3 个原"死设置"补字段后可热改；min_v 与
@@ -4184,6 +4206,14 @@ class EvolveEngine(EvolveObservationsMixin):
         if self._factor_long_min_interval <= 0:
             return True
         _now = time.time() if now is None else float(now)
+        # 低峰执行①：启动初期让位（启动本身有数据预热/首轮训练）
+        if self._long_startup_delay > 0 and (_now - self._evolve_start_ts) < self._long_startup_delay:
+            return False
+        # 低峰执行②：静默时段不启动（不写 _long_last_ts ⇒ 时段一过即可跑）
+        _qh = {int(x) for x in re.findall(r"\d+", self._long_quiet_hours_raw or "")
+               if 0 <= int(x) <= 23}
+        if _qh and time.gmtime(_now).tm_hour in _qh:
+            return False
         last = float(self._factor_miner_status.get("_long_last_ts", 0.0) or 0.0)
         if last and (_now - last) < self._factor_long_min_interval:
             return False
