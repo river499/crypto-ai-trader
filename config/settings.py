@@ -205,6 +205,11 @@ class Settings(BaseSettings):
     strategy_enabled: bool = False
     strategy_interval: int = 60      # 策略 DRL 训练间隔：60s（连续训练）
     engine_rolling_window: int = 5000             # 滚动窗口K线数
+    # 2026-10 双轨因子挖掘：长历史轨（0=关闭，沿用 engine_rolling_window=旧行为）。
+    # 因子是市场统计规律，不随 60s 变化 ⇒ 长历史轨用多年数据把 IC 估计做稳，
+    # 由 factor_long_history_min_interval_sec 按时长触发，且**跳过"必须有新K线"增量门**。
+    factor_history_bars: int = 0                    # 长历史挖掘窗口（如 1h×10年≈87600）
+    factor_long_history_min_interval_sec: int = 0   # 长历史轨最小重训间隔秒（如 86400=每日）
     # 2026-10 遗留清理（阶段二「参数全层重命名」遗留缺陷项 1）：以下 3 个字段此前只是
     # evolve_engine.py 里 `getattr(settings, "<名>", <兜底>)` 的内联兜底，settings 从未
     # 声明对应字段 → 永远无法配置（恒走兜底）。补为真实字段，默认值 = 原兜底值（行为

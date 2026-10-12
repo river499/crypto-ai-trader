@@ -910,6 +910,10 @@ class EvolveEngine(EvolveObservationsMixin):
         self._factor_miner_interval = getattr(settings, "factor_interval", 60)
         self._strategy_drl_interval = getattr(settings, "strategy_interval", 60)
         self._rolling_window = getattr(settings, "engine_rolling_window", 5000)
+        # 2026-10 双轨因子挖掘：长历史轨（0=关闭）。窗口与时长为 0 时逐位回到旧行为。
+        self._factor_history_bars = max(0, int(getattr(settings, "factor_history_bars", 0) or 0))
+        self._factor_long_min_interval = max(
+            0, int(getattr(settings, "factor_long_history_min_interval_sec", 0) or 0))
         self._rollback_threshold = getattr(settings, "engine_rollback_threshold", 0.95)
         self._enabled = getattr(settings, "engine_enabled", True)
         # 训练标的池（用户指定：仅 BTC/ETH/SOL），训练时轮换使用
@@ -2761,8 +2765,12 @@ class EvolveEngine(EvolveObservationsMixin):
         self._factor_miner_status["symbol"] = symbol
 
         # 1. 获取最新数据（交易所不可达时按配置决定：跳过本轮 或 用演示数据兜底）
-        df = await self._fetch_latest_data(symbol=symbol)
-        if df is None or len(df) < self._rolling_window * 0.1:
+        _win = self._factor_miner_window()          # 长历史轨启用时为多年窗口
+        _long_mode = self._long_history_mode()
+        self._factor_miner_status["history_bars"] = int(_win)
+        self._factor_miner_status["long_history_mode"] = bool(_long_mode)
+        df = await self._fetch_latest_data(symbol=symbol, bars=_win)
+        if df is None or len(df) < _win * 0.1:
             if df is None:
                 # P4-C1：递增连续 demo 计数（供 _run_loop 降频）
                 self._factor_miner_status["_demo_streak"] = int(self._factor_miner_status.get("_demo_streak", 0)) + 1
@@ -2777,24 +2785,30 @@ class EvolveEngine(EvolveObservationsMixin):
                 data_source_used = "demo"
                 self._factor_miner_status["last_error"] = f"交易所数据不可达，已用合成数据兜底（{symbol}）"
                 log.warning("[evolve] 因子挖掘（%s）：交易所数据不可达，使用合成数据兜底", symbol)
-                df = self._generate_symbol_demo(symbol, n=self._rolling_window, timeframe=self._effective_timeframe())
+                df = self._generate_symbol_demo(symbol, n=_win, timeframe=self._effective_timeframe())
             else:
-                self._factor_miner_status["last_error"] = f"数据不足（{len(df)} < {int(self._rolling_window * 0.1)}），5分钟后重试"
-                log.info("[evolve] 因子挖掘（%s）：数据不足（%d < %d），5分钟后重试", symbol, len(df), int(self._rolling_window * 0.1))
-                raise InsufficientDataError(f"数据不足: {len(df)} < {int(self._rolling_window * 0.1)}")
+                self._factor_miner_status["last_error"] = f"数据不足（{len(df)} < {int(_win * 0.1)}），5分钟后重试"
+                log.info("[evolve] 因子挖掘（%s）：数据不足（%d < %d），5分钟后重试", symbol, len(df), int(_win * 0.1))
+                raise InsufficientDataError(f"数据不足: {len(df)} < {int(_win * 0.1)}")
         else:
             # 真实交易所数据：清零连续 demo 计数（恢复正常训练节奏）
             self._factor_miner_status["_demo_streak"] = 0
 
-        # 2. 截取滚动窗口
-        if len(df) > self._rolling_window:
-            df = df.iloc[-self._rolling_window:]
+        # 2. 截取窗口（长历史轨下即多年窗口）
+        if len(df) > _win:
+            df = df.iloc[-_win:]
 
         # P2-11 增量门：数据无新增 K 线（末根时间戳未变化）则跳过本轮，
         # 避免 60s 间隔 + 5 分钟数据缓存下的空转重训。demo 轮直接放行且不写 prev。
-        if not force and not self._data_incremented("factor_miner", df, symbol=symbol,
-                                                    is_demo=(data_source_used == "demo")):
-            return False
+        # 2026-10 长历史轨：因子规律不随 60s 变化 ⇒ 不要求"有新K线"，改按时长节流
+        # （_long_history_due）；两轨互斥，轻量增量轨行为逐位不变。
+        if not force:
+            if _long_mode:
+                if not self._long_history_due():
+                    return False
+            elif not self._data_incremented("factor_miner", df, symbol=symbol,
+                                            is_demo=(data_source_used == "demo")):
+                return False
 
         # 3. 加载上次最佳模型
         agent = self.zoo.load_agent("factor_miner")
@@ -4119,6 +4133,28 @@ class EvolveEngine(EvolveObservationsMixin):
         }, source="evolve_engine"))
 
     # ---- 数据获取 ----
+
+    def _factor_miner_window(self) -> int:
+        """因子挖掘窗口：长历史轨启用时用 factor_history_bars，否则沿用滚动窗口。"""
+        return int(self._factor_history_bars or self._rolling_window)
+
+    def _long_history_mode(self) -> bool:
+        """长历史轨是否生效：窗口与最小间隔都 >0 才算启用（缺一即旧行为）。"""
+        return bool(self._factor_history_bars > 0 and self._factor_long_min_interval > 0)
+
+    def _long_history_due(self, now: Optional[float] = None) -> bool:
+        """长历史轨触发判定：距上轮 ≥ 最小间隔才重挖（首次恒放行）。
+
+        与增量门的区别：因子规律不随 60s 变化，长历史轨不要求有新K线，只按时长节流。
+        """
+        if self._factor_long_min_interval <= 0:
+            return True
+        _now = time.time() if now is None else float(now)
+        last = float(self._factor_miner_status.get("_long_last_ts", 0.0) or 0.0)
+        if last and (_now - last) < self._factor_long_min_interval:
+            return False
+        self._factor_miner_status["_long_last_ts"] = _now
+        return True
 
     def _data_incremented(self, name: str, df, symbol: str = "",
                           is_demo: bool = False) -> bool:
