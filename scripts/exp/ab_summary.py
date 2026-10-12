@@ -7,7 +7,7 @@ import json
 import statistics as st
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 
 MEDIAN_KEYS = [
     ("best_fitness", ("best_fitness",)),
@@ -118,7 +118,7 @@ def main() -> None:
                   f"icir={fmt(r['oos']['icir'])} valid={r['oos']['valid']} "
                   f"gap={fmt(r['oos_gap']['gap'])} be={fmt(r['oos']['cost_breakeven'])} "
                   f"| {r['wall_sec']}s")
-    print(f"\n## wall 时间（生产 300s 上限是否会截断）")
+    print("\n## wall 时间（生产 300s 上限是否会截断）")
     ws = [r["wall_sec"] for r in rows]
     print(f"  min={min(ws)}s max={max(ws)}s median={st.median(ws)}s "
           f"（> 300s 的行数 = {sum(1 for w in ws if w > 300)}）")

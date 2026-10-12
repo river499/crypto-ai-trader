@@ -6,11 +6,11 @@
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from backtest import kline_store  # noqa: E402
-from factors.analysis import _rolling_ic, factor_quality_gate  # noqa: E402
+from factors.analysis import _rolling_ic  # noqa: E402
 
 SYM = sys.argv[1] if len(sys.argv) > 1 else "BTC/USDT"
 raw = kline_store.load_df("binance", SYM, "15m", 13000)

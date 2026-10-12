@@ -9,7 +9,7 @@ import sys
 from contextlib import redirect_stdout
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / ".optim"))
 sys.path.insert(0, str(ROOT))
 
@@ -101,7 +101,6 @@ def main() -> None:
     b4_gross = dig(btc, "4h", 0.002, "oos", "gross")
     b4_turn = dig(btc, "4h", 0.002, "oos", "turnover")
     b4_cost = dig(btc, "4h", 0.002, "oos", "cost")
-    b4_gap = dig(btc, "4h", 0.002, "oos_gap", "gap")
     b4_be = dig(btc, "4h", 0.002, "oos", "cost_breakeven")
     b15_gross = dig(btc, "15m", 0.002, "oos", "gross")
     b15_turn = dig(btc, "15m", 0.002, "oos", "turnover")
@@ -110,10 +109,7 @@ def main() -> None:
     b4_best = dig(btc, "4h", 0.0004, "best_fitness")
     b15_best = dig(btc, "15m", 0.0004, "best_fitness")
     b4_ic = dig(btc, "4h", 0.0004, "oos", "rank_ic")
-    b4_ic_t = dig(btc, "4h", 0.0, "oos", "rank_ic")
-    b15_ic = dig(btc, "15m", 0.002, "oos", "rank_ic")
     g15, g4 = 2.078e-3, 8.074e-3                      # σ(fwd)/根（ab_mechanism.py）
-    b4_gross0 = dig(btc, "4h", 0.0, "oos", "gross")
 
     doc = f"""# DRL 因子挖掘：周期 × 成本 A/B —— 能否跨过成本墙（2026-10-11）
 
@@ -173,7 +169,7 @@ raw_bars={proof['raw_bars']} → aligned={proof['base_bars']} 根 15m（头对�
 - 规则 `O=first, H=max, L=min, C=last, V=sum`；**头对齐 4h 边界 + 尾部取 16 的整数倍**
   ⇒ 不存在半个桶，且 `len(1h)×4 == len(15m) == len(4h)×16` **精确成立**（不是"≈"）。
 - 抽样核对用**逐根手工聚合**（不经过 resample）比对 5 个桶的 O/H/L/C/V 与桶内根数，全部逐位相等。
-- **三档同跨度、同切分**（`.optim/ab_mechanism.py` 自证）：
+- **三档同跨度、同切分**（`scripts/exp/ab_mechanism.py` 自证）：
 
 | 周期 | n（根） | σ(fwd)/根 | 训练段 | 验证段 | 样本外段 | 总跨度 |
 |---|---|---|---|---|---|---|
@@ -243,7 +239,7 @@ ICIR {dig(btc, '15m_5000', 0.002, 'oos', 'icir'):.2f} —— 与父 agent 实测
 `max_turnover=0.5`、`min_samples=20`。`factor_ic` 的 ICIR 用**非重叠 30 根窗**，
 `icir = mean/nw_std if len(ics) > 5 else 0.0` ⇒ **OOS 段不足 6 个窗（<180 根）时 icir 恒 0**。
 
-自证（`.optim/ab_gate_reachability.py`，BTC）：
+自证（`scripts/exp/ab_gate_reachability.py`，BTC）：
 
 | 周期 | n | OOS 根数 | ICIR 有效窗 | `min_abs_icir` 可达? |
 |---|---|---|---|---|

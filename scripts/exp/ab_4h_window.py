@@ -11,13 +11,13 @@ import json
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / ".optim"))
 
 from backtest import kline_store  # noqa: E402
-from ab_tf_cost import cfg_template, resample, run_one  # noqa: E402
-from factors.analysis import _rolling_ic, factor_quality_gate  # noqa: E402
+from ab_tf_cost import resample, run_one  # noqa: E402
+from factors.analysis import _rolling_ic  # noqa: E402
 
 SEEDS = (42, 7, 11)
 COST = 0.0004
@@ -60,8 +60,8 @@ def main() -> None:
     ok = [r for r in rows if r["valid"]]
     print(f"\n过门 {len(ok)}/{len(rows)}；OOS≥180 根（ICIR 窗>5）的档位："
           f"{sorted({r['oos_bars'] for r in rows if r['n_ic'] > 5})}")
-    print(f"→ 结论：4h 要过质检门，OOS 段需 ≥180 根 ⇒ 4h 数据窗 ≥ 900 根 "
-          f"⇒ 15m 窗 ≥ 14400 根；生产 engine_rolling_window=5000（15m）只给 312 根 4h。")
+    print("→ 结论：4h 要过质检门，OOS 段需 ≥180 根 ⇒ 4h 数据窗 ≥ 900 根 "
+          "⇒ 15m 窗 ≥ 14400 根；生产 engine_rolling_window=5000（15m）只给 312 根 4h。")
     print(f"→ JSON: {OUT}")
 
 
