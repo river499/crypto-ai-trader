@@ -99,14 +99,27 @@ def build_exchange(key: str, sec: str, pwd: str, *, demo: bool, proxy: str | Non
     return ex
 
 
+async def _retry(coro_factory, times: int = 2, delay: float = 1.5):
+    """轻量重试：本地加速器（hysteria/QUIC）重连时会瞬断首个请求（实测 fetch_time 偶发失败）。"""
+    last: Exception | None = None
+    for i in range(times):
+        try:
+            return await coro_factory()
+        except Exception as e:  # noqa: BLE001
+            last = e
+            if i + 1 < times:
+                await asyncio.sleep(delay)
+    raise last if last else RuntimeError("retry failed")
+
+
 async def check_public(ex, symbol: str) -> None:
     try:
-        t = await ex.fetch_time()
+        t = await _retry(lambda: ex.fetch_time())
         record("public/fetch_time", "PASS", f"server_ts={t}")
     except Exception as e:  # noqa: BLE001
         record("public/fetch_time", "FAIL", f"{type(e).__name__}: {str(e)[:70]}")
     try:
-        o = await ex.fetch_ohlcv(symbol, "4h", limit=3)
+        o = await _retry(lambda: ex.fetch_ohlcv(symbol, "4h", limit=3))
         record("public/fetch_ohlcv(4h)", "PASS" if o else "FAIL", f"bars={len(o)}")
     except Exception as e:  # noqa: BLE001
         record("public/fetch_ohlcv(4h)", "FAIL", f"{type(e).__name__}: {str(e)[:70]}")
@@ -142,7 +155,11 @@ async def check_fee_and_spec(ex, symbol: str) -> dict:
                 "amount_step": (m.get("precision") or {}).get("amount"),
                 "price_tick": (m.get("precision") or {}).get("price"),
                 "type": m.get("type"), "linear": m.get("linear")}
-        _px = float(m.get("last") or 0) or float(m.get("close") or 0)
+        try:
+            _t = await ex.fetch_ticker(symbol)
+            _px = float(_t.get("last") or _t.get("close") or 0)
+        except Exception:  # noqa: BLE001
+            _px = 0.0
         _min_notional = (float(spec["contractSize"] or 0) * float(spec["min_amount"] or 0) * _px)
         spec["min_notional"] = _min_notional
         record("market/spec", "PASS",
