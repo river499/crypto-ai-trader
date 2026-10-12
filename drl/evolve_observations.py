@@ -94,6 +94,13 @@ class EvolveObservationsMixin:
         def _run() -> Optional[dict]:
             folds_out = []
             try:
+                # 部署权重文件与折无关：读一次即可（此前每折重复 exists+read_text+json.loads；
+                # GAP-01 的 _run_tier 更是 每费用档 × 每折 各读一次）
+                _deployed_w = None
+                if factor_composite is None and agent.state_dim > base_dim:
+                    _wpath = self.zoo.models_dir / f"_cascade_weights_{symbol.replace('/', '_')}.json"
+                    if _wpath.exists():
+                        _deployed_w = _json.loads(_wpath.read_text(encoding="utf-8"))
                 for i, (s, e) in enumerate(expanding_fold_bounds(len(df), warmup, folds), 1):
                     seg = df.iloc[s:e]
                     if len(seg) < state_window + 10:
@@ -102,16 +109,13 @@ class EvolveObservationsMixin:
                     if factor_composite is not None:
                         extra = build_factor_column(seg, factor_composite.get("weights") or {},
                                                     mu=factor_mu, sd=factor_sd)
-                    elif agent.state_dim > base_dim:
-                        wpath = self.zoo.models_dir / f"_cascade_weights_{symbol.replace('/', '_')}.json"
-                        if wpath.exists():
-                            w = _json.loads(wpath.read_text(encoding="utf-8"))
-                            raw = build_factor_column(seg, w, mu=0.0, sd=1.0)
-                            if raw is not None:
-                                n_train = max(60, int(len(seg) * 0.6))
-                                mu = float(raw[:n_train].mean())
-                                sd = float(raw[:n_train].std()) + 1e-8
-                                extra = (raw - mu) / sd
+                    elif _deployed_w is not None:
+                        raw = build_factor_column(seg, _deployed_w, mu=0.0, sd=1.0)
+                        if raw is not None:
+                            n_train = max(60, int(len(seg) * 0.6))
+                            mu = float(raw[:n_train].mean())
+                            sd = float(raw[:n_train].std()) + 1e-8
+                            extra = (raw - mu) / sd
                     env = TradingEnv(seg, start_cash=10000.0, fee_rate=0.001,
                                      vol_penalty=float(getattr(settings, "risk_vol_penalty", 40.0)),
                                      slippage=0.0005, min_trade_zone=_train_zone,
@@ -228,6 +232,13 @@ class EvolveObservationsMixin:
         def _run_tier(fee_rate: float, slippage: float) -> Optional[dict]:
             folds_out = []
             try:
+                # 部署权重文件与折无关：读一次即可（此前每折重复 exists+read_text+json.loads；
+                # GAP-01 的 _run_tier 更是 每费用档 × 每折 各读一次）
+                _deployed_w = None
+                if factor_composite is None and agent.state_dim > base_dim:
+                    _wpath = self.zoo.models_dir / f"_cascade_weights_{symbol.replace('/', '_')}.json"
+                    if _wpath.exists():
+                        _deployed_w = _json.loads(_wpath.read_text(encoding="utf-8"))
                 for i, (s, e) in enumerate(expanding_fold_bounds(len(df), warmup, folds), 1):
                     seg = df.iloc[s:e]
                     if len(seg) < state_window + 10:
@@ -236,16 +247,13 @@ class EvolveObservationsMixin:
                     if factor_composite is not None:
                         extra = build_factor_column(seg, factor_composite.get("weights") or {},
                                                     mu=factor_mu, sd=factor_sd)
-                    elif agent.state_dim > base_dim:
-                        wpath = self.zoo.models_dir / f"_cascade_weights_{symbol.replace('/', '_')}.json"
-                        if wpath.exists():
-                            w = _json.loads(wpath.read_text(encoding="utf-8"))
-                            raw = build_factor_column(seg, w, mu=0.0, sd=1.0)
-                            if raw is not None:
-                                n_train = max(60, int(len(seg) * 0.6))
-                                mu = float(raw[:n_train].mean())
-                                sd = float(raw[:n_train].std()) + 1e-8
-                                extra = (raw - mu) / sd
+                    elif _deployed_w is not None:
+                        raw = build_factor_column(seg, _deployed_w, mu=0.0, sd=1.0)
+                        if raw is not None:
+                            n_train = max(60, int(len(seg) * 0.6))
+                            mu = float(raw[:n_train].mean())
+                            sd = float(raw[:n_train].std()) + 1e-8
+                            extra = (raw - mu) / sd
                     env = TradingEnv(seg, start_cash=10000.0, fee_rate=fee_rate,
                                      vol_penalty=_vol, slippage=slippage,
                                      min_trade_zone=_train_zone, extra_factors=extra,
