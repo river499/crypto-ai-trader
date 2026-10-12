@@ -97,6 +97,22 @@ class AuthMiddleware(BaseHTTPMiddleware):
         return response
 
 
+def _evolve_loop_banner() -> str:
+    """持续进化启动横幅里"哪些训练循环会跑"的文案（单一来源，便于契约测试）。
+
+    2026-10 软件强制：策略 DRL 与因子挖掘两条生产循环均已在引擎层用常量关闭
+    （drl/evolve_engine.py::STRATEGY_TRAINING_ENABLED / FACTOR_TRAINING_ENABLED）。
+    横幅必须**如实**反映，不能再说"因子挖掘15s后开始"（与实际相反，用户据日志
+    误以为还在训练）。改回对应常量 True 即恢复原样文案——导入放在函数内，正是
+    为了让这个开关在测试里可 monkeypatch（模块级 from-import 会把值绑死）。
+    """
+    from drl.evolve_engine import FACTOR_TRAINING_ENABLED as _FACTOR_ON
+    from drl.evolve_engine import STRATEGY_TRAINING_ENABLED as _STRAT_ON
+    _factor = "因子挖掘15s后开始" if _FACTOR_ON else "因子挖掘已停用（软件强制）"
+    _strat = "策略DRL 30s后开始" if _STRAT_ON else "策略DRL训练已停用（软件强制）"
+    return f"后台训练循环，{_factor}，{_strat}"
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     setup_logging(settings.log_level, settings.log_dir)
@@ -117,10 +133,10 @@ async def lifespan(app: FastAPI):
     try:
         await app.state.engine.evolve.start()
         # 2026-10-11：策略 DRL 训练已被软件强制停用（drl/evolve_engine.py::
-        # STRATEGY_TRAINING_ENABLED），启动横幅如实反映，避免日志说"策略DRL将开始"
-        from drl.evolve_engine import STRATEGY_TRAINING_ENABLED as _STRAT_ON
-        log.info("[main] 持续进化引擎已启动（后台训练循环，因子挖掘15s后开始，%s）",
-                 "策略DRL 30s后开始" if _STRAT_ON else "策略DRL训练已停用（软件强制）")
+        # STRATEGY_TRAINING_ENABLED），启动横幅如实反映，避免日志说"策略DRL将开始"；
+        # 2026-10 因子挖掘生产循环同款停用（FACTOR_TRAINING_ENABLED）——文案见
+        # _evolve_loop_banner()，常量改回 True 即恢复"因子挖掘15s后开始"。
+        log.info("[main] 持续进化引擎已启动（%s）", _evolve_loop_banner())
     except Exception as e:  # noqa: BLE001
         log.warning("[main] 持续进化引擎启动失败（不影响主服务）: %s", e)
     # 2026-09-27：重启后恢复本地加速客户端（必须在代理预热**之前**，

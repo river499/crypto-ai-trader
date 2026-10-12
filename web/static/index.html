@@ -4549,8 +4549,11 @@ const app = createApp({
       const rows = [
         { k: '引擎状态', v: evolveRunState.value.label,
           tone: (!s.running || !s.engine_enabled) ? 'neg' : (s.paused ? 'warn' : 'pos') },
-        { k: '因子挖掘', v: alive === false ? '循环未在跑（巡检将重建）' : (fm.active ? '训练中' : '等待下一轮'),
-          tone: alive === false ? 'neg' : '' },
+        // 2026-10 软件强制：因子挖掘生产循环被引擎层常量关闭后，status 报
+        // factor_miner.enabled=false——必须显式说"已强制关闭"，否则会落到
+        // "等待下一轮"（字面暗示还在训练，与实际相反）。
+        { k: '因子挖掘', v: fm.enabled === false ? '已强制关闭（软件强制）' : (alive === false ? '循环未在跑（巡检将重建）' : (fm.active ? '训练中' : '等待下一轮')),
+          tone: fm.enabled === false ? 'warn' : (alive === false ? 'neg' : '') },
         { k: '当前标的', v: s.current_symbol || '—' },
         { k: '已训练轮次', v: `${Number(fm.rounds_total ?? fm.episode ?? 0)} 轮` },
         { k: '最近 fitness', v: Number(fm.fitness ?? 0).toFixed(4) },
@@ -4571,6 +4574,9 @@ const app = createApp({
       const s = evolveStatus;
       // 只列真正"软件强制"的项；训练标的/周期是左侧可编辑项，不得混进这里
       return [
+        // 2026-10 软件强制：因子挖掘循环已在引擎层关闭，只读清单里如实标出
+        // （配置项本身照旧展示，但不再让人以为"挖掘间隔 60s"还在生效跑）
+        { k: '因子挖掘', v: s.factor_enabled === false ? '已强制关闭' : '运行中' },
         { k: '挖掘间隔', v: `${Number(s.factor_interval || 0)}s` },
         { k: '滚动窗口', v: `${Number(s.engine_rolling_window || 0)} 根` },
         { k: '回退阈值', v: String(s.engine_rollback_threshold ?? '—') },

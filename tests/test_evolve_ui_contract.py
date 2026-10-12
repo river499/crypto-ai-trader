@@ -321,3 +321,80 @@ def test_curve_tooltip_fields_are_honest():
     # 旧写法（直接打印三个可能为占位的数字）不得复活
     assert "OOS=${num(r.oos_ret)} 衰减=${num(r.decay)} 仓位=${num(r.position_ratio)}" not in HTML, \
         "旧的占位直显写法复活了"
+
+
+# ───────── ② 软件强制关闭的文案契约（2026-10 因子挖掘生产循环停跑）─────────
+
+def _evolve_runtime_row(label: str) -> str:
+    """从 evolveRuntimeRows 计算块里取出一整行源码（到下一行 `{ k: '` 为止）。"""
+    start = HTML.find("const evolveRuntimeRows = computed")
+    assert start != -1, "运行情况 computed 丢失"
+    end = HTML.find("const evolveForcedRows", start)
+    assert end != -1, "软件强制清单 computed 丢失"
+    blk = HTML[start:end]
+    i = blk.find("{ k: '%s'" % label)
+    assert i != -1, f"运行情况缺「{label}」行"
+    j = blk.find("{ k: '", i + 1)
+    return blk[i:j if j != -1 else len(blk)]
+
+
+def test_runtime_row_reports_factor_loop_forced_off():
+    """因子挖掘循环被软件强制关闭时，「因子挖掘」行必须显式报"已强制关闭"。
+
+    误报根因（实跑取证）：引擎层 FACTOR_TRAINING_ENABLED=False 关停后循环不再注册
+    ⇒ supervisor.loops_alive 里没有 factor_miner（undefined 而非 false），旧写法于是
+    落到 '等待下一轮' —— 字面暗示仍在按计划训练，与事实相反（用户反馈的误报）。
+    修复：先判 /evolve/status 的 factor_miner.enabled === false，用 warn 色调明示；
+    只加分支、不改语义：真故障态「循环未在跑（巡检将重建）」与正常态文案都保留。
+    """
+    row = _evolve_runtime_row("因子挖掘")
+    assert "已强制关闭（软件强制）" in row, "强制关闭必须显式报出（不得只显示'等待下一轮'）"
+    assert "fm.enabled === false" in row, "判定必须读 /evolve/status 的 factor_miner.enabled"
+    assert "tone: fm.enabled === false ? 'warn'" in row, "强制关闭须 warn 色调（与策略DRL行同款）"
+    # 反面：旧写法（无 enabled 判定，关闭态直接落到'等待下一轮'）不得复活
+    assert "{ k: '因子挖掘', v: alive === false" not in row, \
+        "因子挖掘行缺 enabled 判定：软件强制关闭时会误报'等待下一轮'"
+    # 另两档真实态保留（本行是"只加分支"，不是重写）
+    assert "循环未在跑（巡检将重建）" in row and "'等待下一轮'" in row
+
+
+def test_forced_rows_mark_factor_loop_off():
+    """「训练参数（软件强制 · 只读）」清单必须标出「因子挖掘 · 已强制关闭」。
+
+    只列"挖掘间隔 60s / 滚动窗口 …"会让人以为这些参数仍在生效跑；循环关停后必须有
+    一行说明循环本身已关闭（配置值照旧展示，不隐藏、不改其它行）。
+    """
+    start = HTML.find("const evolveForcedRows = computed")
+    assert start != -1, "软件强制清单 computed 丢失"
+    blk = HTML[start:HTML.find("});", start)]
+    assert "factor_enabled === false ? '已强制关闭'" in blk, \
+        "软件强制清单缺「因子挖掘 · 已强制关闭」行"
+    assert "{ k: '挖掘间隔'" in blk, "原有配置项不得被挤掉"
+
+
+def test_startup_banner_reflects_forced_off_switch(monkeypatch):
+    """启动横幅必须随软件强制开关切换（常量改回 True 即恢复原样），不得与现实相反。
+
+    旧横幅硬编码"因子挖掘15s后开始"：循环被 FACTOR_TRAINING_ENABLED=False 关停后日志
+    仍这么说，用户据日志以为还在训练（用户反馈的误报）。现在文案单一来源
+    `web/main.py::_evolve_loop_banner()`，两种状态都在这里锁定（monkeypatch 常量）。
+    """
+    from web import main as web_main
+
+    monkeypatch.setattr("drl.evolve_engine.FACTOR_TRAINING_ENABLED", False)
+    monkeypatch.setattr("drl.evolve_engine.STRATEGY_TRAINING_ENABLED", False)
+    off = web_main._evolve_loop_banner()
+    assert off == "后台训练循环，因子挖掘已停用（软件强制），策略DRL训练已停用（软件强制）", off
+    assert "15s后开始" not in off, "关停时横幅不得再说'因子挖掘15s后开始'"
+
+    # 一行回退：常量改回 True ⇒ 横幅恢复原样（"改回 True 即恢复"可验证）
+    monkeypatch.setattr("drl.evolve_engine.FACTOR_TRAINING_ENABLED", True)
+    monkeypatch.setattr("drl.evolve_engine.STRATEGY_TRAINING_ENABLED", True)
+    on = web_main._evolve_loop_banner()
+    assert on == "后台训练循环，因子挖掘15s后开始，策略DRL 30s后开始", on
+
+    # 文案单一来源：旧硬编码格式串不得复活（否则常量切了日志也不会变）
+    src = Path("web/main.py").read_text(encoding="utf-8")
+    assert "_evolve_loop_banner()" in src, "启动横幅未走文案单一来源"
+    assert "已启动（后台训练循环，因子挖掘15s后开始" not in src, \
+        "启动横幅又硬编码了固定文案，常量切换会失效"
