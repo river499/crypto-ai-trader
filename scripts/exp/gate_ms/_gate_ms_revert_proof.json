@@ -1,0 +1,23 @@
+{
+ "compared": 124,
+ "mismatch": [],
+ "keys": [
+  "direction_ok",
+  "fitness",
+  "ic",
+  "ic_win_rate",
+  "icir",
+  "monotonic",
+  "n_ic",
+  "publish_ok",
+  "rank_ic",
+  "reason",
+  "reason_direction",
+  "reason_signal",
+  "samples",
+  "spread",
+  "turnover",
+  "valid",
+  "valid_signal_only"
+ ]
+}

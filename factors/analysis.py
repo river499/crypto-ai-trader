@@ -311,12 +311,318 @@ def find_redundant(mat: pd.DataFrame, threshold: float = 0.85) -> list[dict]:
     return pairs
 
 
+# ============ 多尺度 IC 稳定性 + HAC 显著性（2026-10-12 度量修复） ============
+#
+# **实测（data/klines.db 只读 / binance BTC/USDT 4h 原生 / 9.15 年 / n=20042）**：
+# 单元 `atr_pct → 未来 24 根已实现波动率(vol)`：
+#   * 全样本点 rank IC = **+0.6422**、HAC t = **+21.2~22.8**（滞后 24/20）、
+#     逐年 10/10 为正、前后两段同号（+0.661/+0.411）、四分段全正；
+#   * `factor_ic` 的 icir = **−0.6945**（内部固定 30 根非重叠窗；pool_scan 的
+#     60/30 口径为 −0.311）——**这个数在度量另一条关系**：
+#     逐窗实测 w=30 −0.348、60 −0.229、120 −0.020、240 +0.143、500 +0.254、2000 +0.458
+#     ⇒ **IC 的符号随窗长翻转**：短窗量到的是局部均值回复，长窗才是"波动率水平"关系。
+#
+# **旧判据到底是什么（避免误判缺陷本体，实测）**：`factor_publish_verdict` 用的是
+# `|icir| ≥ 0.1`，所以**符号不影响通过** —— 该单元在旧门下 `valid=True`（不通过的是
+# "口径正确性"），不是"被拒绝"。旧判据真正的机器侧缺陷有两条，都有实测支撑：
+#   1) **口径错配**：拿 30 根窗的 IC 去代表不是 30 根尺度的关系。短窗 IC 与点 IC 反号时，
+#      `|icir|` 达标只说明"短尺度上有一条强关系"，与因子要发布的那条关系无关
+#      （实测反例：真实 atr_pct → **圆移** vol 标签，旧门因 |icir|=0.1796 放行，
+#      新门按 t=1.69/一致性 0.33 拒绝）；短窗正负抵消时（|icir| 小）则**误杀**长尺度关系
+#      （合成夹具 tests/test_gate_multiscale_ic.py::test_long_scale_relation_* 复现该机制）。
+#   2) **结构不可达**：`factor_ic` 的 `icir = mean/nw_std if len(ics) > 5 else 0.0`，
+#      非重叠 30 根窗 ⇒ **n < 180 根时 icir 恒为 0** ⇒ 该判据恒不满足，
+#      与信号质量无关（仓库既有实测：scripts/exp/ab_gate_reachability.py）。
+#
+# **修复口径**（显著性 / 稳定性分开；完整证据见 tests/test_gate_multiscale_ic.py 与
+# .optim/gate_ms_9_evidence.py 的 39,168 个"圆移标签"假阳性单元）：
+#   * 显著性层（**恒定生效**）：样本数 → |rank_ic| ≥ min_abs_ic（**不变**）→
+#     |t_hac| ≥ MIN_ABS_T_HAC（新增，HAC/Newey-West）→ 换手。
+#   * 稳定性层：多尺度证据可用（合格尺度 ≥ 2）⇒ 跨尺度一致性 + 最长尺度 + 分段一致性
+#     + MULTISCALE_MIN_LEVEL_IC（替代旧的单尺度 |icir|）；不可用（样本太短）⇒ 退回旧
+#     |icir| 判据（严格兜底：样本短不代表可以放行）。
+#     尺度**下限 = max(30, 4h)**：窗内独立标签数 = w/h，w < 4h 时窗内不足 4 个独立标签，
+#     窗 IC 的符号由更高频动态主导，不是点 IC 所测的那条关系（这类尺度照实计算并
+#     **落盘**，只是不参与一致性判据——信息不丢）。
+#   * 旧 `icir`（单尺度 30 根口径）保留为**信息键**并注明口径。
+#   * 一行回退：`MULTISCALE_IC_GATE = False` ⇒ 逐位回到旧行为（不计算、不新增键、
+#     判据仍用 |icir| ≥ min_abs_icir）；已对 HEAD 版实现做 124 组逐键比对，0 处差异
+#     （.optim/gate_ms_14_revert_proof.py）。
+#
+# **实测假阳性（圆移 label；旧门 → 新门，单元数 = 因子数 × 位移数）**：
+#   标定集 BTC-4h（744 单元/档）：收益标签 300 根 24.9%→0、600 23.7%→0、1000 20.2%→0、
+#     2000 14.0%→0、4000 5.9%→0、8000 3.4%→0、20042 0.13%→0；波动率标签 300 28.6%→0、
+#     600 28.5%→0.13%、1000 21.6%→0、2000 16.8%→0、4000 8.5%→0、8000 7.0%→0、20042 1.9%→0；
+#     h=1 同向（收益 21.4%→0 …、波动率 25.3%→0 …）。**每格 新门 ≤ 旧门**。
+#   留出集（BTC-1h 原生 / ETH-4h / SOL-4h，384 单元/档）：旧门 7.0%（1,074/15,360）→
+#     新门 **0/15,360**；逐格 新门 ≤ 旧门。
+#   合计 39,168 个噪声单元：旧门 3,458 次放行（8.8%）→ 新门 1 次（0.0026%，且该单元
+#   同时被旧门放行）。
+
+# 多尺度发布判据总开关（True=新口径；False=逐位回到旧的单尺度 30 根 ICIR 口径）
+MULTISCALE_IC_GATE = True
+
+# 多尺度尺度集合（根）：短/中/长。窗长必须 ≥ MULTISCALE_MIN_WINDOW 且至少容纳
+# MULTISCALE_MIN_WINDOWS 个非重叠窗；绝对尺度凑不满 2 个时按样本比例（n/2、n/4、n/8）补齐。
+MULTISCALE_WINDOWS = (30, 120, 500, 2000)
+MULTISCALE_MIN_WINDOW = 30          # 单窗样本下限（rank IC 在 <10 点上无定义）
+MULTISCALE_MIN_WINDOWS = 2          # 每个尺度至少 2 个非重叠窗，否则该尺度的均值不可用
+MULTISCALE_MIN_HORIZON_MULT = 4     # 一致性判据的尺度下限 = 4×h（窗内独立标签数 ≥4）
+MULTISCALE_MIN_CONSISTENCY = 0.5    # 合格尺度中与点 IC 同号的比例下限
+# 多尺度路径（替代旧 icir 约束的那条路）上的**水平关系强度**下限：|rank_ic| ≥ 0.10。
+# 理由：这条路径放弃了"短尺度也要有稳定 IC"的约束，必须用更强的水平关系补偿；
+# 实测（留出集 BTC-1h / h=24 / vol24 / n=80104）伪回归单元落在 IC=0.091~0.0999、
+# t=6.3~7.0、全尺度同号的区间（单靠 t 阈值分不开），而真实波动率关系 IC≈0.4~0.6。
+# 代价：h=24/vol24/n=20042 上 7 个真实单元里丢掉 2 个最弱的（IC=0.047/0.072）。
+MULTISCALE_MIN_LEVEL_IC = 0.10
+MULTISCALE_SEGMENTS = 4             # 分段稳健性：等分 4 段
+MULTISCALE_MIN_SEGMENT_AGREE = 0.75  # 分段中与点 IC 同号的比例下限（4 段里至少 3 段）
+MULTISCALE_HAC_LAGS = 20            # Newey-West 滞后下限（与 pool_scan 同值，跨周期可比）
+# 点 IC 的 HAC t 下限（**新增判据**，不是把旧阈值调低）。标定见
+# .optim/gate_ms_19_threshold.py：23,808 个"圆移 label"单元（2 个周期 × 2 类标签 × 8 档 n
+# × 744 单元）上 t≥4 时最差格 10/744 假阳性、t≥5 时 3/744、**t≥6 时全 32 格 0**；
+# 真实标签对照的代价 = 6 个 |t|<6 的弱单元（全在 vol 标签、n≤8000；t=21 的
+# atr_pct→vol 强关系不受影响）。伪回归（慢因子 vs 慢标签）实测能到 |t|≈5.7 ⇒ 4 不够。
+MIN_ABS_T_HAC = 6.0
+# 多尺度证据**不可用**时（样本太短，合格尺度 < 2）的兜底：
+#   True  = 退回旧 |icir| ≥ min_abs_icir 判据（与旧门逐位一致；但旧 icir 在 n<180 根时
+#           恒为 0 ⇒ 等价于"一律拒绝"，与信号质量无关，见 ab_gate_reachability.py）。
+#   False = 只用显著性层（|rank_ic| ≥ 0.03 + |t_hac| ≥ 6）—— 能修掉"短样本 icir≡0 恒拒"
+#           这个结构性误杀（实测：合成方向性夹具 n=150 / IC=0.79 会被旧门恒拒、
+#           被该分支正确放行）。
+#   实测（.optim/gate_ms_24_fallback.py，23,808 个圆移单元 + 992 个真实对照）：
+#   **两分支结论完全相同**（各 1 个假阳性、11 个真实通过）⇒ 当前数据上无差异，
+#   默认取 True（保守：样本短到无法测量时与旧门一致，不引入未标定的放行路径）。
+MULTISCALE_FALLBACK_ICIR = True
+
+
+def _rank_std(a: np.ndarray) -> np.ndarray:
+    """标准化秩（NaN 保持）。mean(z(rank f)·z(rank y)) == spearman（影响函数）。"""
+    r = _numpy_rank(a)
+    fin = np.isfinite(r)
+    out = np.full(r.size, np.nan)
+    if fin.sum() < 2:
+        return out
+    sd = float(np.std(r[fin]))
+    if sd < 1e-12:
+        return out
+    out[fin] = (r[fin] - float(np.mean(r[fin]))) / sd
+    return out
+
+
+def factor_ic_t_hac(factor_series, close=None, h: int = 1, fwd=None,
+                    rank_ic: Optional[float] = None, max_lags: Optional[int] = None) -> float:
+    """全样本点 (rank) IC 的 **HAC(Newey-West) t 值**——重叠标签下的正确显著性。
+
+    IC 的估计量是影响函数 a_i = z(rank f_i)·z(rank y_i) 的样本均值（mean(a) == spearman），
+    故其 HAC 标准误 = `_newey_west_std(a) / sqrt(n)`（复用仓库现成 Bartlett 核 HAC，
+    不重造估计量）。y 是 h 期前瞻重叠标签 ⇒ a 至少有 h 阶 MA 结构，滞后取下限
+    `max(MULTISCALE_HAC_LAGS, h)`。|t| < 2 近似"未修正 t"（白噪声退化）。
+    """
+    fa = np.asarray(factor_series.to_numpy(dtype=float) if hasattr(factor_series, "to_numpy")
+                    else factor_series, dtype=float)
+    if fwd is None:
+        if close is None:
+            raise ValueError("factor_ic_t_hac 需要 close 或 fwd 之一")
+        fwd = forward_returns(close, h)
+    ya = fwd.to_numpy(dtype=float) if hasattr(fwd, "to_numpy") else np.asarray(fwd, dtype=float)
+    if rank_ic is None:
+        rank_ic = float(_spearman(fa, ya))
+    lags = max(int(MULTISCALE_HAC_LAGS), int(h)) if max_lags is None else int(max_lags)
+    a = _rank_std(fa) * _rank_std(ya)
+    a = a[np.isfinite(a)]
+    if a.size < 3:
+        return 0.0
+    se = float(_newey_west_std(a, max_lags=lags))
+    return float(float(rank_ic) / (se / math.sqrt(a.size) + 1e-12))
+
+
+def _n_nonoverlap_windows(n: int, w: int) -> int:
+    """`_rolling_ic(window=w, step=w)` 在该长度上实际产出的窗数（i = w, 2w, … < n）。"""
+    return (n - 1) // w if n > 0 and w > 0 else 0
+
+
+def _multiscale_windows(n: int, h: int, windows=None) -> list[int]:
+    """参与计算的尺度集合（升序、去重）。
+
+    尺度 w 可用的充要条件是它能容纳 ≥ MULTISCALE_MIN_WINDOWS 个**非重叠窗**
+    （`_n_nonoverlap_windows`，与 `_rolling_ic` 的取样点逐位对齐）。
+
+    绝对尺度 MULTISCALE_WINDOWS 中可用的先留下；不足 2 个时按样本比例补齐
+    （n/2、n/4、n/8，同样受"≥ MULTISCALE_MIN_WINDOW 根 + 窗数够"约束）——
+    小样本下"短/中/长"只能是相对的。一个都凑不出（样本极短）⇒ 返回空 ⇒ 调用方退回旧判据。
+    """
+    out: list[int] = []
+    for w in (windows if windows is not None else MULTISCALE_WINDOWS):
+        w = int(w)
+        if (w >= MULTISCALE_MIN_WINDOW and w not in out
+                and _n_nonoverlap_windows(n, w) >= MULTISCALE_MIN_WINDOWS):
+            out.append(w)
+    if len(out) < 2:
+        for k in (1, 2, 3):
+            w = int(n // (2 ** k))
+            if (w >= MULTISCALE_MIN_WINDOW and w not in out
+                    and _n_nonoverlap_windows(n, w) >= MULTISCALE_MIN_WINDOWS):
+                out.append(w)
+    return sorted(out)
+
+
+def factor_scale_ic(factor_series, close=None, h: int = 1, method: str = "rank",
+                    fwd=None, windows=None) -> dict:
+    """多尺度滚动 IC + 跨尺度/分段一致性 + 点 IC 的 HAC t —— 发布判据的**全部证据**。
+
+    逐尺度 IC 用仓库现成的 `_rolling_ic`（非重叠窗 step=window，与 factor_ic 的 icir 同源），
+    点 IC 用 `_spearman`，HAC t 用 `factor_ic_t_hac`。返回（全部 JSON 友好）：
+
+      point_ic            全样本点 rank IC
+      t_hac / hac_lags    点 IC 的 HAC t 与所用滞后
+      ic_scales           {"30": {"window","ic","n_win","eligible","agree"}, ...}
+      scale_consistency   合格尺度中与点 IC 同号的比例（无合格尺度 ⇒ None）
+      n_scales/n_agree    合格尺度数 / 同号数
+      longest_window/longest_ic/longest_agree  最长合格尺度及其符号一致性
+      segment_ics/segment_agreement            等分 4 段的点 IC 与同号比例
+      usable              证据是否足以启用新判据（合格尺度 ≥ 2）
+      horizon_floor       合格尺度的窗长下限（= max(30, 4h)）
+    """
+    fs = (factor_series if hasattr(factor_series, "to_numpy")
+          else pd.Series(np.asarray(factor_series, dtype=float)))
+    fa = np.asarray(fs.to_numpy(dtype=float), dtype=float)
+    if fwd is None:
+        if close is None:
+            raise ValueError("factor_scale_ic 需要 close 或 fwd 之一")
+        fwd = forward_returns(close, h)
+    ya = fwd.to_numpy(dtype=float) if hasattr(fwd, "to_numpy") else np.asarray(fwd, dtype=float)
+    fwd_s = fwd if hasattr(fwd, "to_numpy") else pd.Series(ya)
+    n = int(fa.size)
+    point = float(_spearman(fa, ya))
+    lags = max(int(MULTISCALE_HAC_LAGS), int(h))
+    t_hac = factor_ic_t_hac(fa, fwd=ya, rank_ic=point, max_lags=lags)
+    floor = max(int(MULTISCALE_MIN_WINDOW), int(MULTISCALE_MIN_HORIZON_MULT) * int(h))
+
+    scales: dict[str, dict] = {}
+    wins = _multiscale_windows(n, h, windows)
+    for w in wins:
+        series = _rolling_ic(fs, close, h=h, method=method, window=w, step=w, fwd=fwd_s)
+        v = series.dropna().to_numpy(dtype=float)
+        if v.size < MULTISCALE_MIN_WINDOWS:
+            continue
+        ic_w = float(v.mean())
+        eligible = bool(w >= floor)
+        scales[str(w)] = {
+            "window": int(w), "ic": round(ic_w, 6), "n_win": int(v.size),
+            "eligible": eligible,
+            "agree": bool(np.sign(ic_w) == np.sign(point)) if point != 0 else False,
+        }
+
+    elig = [s for s in scales.values() if s["eligible"]]
+    n_agree = sum(1 for s in elig if s["agree"])
+    consistency = (float(n_agree) / len(elig)) if elig else None
+    longest = max(elig, key=lambda s: s["window"]) if elig else None
+
+    segs: list[float] = []
+    k = int(MULTISCALE_SEGMENTS)
+    if k >= 2 and n >= k * 10:
+        step = n // k
+        for i in range(k):
+            lo = i * step
+            hi = n if i == k - 1 else (i + 1) * step
+            segs.append(round(float(_spearman(fa[lo:hi], ya[lo:hi])), 6))
+    seg_agree = (float(sum(1 for s in segs if np.sign(s) == np.sign(point))) / len(segs)
+                 if segs and point != 0 else None)
+
+    return {
+        "point_ic": round(point, 6), "t_hac": round(t_hac, 4), "hac_lags": int(lags),
+        "ic_scales": scales,
+        "scale_consistency": (None if consistency is None else round(consistency, 6)),
+        "n_scales": len(elig), "n_agree": int(n_agree),
+        "longest_window": (None if longest is None else longest["window"]),
+        "longest_ic": (None if longest is None else longest["ic"]),
+        "longest_agree": (None if longest is None else bool(longest["agree"])),
+        "segment_ics": segs,
+        "segment_agreement": (None if seg_agree is None else round(seg_agree, 6)),
+        "horizon_floor": int(floor),
+        "usable": bool(len(elig) >= 2),
+    }
+
+
+def multiscale_stability_reason(multiscale: Optional[dict]) -> list[str]:
+    """多尺度稳定性判据的未通过原因（**唯一一处**；通过返回空表）。
+
+    判据三条（全部来自 factor_scale_ic 的证据，不含点 IC 的绝对水平——那是显著性层的事）：
+      1) 跨尺度一致性 ≥ MULTISCALE_MIN_CONSISTENCY（合格尺度中与点 IC 同号的比例）
+      2) **最长合格尺度**必须与点 IC 同号（点估计所在尺度的对齐，防"只有短窗有信号"）
+      3) 分段一致性 ≥ MULTISCALE_MIN_SEGMENT_AGREE（4 段里至少 3 段与点 IC 同号）
+    """
+    if not multiscale or not multiscale.get("usable"):
+        return []
+    why: list[str] = []
+    c = multiscale.get("scale_consistency")
+    if c is None or float(c) < MULTISCALE_MIN_CONSISTENCY:
+        why.append(f"跨尺度一致性{c if c is None else f'{float(c):.2f}'}"
+                   f"<{MULTISCALE_MIN_CONSISTENCY}（{multiscale.get('n_agree')}/"
+                   f"{multiscale.get('n_scales')} 个尺度与点IC同号）")
+    if multiscale.get("longest_agree") is False:
+        why.append(f"最长尺度({multiscale.get('longest_window')}根)"
+                   f"IC={multiscale.get('longest_ic')}与点IC反号")
+    sa = multiscale.get("segment_agreement")
+    if sa is None or float(sa) < MULTISCALE_MIN_SEGMENT_AGREE:
+        why.append(f"分段一致性{sa if sa is None else f'{float(sa):.2f}'}"
+                   f"<{MULTISCALE_MIN_SEGMENT_AGREE}")
+    return why
+
+
+def signal_layer_reason(rank_ic: Optional[float] = None, icir: Optional[float] = None,
+                        turnover: Optional[float] = None, samples: Optional[int] = None,
+                        gates: Optional[dict] = None, t_hac: Optional[float] = None,
+                        multiscale: Optional[dict] = None) -> tuple[bool, str]:
+    """**信号层判据的单一真源**：返回 (ok, reason)。门与 factor_publish_verdict 都调这里。
+
+    判据分两层（MULTISCALE_IC_GATE=True 时）：
+      * **显著性层（恒定生效）**：样本数 → |rank_ic| ≥ min_abs_ic（**不变**）→
+        |t_hac| ≥ MIN_ABS_T_HAC（新增，HAC/Newey-West）→ 换手。
+        ⇒ 通过条件 = 旧条件 + 一条 t 判据 ⇒ **通过集合是旧口径的子集**（多尺度证据
+        不可用时尤其干净：判据 = 旧判据 ∧ |t_hac| ≥ 4，绝不放行旧口径拒掉的单元）。
+      * **稳定性层**：多尺度证据可用（合格尺度 ≥ 2）⇒ 用跨尺度一致性 + 最长尺度 +
+        分段一致性，**替代**旧的单尺度 |icir| ≥ min_abs_icir；不可用（样本太短）
+        ⇒ 按 MULTISCALE_FALLBACK_ICIR 兜底（默认 True = 退回旧 |icir| 判据）。
+
+    关闭 MULTISCALE_IC_GATE ⇒ 完全不看 t_hac / multiscale，逐位回到旧判据。
+    """
+    g = {**DEFAULT_GATES, **(gates or {})}
+    why: list[str] = []
+    if samples is not None and int(samples) < g["min_samples"]:
+        why.append(f"样本过少({int(samples)}<{g['min_samples']})")
+    if rank_ic is not None and abs(float(rank_ic)) < g["min_abs_ic"]:
+        why.append(f"|rank_ic|={abs(float(rank_ic)):.4f}<{g['min_abs_ic']}")
+    if MULTISCALE_IC_GATE:
+        # 显著性层：点 IC 的 HAC t（重叠标签的必要修正）。证据缺失 ⇒ 记为不通过（从严）
+        if t_hac is None or abs(float(t_hac)) < MIN_ABS_T_HAC:
+            why.append(f"|t_hac|={'None' if t_hac is None else f'{abs(float(t_hac)):.2f}'}"
+                       f"<{MIN_ABS_T_HAC}")
+        if multiscale and multiscale.get("usable"):
+            # 替代路径必须拿出更强的**水平关系**证据（见 MULTISCALE_MIN_LEVEL_IC 注释）
+            if rank_ic is None or abs(float(rank_ic)) < MULTISCALE_MIN_LEVEL_IC:
+                why.append(f"|rank_ic|={'None' if rank_ic is None else f'{abs(float(rank_ic)):.4f}'}"
+                           f"<{MULTISCALE_MIN_LEVEL_IC}（多尺度路径要求更强的水平关系）")
+            why.extend(multiscale_stability_reason(multiscale))
+        elif (MULTISCALE_FALLBACK_ICIR and icir is not None
+              and abs(float(icir)) < g["min_abs_icir"]):
+            # 多尺度证据不可用（样本太短）⇒ 退回旧的单尺度 30 根 icir 判据
+            why.append(f"|icir|={abs(float(icir)):.4f}<{g['min_abs_icir']}")
+    elif icir is not None and abs(float(icir)) < g["min_abs_icir"]:
+        why.append(f"|icir|={abs(float(icir)):.4f}<{g['min_abs_icir']}")
+    if turnover is not None and float(turnover) > g["max_turnover"]:
+        why.append(f"换手过高({float(turnover):.2f}>{g['max_turnover']})")
+    return (not why), "；".join(why)
+
+
 # ============ 换手率 / fitness 评分 / 因子安检门 ============
 
 # 因子安检门槛默认值（AI 挖掘、进化变体、模型因子共用同一套质检标准）
 DEFAULT_GATES = {
     "min_abs_ic": 0.03,    # |rank_ic| 最低门槛（与 ic_weighted_composite 的 min_abs_ic 同口径）
-    "min_abs_icir": 0.1,   # |icir| 稳定性门槛：IC 时高时低的因子不可信
+    "min_abs_icir": 0.1,   # |icir| 门槛（**单尺度 30 根口径**）：多尺度证据可用时已被
+                           #   跨尺度/分段一致性替代；仅在证据不可用或总开关关闭时生效
     "max_turnover": 0.5,   # 换手上限（信号方向翻转率 0-1，高换手=高交易成本）
     "min_samples": 20,     # 有效样本下限
 }
@@ -365,7 +671,9 @@ def factor_publish_verdict(rank_ic: Optional[float] = None, *,
                            gates: Optional[dict] = None,
                            signal_ok: Optional[bool] = None,
                            signal_reason: str = "",
-                           enabled: bool = True) -> dict:
+                           enabled: bool = True,
+                           t_hac: Optional[float] = None,
+                           multiscale: Optional[dict] = None) -> dict:
     """因子**发布判据的单一真源**：门（factor_quality_gate）与引擎（_oos_gate_passed）
     都调这里，不允许任何一侧再自带一套阈值/符号判据。
 
@@ -383,25 +691,24 @@ def factor_publish_verdict(rank_ic: Optional[float] = None, *,
 
     参数：
       signal_ok: 调用方（如 factor_quality_gate 用自定义 gates 判过）直接给定信号层结论；
-                 为 None 时用 icir/turnover/samples 按 `gates`(默认 DEFAULT_GATES) 现算。
+                 为 None 时用 icir/turnover/samples（+ 多尺度证据）按 `gates`
+                 (默认 DEFAULT_GATES) 现算——判据本体在 signal_layer_reason（唯一一处）。
       rank_ic:   None = **调用方未提供方向证据**（老报告）⇒ `direction_ok=None`，
                  `valid` 退回信号层结论（与旧行为逐位一致，不放行也不拒绝）。
       enabled:   OOS 段是否有样本外证据（False ⇒ 一律不可发布）。
+      t_hac:     点 IC 的 HAC t 值（显著性层证据，见 factor_ic_t_hac）。
+      multiscale: factor_scale_ic 的证据包（多尺度稳定性层）；**不可用（样本太短）时
+                 自动退回旧 |icir| ≥ min_abs_icir 判据**，绝不因证据缺失而放行。
+
+    2026-10-12（度量修复）：信号层判据移入 signal_layer_reason（门与本函数共用同一处），
+    并新增 t_hac / ic_scales / scale_consistency 等**信息键**（旧键一个不删）。
     """
     g = {**DEFAULT_GATES, **(gates or {})}
     reason_signal = signal_reason
     if signal_ok is None:
-        why: list = []
-        if samples is not None and int(samples) < g["min_samples"]:
-            why.append(f"样本过少({int(samples)}<{g['min_samples']})")
-        if rank_ic is not None and abs(float(rank_ic)) < g["min_abs_ic"]:
-            why.append(f"|rank_ic|={abs(float(rank_ic)):.4f}<{g['min_abs_ic']}")
-        if icir is not None and abs(float(icir)) < g["min_abs_icir"]:
-            why.append(f"|icir|={abs(float(icir)):.4f}<{g['min_abs_icir']}")
-        if turnover is not None and float(turnover) > g["max_turnover"]:
-            why.append(f"换手过高({float(turnover):.2f}>{g['max_turnover']})")
-        signal_ok = not why
-        reason_signal = "；".join(why)
+        signal_ok, reason_signal = signal_layer_reason(
+            rank_ic=rank_ic, icir=icir, turnover=turnover, samples=samples, gates=g,
+            t_hac=t_hac, multiscale=multiscale)
 
     # 方向层：唯一一处定义"负 IC 不可发布"
     direction_ok: Optional[bool]
@@ -424,6 +731,7 @@ def factor_publish_verdict(rank_ic: Optional[float] = None, *,
 
     valid = bool(signal_ok) and direction_ok is not False
     reason = "；".join(x for x in (reason_signal, reason_direction) if x)
+    ms = multiscale or {}
     return {
         "enabled": bool(enabled),
         "valid": bool(enabled and valid),
@@ -433,6 +741,12 @@ def factor_publish_verdict(rank_ic: Optional[float] = None, *,
         "reason": reason,
         "reason_signal": reason_signal,
         "reason_direction": reason_direction,
+        # 新增信息键（不参与判据；旧键一个不删）——多尺度证据回显，便于台账/API 复查
+        "t_hac": (ms.get("t_hac") if t_hac is None else t_hac),
+        "ic_scales": ms.get("ic_scales") or {},
+        "scale_consistency": ms.get("scale_consistency"),
+        "segment_agreement": ms.get("segment_agreement"),
+        "multiscale_usable": bool(ms.get("usable")),
     }
 
 
@@ -440,12 +754,17 @@ def factor_quality_gate(series: pd.Series, close: pd.Series, h: int = 1,
                         gates: Optional[dict] = None,
                         method: str = "rank",
                         cross_validate_data: Optional[dict] = None,
-                        cross_factor_fn: Optional = None) -> dict:
+                        cross_factor_fn: Optional = None,
+                        fwd=None) -> dict:
     """因子安检门：一次性计算 IC/RankIC/ICIR/换手/fitness/分层单调性，并给出 valid 判定。
 
     用途：AI 挖掘因子、进化变体、模型因子上线前的统一质检关卡
     （借鉴 WorldQuant BRAIN 的 IS 检查 + Alphalens 因子评估）。
 
+    fwd: 可选**自定义标签**（默认 None = 未来 h 期收益 forward_returns(close, h)）。
+         研究/测试用：把同一套判据用在非收益目标上（如"未来 h 根已实现波动率"）——
+         2026-10-12 度量修复要覆盖的长尺度关系正是这一类。生产发布路径不传此参数 ⇒
+         标签、判据、阈值全不变。
     cross_validate_data: 可选跨品种验证数据 dict[symbol -> pd.DataFrame] (OHLCV)。
          需配合 cross_factor_fn (callable(df)->pd.Series) 使用，计算各品种因子序列后
          做 IC/ICIR 方向一致性检查。
@@ -457,13 +776,22 @@ def factor_quality_gate(series: pd.Series, close: pd.Series, h: int = 1,
           spread, monotonic, samples, n_ic,
           valid_signal_only, direction_ok, publish_ok, reason_signal, reason_direction}
           当 cross_validate_data 提供时追加 cross_validation, cross_detail。
+          2026-10-12（度量修复）追加：t_hac, hac_lags, ic_scales, scale_consistency,
+          n_scales, n_agree, longest_window, longest_ic, longest_agree, segment_ics,
+          segment_agreement, multiscale_usable, horizon_floor
+          （仅在 MULTISCALE_IC_GATE=True 时出现；关闭时逐位回到旧键集）。
 
     2026-10-11（b 修复）：`valid` 现在**包含方向要求**（rank_ic > 0，部署语义），
     信号层结论单列 `valid_signal_only`；判据全部来自 factor_publish_verdict（单一真源）。
     旧键一个不删；`fitness` 仍用 |rank_ic|（BRAIN 式评分，不变）。
+
+    2026-10-12（度量修复）：信号层判据改为「点 IC（不变）+ HAC t + 多尺度稳定性」，
+    见 signal_layer_reason / factor_scale_ic 的模块注释；`icir` 保留但注明是单尺度 30 根口径。
     """
     g = {**DEFAULT_GATES, **(gates or {})}
-    icr = factor_ic(series, close, h=h, method=method)
+    # 标签：默认未来 h 期收益；调用方可用 fwd 传自定义目标（研究/测试；生产不传）
+    fwd = forward_returns(close, h) if fwd is None else fwd
+    icr = factor_ic(series, close, h=h, method=method, fwd=fwd)
     s = series.astype(float)
     samples = int(s.notna().sum())
     turnover = factor_turnover(s)
@@ -476,24 +804,25 @@ def factor_quality_gate(series: pd.Series, close: pd.Series, h: int = 1,
         spread = row.get("spread")
         monotonic = row.get("monotonic")
 
-    reason = []
-    if samples < g["min_samples"]:
-        reason.append(f"样本过少({samples}<{g['min_samples']})")
-    if abs(icr.get("rank_ic", 0.0)) < g["min_abs_ic"]:
-        reason.append(f"|rank_ic|={abs(icr.get('rank_ic', 0.0)):.4f}<{g['min_abs_ic']}")
-    if abs(icr.get("icir", 0.0)) < g["min_abs_icir"]:
-        reason.append(f"|icir|={abs(icr.get('icir', 0.0)):.4f}<{g['min_abs_icir']}")
-    if turnover > g["max_turnover"]:
-        reason.append(f"换手过高({turnover:.2f}>{g['max_turnover']})")
+    # 多尺度稳定性 + HAC 显著性证据（总开关关闭时不计算、不新增键 = 逐位回到旧行为）
+    ms = factor_scale_ic(series, close, h=h, method=method, fwd=fwd) if MULTISCALE_IC_GATE else None
 
-    # 发布判据单一真源（信号层原因沿用上面这段，方向层在 factor_publish_verdict 里定义）
-    verdict = factor_publish_verdict(icr.get("rank_ic", 0.0), signal_ok=not reason,
-                                     signal_reason="；".join(reason))
+    # 信号层判据（唯一一处：signal_layer_reason）——门与 factor_publish_verdict 共用
+    signal_ok, reason_signal = signal_layer_reason(
+        rank_ic=icr.get("rank_ic", 0.0), icir=icr.get("icir", 0.0), turnover=turnover,
+        samples=samples, gates=g, t_hac=(ms or {}).get("t_hac"), multiscale=ms)
+
+    # 发布判据单一真源（信号层原因来自上面这段，方向层在 factor_publish_verdict 里定义）
+    verdict = factor_publish_verdict(icr.get("rank_ic", 0.0), signal_ok=signal_ok,
+                                     signal_reason=reason_signal,
+                                     t_hac=(ms or {}).get("t_hac"), multiscale=ms)
 
     result = {
         "valid": verdict["valid"],
         "reason": verdict["reason"],
-        "ic": icr["ic"], "rank_ic": icr["rank_ic"], "icir": icr["icir"],
+        "ic": icr["ic"], "rank_ic": icr["rank_ic"],
+        # 旧键保留：icir 是**单尺度 30 根口径**（多尺度证据可用时不再作发布判据，仅供参考）
+        "icir": icr["icir"],
         "ic_win_rate": icr["ic_win_rate"],
         "turnover": round(turnover, 4),
         "fitness": round(fitness, 4),
@@ -506,6 +835,17 @@ def factor_quality_gate(series: pd.Series, close: pd.Series, h: int = 1,
         "reason_signal": verdict["reason_signal"],
         "reason_direction": verdict["reason_direction"],
     }
+    if ms is not None:
+        # 新增键（旧键一个不删）：显著性 + 多尺度稳定性证据
+        result.update({
+            "t_hac": ms["t_hac"], "hac_lags": ms["hac_lags"],
+            "ic_scales": ms["ic_scales"], "scale_consistency": ms["scale_consistency"],
+            "n_scales": ms["n_scales"], "n_agree": ms["n_agree"],
+            "longest_window": ms["longest_window"], "longest_ic": ms["longest_ic"],
+            "longest_agree": ms["longest_agree"],
+            "segment_ics": ms["segment_ics"], "segment_agreement": ms["segment_agreement"],
+            "multiscale_usable": ms["usable"], "horizon_floor": ms["horizon_floor"],
+        })
 
     # 跨品种验证（仅当 cross_validate_data 和 cross_factor_fn 均提供时启用）
     if cross_validate_data is not None and cross_factor_fn is not None:

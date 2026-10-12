@@ -214,8 +214,13 @@ def test_rolling_distribution_grows_and_counts_flips(tmp_path):
     assert (w["sign_positive"], w["sign_negative"]) == (3, 2)
     assert w["sign_consistency"] == 3 / 5
     assert w["flips"] == 2 and w["flip_rate"] == 0.5
-    # ok 轮占比按 publish_ok 计：历史 2 轮 + 本轮（合成行情 icir=0 ⇒ 门不过）
-    assert w["ok_ratio"] == pytest.approx(2 / 5)
+    # ok 轮占比按 publish_ok 计：历史 2 轮 + **本轮**。
+    # 2026-10-12 度量修复（factors/analysis.py::MULTISCALE_IC_GATE）后本轮判**过门**（3/5）：
+    # 本合成夹具是强方向性信号（OOS 段 rank_ic=+0.789 / n=150），旧门判"不过"**只因**
+    # `icir` 恒为 0 —— `factor_ic` 的 icir 需要 >5 个非重叠 30 根窗（n ≥ 180），150 根时
+    # 结构性不可达（与信号质量无关，见 scripts/exp/ab_gate_reachability.py）。新判据改用
+    # 点 IC + HAC t + 多尺度稳定性，不再有这个结构性误杀。
+    assert w["ok_ratio"] == pytest.approx(3 / 5)
     assert roll["select"][1]["window"] == 50 and roll["select"][1]["n"] == 5
     # 选择外（B2）序列同样给出
     assert roll["report"][0]["n"] == 5
