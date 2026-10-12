@@ -163,6 +163,9 @@ class Settings(BaseSettings):
     # 网络代理（用于访问 OKX / Bitget / Bybit 等受限交易所）
     # 留空则自动探测本机常见 Clash/V2Ray 端口；也可显式指定如 http://127.0.0.1:7890
     proxy_url: str = ""
+    # 2026-10 持久化修复：订阅地址也保存——此前只存 proxy_url，重启后
+    # 无法刷新节点列表，用户必须重新粘贴订阅链接。
+    proxy_sub_url: str = ""
     # 默认
     default_exchange: str = "binance"
     default_symbol: str = "BTC/USDT"
@@ -583,6 +586,11 @@ def _load_proxy_override() -> None:
             settings.proxy_url = v
             settings.reset_proxy_cache()
             log.info("[settings] 已恢复网页端代理覆盖: %s", v)
+        # 2026-10 持久化修复：订阅地址一并恢复（此前只存 proxy_url ⇒ 重启后无法刷新节点）
+        sub = str(d.get("proxy_sub_url") or "").strip()
+        if sub:
+            settings.proxy_sub_url = sub
+            log.info("[settings] 已恢复订阅地址（可直接刷新节点，无需重新粘贴）")
     except Exception as e:  # noqa: BLE001
         log.warning("[settings] 代理覆盖加载失败: %s", e)
 

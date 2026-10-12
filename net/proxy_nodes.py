@@ -375,6 +375,16 @@ def probe_node(url: str, timeout: float = 0.4) -> tuple[bool, Optional[float]]:
         return False, None
 
 
+_INFO_PLACEHOLDER_HINTS = ("剩余流量", "套餐到期", "到期时间", "过期时间",
+                           "官网", "订阅地址", "重置流量", "客服", "购买", "续费")
+
+
+def is_info_placeholder(node: dict) -> bool:
+    """订阅里的"信息占位项"（剩余流量/套餐到期/官网…）：不是真节点，界面不该让用户选。"""
+    name = str(node.get("name") or "")
+    return any(h in name for h in _INFO_PLACEHOLDER_HINTS)
+
+
 async def resolve_subscription(url: str, fetcher: Any = None) -> list[dict]:
     """拉取订阅 URL 内容并解析节点。
 

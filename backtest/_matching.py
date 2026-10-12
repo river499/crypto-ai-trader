@@ -289,10 +289,25 @@ def run_matching_loop(
     _fund_arr = None
     if _fund_series_raw is not None:
         try:
-            _fund_arr = ((_fund_series_raw.reindex(data.index, method="ffill")
-                          if hasattr(_fund_series_raw, "reindex")
-                          else __import__("pandas").Series(_fund_series_raw, index=data.index))
-                         .fillna(0.0).to_numpy(dtype=float))
+            _fs = _fund_series_raw
+            if hasattr(_fs, "reindex"):
+                # 2026-10 时区归一化：行情索引常为 tz-aware(UTC)，而资金费序列
+                # 由 ms 时间戳构造多为 tz-naive —— 直接 reindex 会 TypeError
+                # （Invalid comparison between dtype=datetime64[ms, UTC] and Timestamp）。
+                _sidx, _didx = getattr(_fs, "index", None), data.index
+                _s_tz = getattr(_sidx, "tz", None)
+                _d_tz = getattr(_didx, "tz", None)
+                if _sidx is not None and _s_tz is None and _d_tz is not None:
+                    _fs = _fs.copy()
+                    _fs.index = _sidx.tz_localize(_d_tz)
+                elif _sidx is not None and _s_tz is not None and _d_tz is None:
+                    _fs = _fs.copy()
+                    _fs.index = _sidx.tz_convert("UTC").tz_localize(None)
+                _fund_arr = (_fs.reindex(_didx, method="ffill").fillna(0.0)
+                             .to_numpy(dtype=float))
+            else:
+                _fund_arr = (__import__("pandas").Series(_fund_series_raw, index=data.index)
+                             .fillna(0.0).to_numpy(dtype=float))
         except Exception:  # noqa: BLE001
             _fund_arr = None
     # P1-6 换手/成本统计（_execute_fill 内部无条件累计，与 record_buy_trade 无关）

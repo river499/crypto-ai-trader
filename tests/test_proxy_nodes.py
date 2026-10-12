@@ -3,6 +3,7 @@
 用户提供订阅 URL / 节点文本（Clash YAML、socks5/http/ss 行格式）→
 解析全部节点（名称/类型/地址/端口/是否可直接用作代理 URL），供网页选择。
 """
+from pathlib import Path
 import pytest
 
 from net.proxy_nodes import (
@@ -149,3 +150,48 @@ def test_extract_server_error():
     assert extract_server_error('{"error": "sub expired"}') == "sub expired"
     assert extract_server_error("socks5://1.2.3.4:7890") == ""
 
+
+# ---------------- 2026-10 网络加速修复：占位项过滤 / 持久化 ----------------
+
+def test_info_placeholder_detection():
+    """订阅里的信息项（剩余流量/套餐到期…）不是节点，不得混入可选列表。"""
+    from net.proxy_nodes import is_info_placeholder
+    assert is_info_placeholder({"name": "剩余流量：986.41 GB"})
+    assert is_info_placeholder({"name": "套餐到期：2026-12-01"})
+    assert is_info_placeholder({"name": "官网：example.com"})
+    assert not is_info_placeholder({"name": "香港 IEPL 01"})
+    assert not is_info_placeholder({"name": "JP-Tokyo-02"})
+    assert not is_info_placeholder({})
+
+
+def test_persist_stores_subscription_and_node_without_secrets(tmp_path, monkeypatch):
+    """持久化要记住订阅地址与所选节点摘要，且**不落 auth/sni/pin 敏感字段**。"""
+    import importlib.util
+    import json
+    import sys as _sys
+    spec = importlib.util.spec_from_file_location(
+        "_proxy_api", Path(__file__).resolve().parent.parent / "web" / "api" / "proxy.py")
+    mod = importlib.util.module_from_spec(spec)
+    _sys.modules["_proxy_api"] = mod
+    spec.loader.exec_module(mod)
+    f = tmp_path / "proxy_config.json"
+    monkeypatch.setattr(mod, "OVERRIDE_FILE", f)
+    node = {"name": "HK-01", "type": "hysteria2", "server": "1.2.3.4", "port": 443,
+            "params": {"auth": "secret-token", "sni": "www.bing.com", "pinSHA256": "deadbeef"}}
+    mod._persist("socks5h://127.0.0.1:7893", sub_url="https://sub.example/x?token=abc", node=node)
+    d = json.loads(f.read_text(encoding="utf-8"))
+    assert d["proxy_url"] == "socks5h://127.0.0.1:7893"
+    assert d["proxy_sub_url"] == "https://sub.example/x?token=abc"
+    assert d["node"] == {"name": "HK-01", "type": "hysteria2", "server": "1.2.3.4", "port": 443}
+    raw = f.read_text(encoding="utf-8")
+    assert "secret-token" not in raw and "www.bing.com" not in raw and "deadbeef" not in raw
+    # 二次保存只改 proxy_url 时不得丢订阅信息
+    mod._persist("socks5h://127.0.0.1:7895")
+    d2 = json.loads(f.read_text(encoding="utf-8"))
+    assert d2["proxy_sub_url"] == "https://sub.example/x?token=abc"
+    assert d2["proxy_url"] == "socks5h://127.0.0.1:7895"
+
+
+def test_settings_has_proxy_sub_url_field():
+    from config.settings import Settings
+    assert Settings().proxy_sub_url == ""

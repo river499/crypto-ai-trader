@@ -80,3 +80,25 @@ def test_short_series_is_ffilled_then_zeroed():
 def test_config_exposes_funding_series_field():
     cfg = BacktestConfig()
     assert hasattr(cfg, "funding_series") and cfg.funding_series is None
+
+
+def test_naive_series_with_tz_aware_klines():
+    """回归：行情索引 tz-aware(UTC)、资金费序列 tz-naive 时必须能对齐（曾 TypeError）。"""
+    df = _df()
+    df.index = df.index.tz_localize("UTC")
+    idx = pd.date_range(df.index[0].tz_localize(None), df.index[-1].tz_localize(None), freq="8h")
+    naive = pd.Series(0.0001, index=idx)
+    assert naive.index.tz is None and df.index.tz is not None
+    r = _run(df, funding_series=naive)
+    assert len(r["trades"]) > 0
+    base = _run(df, funding_rate=0.0)
+    assert r["metrics"]["total_return"] < base["metrics"]["total_return"]
+
+
+def test_tz_aware_series_with_naive_klines():
+    """反向：序列 tz-aware、行情 tz-naive 也要能对齐。"""
+    df = _df()
+    idx = pd.date_range(df.index[0], df.index[-1], freq="8h", tz="UTC")
+    aware = pd.Series(0.0001, index=idx)
+    r = _run(df, funding_series=aware)
+    assert len(r["trades"]) > 0

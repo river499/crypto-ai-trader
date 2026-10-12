@@ -50,17 +50,43 @@ def _wait_listening(port: int, timeout: float | None = None) -> bool:
     return False
 
 
+_log_handles: dict = {}          # port → 打开的日志文件句柄（保持存活，避免 GC 关闭）
+
+
+def _log_tail(path: Path, lines: int = 4) -> str:
+    """返回客户端日志最后几行（失败原因诊断用）；无日志时返回空串。"""
+    try:
+        txt = path.read_text(encoding="utf-8", errors="replace").strip().splitlines()
+    except OSError:
+        return ""
+    tail = " | ".join(x.strip()[:120] for x in txt[-lines:] if x.strip())
+    return f"；客户端日志: {tail}" if tail else ""
+
+
 def _launch(bin_path: str, cfg_file: Path, scheme: str, port: int) -> tuple[bool, str, str]:
     """拉起 hysteria 客户端进程并登记（start_local_proxy / rearm 共用）。
 
     端口未就绪 = 客户端启动即退（配置不可达/证书失败/端口被占）→ **必须如实报失败**：
     曾只打 warning 仍返回 ok=True，程序重启时日志说"已恢复本地加速客户端"、实际
     hysteria 进程已死/端口无人监听，加速静默失效（2026-09-28 用户实测）。"""
+    # 2026-10 可诊断性修复：此前 stdout/stderr 丢 DEVNULL —— 失败时无从判断
+    # （节点不可达/证书失败/端口占用/QUIC 被拦全长得一样），加速页只能显示"失败"。
+    # 现写入 bin/hy2_client_<port>.log，并在失败信息里带上最后几行。
+    log_path = cfg_file.with_suffix(".log")
+    try:
+        _log_fh = open(log_path, "wb")          # noqa: SIM115 (生命周期随进程)
+    except OSError:
+        _log_fh = None
     try:
         proc = subprocess.Popen([bin_path, "client", "-c", str(cfg_file)],
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                stdout=(_log_fh or subprocess.DEVNULL),
+                                stderr=subprocess.STDOUT if _log_fh else subprocess.DEVNULL)
     except OSError as e:
+        if _log_fh:
+            _log_fh.close()
         return False, "", f"启动 hysteria 客户端失败: {e}"
+    if _log_fh:
+        _log_handles[int(port)] = _log_fh
     _procs[scheme] = proc
     _used_ports.add(int(port))
     # socks5h（远端 DNS）：本机 DNS 被污染时（实测 www.okx.com -> 169.254.0.2），
@@ -78,7 +104,8 @@ def _launch(bin_path: str, cfg_file: Path, scheme: str, port: int) -> tuple[bool
                     "证书失败？端口被占？），查看 %s 对应节点是否可用",
                     scheme, port, cfg_file.name)
         return False, url, (f"客户端未就绪：端口 {port} 在 {_READY_TIMEOUT}s 内无人监听"
-                            f"（节点不可达/证书失败/端口被占），查看 {cfg_file.name}")
+                            f"（节点不可达/证书失败/端口被占）"
+                            f"{_log_tail(cfg_file.with_suffix('.log'))}")
     log.info("[proxy-client] %s 客户端已启动: %s", scheme, url)
     return True, url, ""
 
@@ -208,6 +235,16 @@ def rearm_local_proxy() -> tuple[bool, str, str]:
             pass  # 端口无人监听 → 正常拉起
         _stop_locked()
         return _launch(bin_path, cfg_file, "hysteria2", port)
+
+
+def _close_log_handles() -> None:
+    """关闭日志句柄（进程停止时调用，避免句柄泄漏）。"""
+    for fh in list(_log_handles.values()):
+        try:
+            fh.close()
+        except Exception:  # noqa: BLE001
+            pass
+    _log_handles.clear()
 
 
 def _stop_locked() -> None:

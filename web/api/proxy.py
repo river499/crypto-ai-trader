@@ -44,11 +44,26 @@ class ProxyConfigIn(BaseModel):
     proxy_url: str = Field(default="", max_length=300)  # 空=清空（回退自动探测）
 
 
-def _persist(url: str) -> None:
-    """持久化覆盖（网页设置重启保留）。"""
+def _persist(url: str, *, sub_url: str | None = None, node: dict | None = None) -> None:
+    """持久化覆盖（网页设置重启保留）。
+
+    2026-10 修复：此前只写 `proxy_url` ⇒ 重启后节点列表无法刷新（用户必须重新粘贴
+    订阅链接）。现一并保存 `proxy_sub_url` 与所选节点摘要（**只存 name/type/server/port，
+    不落 auth/sni/pin 等敏感字段**——它们在 bin/hy2_client_<port>.json 里）。
+    """
     OVERRIDE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    OVERRIDE_FILE.write_text(json.dumps({"proxy_url": url}, ensure_ascii=False),
-                             encoding="utf-8")
+    d: dict = {}
+    if OVERRIDE_FILE.exists():
+        try:
+            d = json.loads(OVERRIDE_FILE.read_text(encoding="utf-8")) or {}
+        except Exception:  # noqa: BLE001
+            d = {}
+    d["proxy_url"] = url
+    if sub_url is not None:
+        d["proxy_sub_url"] = sub_url
+    if node:
+        d["node"] = {k: node.get(k) for k in ("name", "type", "server", "port")}
+    OVERRIDE_FILE.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
 
 
 @router.get("")
@@ -66,6 +81,7 @@ async def get_proxy() -> dict:
             resolved = ""
     return {
         "proxy_url": proxy_url,
+        "proxy_sub_url": (settings.proxy_sub_url or "").strip(),
         "resolved_proxy": resolved,
         "unreachable": bool(proxy_url and not resolved),
         "auto_detected": not bool(proxy_url),
@@ -151,9 +167,24 @@ async def scan_proxy_nodes(body: ProxyNodesIn) -> dict:
                     "error": f"订阅服务器返回错误：{server_err}——订阅链接 token 可能无效/过期，请到机场面板重新复制订阅链接"}
         return {"ok": True, "nodes": [], "count": 0,
                 "error": "未解析到节点：请确认是 Clash YAML / 每行 socks5:// http:// ss:// 格式；若订阅内容为 base64 编码，请先解码后粘贴"}
+    # 2026-10 修复：订阅里的"剩余流量/套餐到期/官网…"是**信息项不是节点**，
+    # 之前混在节点列表里让用户可选（选中必然失败）。现拆成 info_entries。
+    from net.proxy_client import find_hysteria_bin
+    from net.proxy_nodes import is_info_placeholder
+    info_entries = [n for n in nodes if is_info_placeholder(n)]
+    nodes = [n for n in nodes if not is_info_placeholder(n)]
+    _has_client = bool(find_hysteria_bin())
     for n in nodes:
         n["reachable"], n["delay_ms"] = probe_node(n.get("url", ""))
-    return {"ok": True, "nodes": nodes, "count": len(nodes)}
+        # supported=False 表示"不能直接当 http/socks5 用"，但 hysteria2 可由内置客户端拉起
+        n["client_supported"] = bool(
+            str(n.get("type", "")).lower() in ("hysteria2", "hysteria") and _has_client)
+    if low.startswith(("http://", "https://")):
+        # 记住订阅地址：下次可直接"刷新节点"，无需重新粘贴
+        settings.proxy_sub_url = src
+        _persist(settings.proxy_url or "", sub_url=src)
+    return {"ok": True, "nodes": nodes, "count": len(nodes),
+            "info_entries": info_entries, "hysteria_installed": _has_client}
 
 
 class ProxySelectIn(BaseModel):
@@ -180,7 +211,7 @@ async def select_proxy_node(body: ProxySelectIn) -> dict:
         return {"ok": False, "error": v_reason}
     settings.proxy_url = url
     settings.reset_proxy_cache()
-    _persist(url)
+    _persist(url, node=node)
     # 同 set_proxy：reset 后的重新探测是阻塞 socket，放线程池
     resolved = await asyncio.to_thread(lambda: settings.resolved_proxy or "")
     return {"ok": True, "proxy_url": url,
