@@ -261,22 +261,34 @@ def test_ledger_write_failure_does_not_interrupt_training(tmp_path, monkeypatch)
 
 
 def test_tests_never_write_production_ledger(tmp_path):
-    """不传台账路径（pytest 进程）⇒ 生产 data/logs/trials.jsonl 一字不动。"""
-    before = None
-    if PROD_LEDGER.exists():
-        before = (PROD_LEDGER.stat().st_size, PROD_LEDGER.stat().st_mtime_ns,
-                  PROD_LEDGER.read_bytes())
+    """不传台账路径（pytest 进程）⇒ 生产 data/logs/trials.jsonl 里**不会出现本测试的记录**。
+
+    2026-10 加固：生产应用此时正在**并发**写这份台账（每个训练轮追加一行），所以不能再用
+    "整文件字节不变"判定（会被正常的生产写入打成假失败）。改为：
+      ① 运行前已有的行**逐字不变**（测试绝不改写/删除既有记录）；
+      ② 新增的行里**不得**出现本测试的指纹（timeframe="4h" + round_no=11 + 本测试用的标）；
+      ③ 台账在 pytest 进程内根本没被启用（enabled=False / path=None）。
+    """
+    def _lines():
+        if not PROD_LEDGER.exists():
+            return []
+        return [ln for ln in PROD_LEDGER.read_text(encoding="utf-8").splitlines()
+                if ln.strip()]
+
+    before = _lines()
     df, mat, _ics = _directional_fixture(n=600)
     res = train_factor_miner(df, mat=mat, cfg=_cfg(None))
     assert res["meta"]["trials_ledger"]["enabled"] is False
     assert res["meta"]["trials_ledger"]["path"] is None
     assert res["meta"]["distribution"]["source"]["enabled"] is False
     assert "台账未启用" in res["meta"]["distribution"]["source"]["reason"]
-    after = None
-    if PROD_LEDGER.exists():
-        after = (PROD_LEDGER.stat().st_size, PROD_LEDGER.stat().st_mtime_ns,
-                 PROD_LEDGER.read_bytes())
-    assert before == after, "测试绝不允许写生产台账"
+    after = _lines()
+    assert after[:len(before)] == before, "测试不得改写生产台账的既有行"
+    new_rows = [json.loads(ln) for ln in after[len(before):]]
+    ours = [r for r in new_rows
+            if r.get("timeframe") == "4h" and r.get("round_no") == 11
+            and r.get("symbol") == "BTC/USDT" and r.get("stage") == "episode"]
+    assert not ours, f"pytest 绝不允许写生产台账，却出现了本测试的记录: {ours[:1]}"
     # 轮内分布仍可用（唯一不依赖台账的部分）
     assert res["meta"]["distribution"]["round"]["n"] == 4
     assert res["meta"]["distribution"]["rolling"]["rounds"] == 0

@@ -59,6 +59,11 @@ v1 只记 `factors`，权重缺失 ⇒ PBO/DSR 体检只能用**等权约定**�
 给出"多少轮可精确复现"，`rolling_report()["weights"]` 一并带出，`format_distribution`
 的日志行末尾会写 `权重复现 x/y 轮`。`schema` 字段按记录写入（v1 行是 1、v2 行是 2）。
 
+**代码身份**：`code_version` = git HEAD 短 sha；`code_fingerprint` = 台账口径相关源文件
+（`factor_miner.py`+`trials_ledger.py`）内容的 crc32。两者并存的原因（生产实测）：
+未提交的工作区改动也会报成 HEAD 的 sha（当时 schema=2 与 schema=1 的行都写着同一个
+sha，代码却不是同一份）⇒ 要"任取一条记录追到当时的代码"，必须看指纹。
+
 **复现"这一轮的分数"所需的一切都在 v2 记录里**：`factors` + `weights` + 轮级 `context`
 （窗口首尾 ms、段位边界 n_train/n_sel/n_val、h/ic_window/口径开关/合成式/决策时点）。
 最小复现路径（只看台账 + K 线库，不需要模型权重文件）::
@@ -92,6 +97,7 @@ import os
 import sys
 import threading
 import time
+import zlib
 from pathlib import Path
 from typing import Any, Iterable, Optional, Sequence
 
@@ -182,6 +188,36 @@ def code_version() -> str:
         return ""
 
 
+# 台账口径相关源文件（内容指纹用）——与 code_version（git HEAD）互补，见 code_fingerprint
+_FINGERPRINT_FILES = ("factor_miner.py", "trials_ledger.py")
+_FP_CACHE: Optional[str] = None
+
+
+def code_fingerprint() -> str:
+    """台账口径相关源文件内容的 crc32（8 位十六进制，取不到为空串）。
+
+    **为什么需要它（2026-10 实测于生产台账）**：`code_version()` 读的是 `.git/HEAD`，
+    而**未提交的工作区改动**同样报成 HEAD 的 sha——生产台账里 schema=2 的新行与 schema=1
+    的旧行都写着 `d71d63013bbc`，但产生它们的代码并不是同一份 ⇒"任取一条记录能追到当时
+    的代码"这个承诺在未提交状态下是假的。指纹按**文件内容**算，未提交也能区分。
+    首次调用后缓存：进程内代码不再变，缓存反而更贴近"实际加载进内存的那份代码"。
+    """
+    global _FP_CACHE
+    if _FP_CACHE is not None:
+        return _FP_CACHE
+    h = 0
+    try:
+        for name in _FINGERPRINT_FILES:
+            try:
+                h = zlib.crc32((_REPO_ROOT / "drl" / name).read_bytes(), h)
+            except OSError:
+                continue
+    except Exception:  # noqa: BLE001  指纹拿不到不是错误（只影响可追溯性）
+        h = 0
+    _FP_CACHE = f"{h & 0xFFFFFFFF:08x}" if h else ""
+    return _FP_CACHE
+
+
 def _jsonable(value: Any) -> Any:
     """把任意值转成 JSON 可表示的形式（numpy 标量/数组、Path、NaN/Inf → None）。
 
@@ -249,6 +285,7 @@ class TrialLedger:
         self._warned = False
         self._lock = threading.Lock()
         self._version = code_version()
+        self._fingerprint = code_fingerprint()
 
     # ---------- 上下文 ----------
     def set_context(self, **kw) -> None:
@@ -262,7 +299,8 @@ class TrialLedger:
     # ---------- 写 ----------
     def build_record(self, stage: str, candidate_id: Any = None, **fields) -> dict:
         """组装一条完整记录：必填字段齐全 + 上下文字段 + 调用方字段（不丢键）。"""
-        row: dict[str, Any] = {"schema": LEDGER_SCHEMA, "code_version": self._version}
+        row: dict[str, Any] = {"schema": LEDGER_SCHEMA, "code_version": self._version,
+                               "code_fingerprint": self._fingerprint}
         row.update({k: None for k in REQUIRED_FIELDS})
         row.update({
             "ts": time.time(),
@@ -297,7 +335,13 @@ class TrialLedger:
             with self._lock:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
                 size = self.path.stat().st_size if self.path.exists() else 0
-                if size > 0 and size + len(payload.encode("utf-8")) > self.max_bytes:
+                plen = len(payload.encode("utf-8"))
+                # 轮转条件里带 `size > plen`：只有"当前文件比一条记录还大"时轮转才真的
+                # 腾出空间。max_bytes 若被配成小于单条记录，旧式无条件轮转会对每次写入都
+                # 轮转一次（一堆单行备份被 keep 上限裁掉 = 静默丢记录）；这条守卫让它退化
+                # 成"攒两条再轮转"，不丢最近数据。生产 max_bytes=32MB vs 单条 ~1KB，
+                # 该分支永不触发（仅为配置错误兜底）。
+                if size > plen and size + plen > self.max_bytes:
                     self._rotate_locked()
                 self._append_payload(payload)
             self.written += 1
@@ -342,6 +386,8 @@ class TrialLedger:
                 "written": int(self.written),
                 "failures": int(self.failures),
                 "max_bytes": int(self.max_bytes), "keep": int(self.keep),
+                "code_version": self._version,
+                "code_fingerprint": self._fingerprint,
                 "env_var": LEDGER_ENV_VAR}
 
 

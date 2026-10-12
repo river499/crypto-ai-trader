@@ -116,12 +116,16 @@ def test_unique_key_round_candidate_stage(tmp_path):
 
 
 def test_rotation_creates_new_file_and_keeps_old(tmp_path):
-    """按大小轮转：超限即新文件，旧文件保留、份数受 keep 约束。"""
+    """按大小轮转：超限即新文件，旧文件保留、份数受 keep 约束。
+
+    上限 1500B ≈ 3 条记录（单条约 0.4KB：20+ 个必填字段）；上限必须显著大于单条记录，
+    否则轮转语义退化为"攒两条再轮转"（见 record() 里的 `size > plen` 守卫）。
+    """
     p = tmp_path / "trials.jsonl"
-    led = tl.default_ledger(p, round_no=1, max_bytes=400, keep=2)
+    led = tl.default_ledger(p, round_no=1, max_bytes=1500, keep=2)
     for i in range(30):
         assert led.record("episode", candidate_id=f"ep{i}", select_score=float(i))
-    assert p.exists() and p.stat().st_size <= 400
+    assert p.exists() and p.stat().st_size <= 1500
     assert Path(f"{p}.1").exists(), "轮转后必须保留旧文件"
     assert Path(f"{p}.2").exists()
     assert not Path(f"{p}.3").exists(), "保留份数不得超过 keep"
@@ -131,6 +135,18 @@ def test_rotation_creates_new_file_and_keeps_old(tmp_path):
     # 轮转过的台账整体仍可读（当前 + 备份）
     cur = tl.read_records(p)
     assert len(cur) + len(old) >= 1
+
+
+def test_rotation_does_not_thrash_when_limit_below_one_record(tmp_path):
+    """退化配置（max_bytes < 单条记录）不得"每次写入都轮转"⇒ 不丢最近记录。"""
+    p = tmp_path / "trials.jsonl"
+    led = tl.default_ledger(p, round_no=1, max_bytes=100, keep=2)
+    for i in range(6):
+        led.record("episode", candidate_id=f"ep{i}", select_score=float(i))
+    # 最近两条必须还在（当前文件 + .1），而不是每条都被轮转裁掉
+    seen = {r["candidate_id"] for r in tl.read_records(p)} | {
+        r["candidate_id"] for r in tl.read_records(Path(f"{p}.1"))}
+    assert {"ep4", "ep5"} <= seen, seen
 
 
 def test_write_failure_is_swallowed_and_counted(tmp_path, monkeypatch):
@@ -385,6 +401,29 @@ def test_code_version_is_short_hex_or_empty():
     v = tl.code_version()
     assert isinstance(v, str) and len(v) <= 12
     assert v == "" or all(c in "0123456789abcdef" for c in v)
+
+
+def test_code_fingerprint_pins_source_content(tmp_path):
+    """代码指纹 = 台账口径源文件内容的 crc32（独立复算验证）——未提交改动也能区分。
+
+    背景：`code_version`（git HEAD）在未提交工作区下会**说谎**（生产台账实测：schema=2
+    的新行与 schema=1 的旧行写着同一个 HEAD sha，代码却不是同一份）。
+    """
+    import zlib
+    root = Path(tl.__file__).resolve().parent
+    h = 0
+    for name in ("factor_miner.py", "trials_ledger.py"):
+        h = zlib.crc32((root / name).read_bytes(), h)
+    fp = tl.code_fingerprint()
+    assert fp == f"{h & 0xFFFFFFFF:08x}", "指纹定义必须与独立复算一致"
+    assert tl.code_fingerprint() == fp, "同进程内必须稳定（缓存）"
+    p = tmp_path / "trials.jsonl"
+    tl.default_ledger(p, round_no=1).record("episode", candidate_id="ep1",
+                                            factors=["a"], weights={"a": 1.0})
+    rec = tl.read_records(p)[0]
+    assert rec["code_fingerprint"] == fp
+    assert rec["code_version"] == tl.code_version()
+    assert tl.default_ledger(p).info()["code_fingerprint"] == fp
 
 
 @pytest.mark.parametrize("bad", [None, "", 0])

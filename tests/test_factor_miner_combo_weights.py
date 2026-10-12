@@ -127,3 +127,13 @@ def test_incumbent_path_also_produces_weights(tmp_path):
     assert sel[0]["factors"] == list(res["selected_factors"])
     assert list(sel[0]["weights"]) == list(res["selected_factors"])
     assert tl.weights_status(sel[0])[0] == tl.WEIGHTS_OK
+    # v2 补全：本分支的曲线数字来自**锚点复评**（另一个决策时点）⇒ 锚点侧的
+    # factors/weights/decision_t 也必须落盘，否则这一轮只有 deployed_* 可复现
+    assert sel[0]["incumbent_factors"] and sel[0]["incumbent_weights"]
+    assert list(sel[0]["incumbent_weights"]) == list(sel[0]["incumbent_factors"])
+    assert isinstance(sel[0]["incumbent_decision_t"], int)
+    assert tl.weights_status({**sel[0], "factors": sel[0]["incumbent_factors"],
+                              "weights": sel[0]["incumbent_weights"]})[0] == tl.WEIGHTS_OK
+    # 锚点复评与最终部署是**两次不同决策**：时点/权重允许不同，但都必须是合法配方
+    assert set(sel[0]["incumbent_factors"]) == set(sel[0]["factors"]), (
+        "同一份锚点模型在两次 greedy 上应选出同一批因子（时点不同、IC 权重可不同）")

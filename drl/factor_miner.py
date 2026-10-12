@@ -676,6 +676,16 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
     if incumbent_kept:
         # 边际门未过 ⇒ 部署的是**在训锚点**配方：选中行记 incumbent（挑战者那行的
         # decision 保持 not_chosen，正是事实）。
+        # v2 补全：本分支的 `select_score`/`report_score` 来自**锚点复评**
+        # （incumbent_eval，在它自己的决策时点），与部署配方的 decision_t 不是同一个
+        # 时点 ⇒ 只有把锚点复评的 factors/weights/decision_t 一并记下，这一轮的曲线
+        # 数字才同样可逐位复现（否则只有 deployed_* 可复现）。
+        _inc = {}
+        if incumbent_eval is not None:
+            _inc = {"incumbent_factors": [str(x) for x in incumbent_eval["selected"]],
+                    "incumbent_weights": {str(k): float(v)
+                                          for k, v in incumbent_eval["weights"].items()},
+                    "incumbent_decision_t": int(incumbent_eval["t"])}
         ledger.record("select", candidate_id="incumbent", decision="chosen",
                       incumbent_episode=int(best_episode),
                       challenger_score=round(float(best_metric), 6),
@@ -683,7 +693,7 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
                                        else round(float(margin_required), 6)),
                       margin_actual=(None if not np.isfinite(margin_actual)
                                      else round(float(margin_actual), 6)),
-                      **_common)
+                      **_inc, **_common)
     else:
         ledger.record("select", candidate_id=f"ep{best_episode}", decision="chosen",
                       margin_passed=bool(margin_passed),
