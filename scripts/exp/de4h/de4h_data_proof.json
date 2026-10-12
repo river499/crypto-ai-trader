@@ -1,0 +1,252 @@
+{
+  "symbol": "BTC/USDT",
+  "canon_end": "2026-10-11 20:00",
+  "sources": {
+    "resampled_15m": {
+      "bars": 20041,
+      "start": "2017-08-17 04:00:00+00:00",
+      "end": "2026-10-11 20:00:00+00:00",
+      "src_15m_bars": 320367,
+      "aligned_15m_bars": 320352,
+      "bars_x16_eq_15m": false,
+      "uniform_4h": false,
+      "n_gaps": 8,
+      "close_sha1": "eb66955b89a9f2e8"
+    },
+    "native_4h": {
+      "bars": 20041,
+      "start": "2017-08-17 04:00:00+00:00",
+      "end": "2026-10-11 20:00:00+00:00",
+      "uniform_4h": false,
+      "n_gaps": 8,
+      "close_sha1": "eb66955b89a9f2e8"
+    }
+  },
+  "resample_selfcheck": {
+    "bucket_bar_counts": {
+      "n_buckets": 20042,
+      "full_16": 19991,
+      "partial": 51,
+      "missing_bars_total": 320
+    },
+    "first_bucket_full": true,
+    "sampled": [
+      {
+        "ts": "2017-08-17 04:00:00+00:00",
+        "same": true,
+        "bucket_bars": 16
+      },
+      {
+        "ts": "2018-10-10 08:00:00+00:00",
+        "same": true,
+        "bucket_bars": 16
+      },
+      {
+        "ts": "2019-12-02 16:00:00+00:00",
+        "same": true,
+        "bucket_bars": 16
+      },
+      {
+        "ts": "2021-01-23 08:00:00+00:00",
+        "same": true,
+        "bucket_bars": 16
+      },
+      {
+        "ts": "2022-03-16 20:00:00+00:00",
+        "same": true,
+        "bucket_bars": 16
+      },
+      {
+        "ts": "2023-05-08 08:00:00+00:00",
+        "same": true,
+        "bucket_bars": 16
+      },
+      {
+        "ts": "2024-06-28 20:00:00+00:00",
+        "same": true,
+        "bucket_bars": 16
+      },
+      {
+        "ts": "2025-08-20 08:00:00+00:00",
+        "same": true,
+        "bucket_bars": 16
+      }
+    ],
+    "note": "15m 源有缺口 ⇒ 行数精确倍数/等距 不成立；见 bucket_bar_counts",
+    "sampled_buckets_ohlcv_exact": true
+  },
+  "native_crosscheck": {
+    "common_bars": 20041,
+    "ohlc_mismatch_buckets": 1,
+    "ohlc_match_ratio": 0.99995,
+    "max_abs_diff": {
+      "open": 0.00999999999839929,
+      "high": 0.0,
+      "low": 0.0,
+      "close": 0.0,
+      "volume": 388.97602000000006
+    },
+    "mismatch_ts": [
+      "2023-03-24 12:00:00+00:00"
+    ],
+    "conclusion": "重采样管线正确；不一致桶 = 15m 源缺口桶 + 未完成末桶"
+  },
+  "frames_native_4h": {
+    "ctl": {
+      "bars": 811,
+      "start": "2026-05-29 20:00:00+00:00",
+      "end": "2026-10-11 20:00:00+00:00",
+      "span_days": 135.0,
+      "gaps": 0,
+      "legacy_n_train": 486,
+      "legacy_n_val": 648,
+      "usable": true,
+      "close_sha1": "ad034f07a5624410"
+    },
+    "long": {
+      "bars": 1658,
+      "start": "2026-01-08 16:00:00+00:00",
+      "end": "2026-10-11 20:00:00+00:00",
+      "span_days": 276.2,
+      "gaps": 0,
+      "legacy_n_train": 994,
+      "legacy_n_val": 1326,
+      "usable": true,
+      "close_sha1": "a2a6edc7679be6a9"
+    },
+    "era1": {
+      "bars": 5186,
+      "start": "2017-08-17 04:00:00+00:00",
+      "end": "2019-12-31 20:00:00+00:00",
+      "span_days": 866.7,
+      "gaps": 7,
+      "legacy_n_train": 3111,
+      "legacy_n_val": 4148,
+      "usable": true,
+      "close_sha1": "bfa6b5cf2f884e79"
+    },
+    "era2": {
+      "bars": 5471,
+      "start": "2020-01-01 00:00:00+00:00",
+      "end": "2022-06-30 20:00:00+00:00",
+      "span_days": 911.8,
+      "gaps": 1,
+      "legacy_n_train": 3282,
+      "legacy_n_val": 4376,
+      "usable": true,
+      "close_sha1": "574e8646c45a8fe6"
+    },
+    "era3": {
+      "bars": 5490,
+      "start": "2022-07-01 00:00:00+00:00",
+      "end": "2024-12-31 20:00:00+00:00",
+      "span_days": 914.8,
+      "gaps": 0,
+      "legacy_n_train": 3294,
+      "legacy_n_val": 4392,
+      "usable": true,
+      "close_sha1": "e792b637c551a497"
+    },
+    "era4": {
+      "bars": 3894,
+      "start": "2025-01-01 00:00:00+00:00",
+      "end": "2026-10-11 20:00:00+00:00",
+      "span_days": 648.8,
+      "gaps": 0,
+      "legacy_n_train": 2336,
+      "legacy_n_val": 3115,
+      "usable": true,
+      "close_sha1": "5523db71c60f7d29"
+    },
+    "full": {
+      "bars": 20041,
+      "start": "2017-08-17 04:00:00+00:00",
+      "end": "2026-10-11 20:00:00+00:00",
+      "span_days": 3342.7,
+      "gaps": 8,
+      "legacy_n_train": 12024,
+      "legacy_n_val": 16032,
+      "usable": true,
+      "close_sha1": "eb66955b89a9f2e8"
+    }
+  },
+  "frames_resampled_15m": {
+    "ctl": {
+      "bars": 811,
+      "start": "2026-05-29 20:00:00+00:00",
+      "end": "2026-10-11 20:00:00+00:00",
+      "span_days": 135.0,
+      "gaps": 0,
+      "legacy_n_train": 486,
+      "legacy_n_val": 648,
+      "usable": true,
+      "close_sha1": "ad034f07a5624410"
+    },
+    "long": {
+      "bars": 1658,
+      "start": "2026-01-08 16:00:00+00:00",
+      "end": "2026-10-11 20:00:00+00:00",
+      "span_days": 276.2,
+      "gaps": 0,
+      "legacy_n_train": 994,
+      "legacy_n_val": 1326,
+      "usable": true,
+      "close_sha1": "a2a6edc7679be6a9"
+    },
+    "era1": {
+      "bars": 5186,
+      "start": "2017-08-17 04:00:00+00:00",
+      "end": "2019-12-31 20:00:00+00:00",
+      "span_days": 866.7,
+      "gaps": 7,
+      "legacy_n_train": 3111,
+      "legacy_n_val": 4148,
+      "usable": true,
+      "close_sha1": "bfa6b5cf2f884e79"
+    },
+    "era2": {
+      "bars": 5471,
+      "start": "2020-01-01 00:00:00+00:00",
+      "end": "2022-06-30 20:00:00+00:00",
+      "span_days": 911.8,
+      "gaps": 1,
+      "legacy_n_train": 3282,
+      "legacy_n_val": 4376,
+      "usable": true,
+      "close_sha1": "574e8646c45a8fe6"
+    },
+    "era3": {
+      "bars": 5490,
+      "start": "2022-07-01 00:00:00+00:00",
+      "end": "2024-12-31 20:00:00+00:00",
+      "span_days": 914.8,
+      "gaps": 0,
+      "legacy_n_train": 3294,
+      "legacy_n_val": 4392,
+      "usable": true,
+      "close_sha1": "e792b637c551a497"
+    },
+    "era4": {
+      "bars": 3894,
+      "start": "2025-01-01 00:00:00+00:00",
+      "end": "2026-10-11 20:00:00+00:00",
+      "span_days": 648.8,
+      "gaps": 0,
+      "legacy_n_train": 2336,
+      "legacy_n_val": 3115,
+      "usable": true,
+      "close_sha1": "5523db71c60f7d29"
+    },
+    "full": {
+      "bars": 20041,
+      "start": "2017-08-17 04:00:00+00:00",
+      "end": "2026-10-11 20:00:00+00:00",
+      "span_days": 3342.7,
+      "gaps": 8,
+      "legacy_n_train": 12024,
+      "legacy_n_val": 16032,
+      "usable": true,
+      "close_sha1": "eb66955b89a9f2e8"
+    }
+  }
+}
