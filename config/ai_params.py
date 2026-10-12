@@ -53,7 +53,7 @@ EDITABLE_KEYS: frozenset[str] = frozenset({
 
 # short: (组, 中文标签, 可热改(历史标记, 见 EDITABLE_KEYS), 一句话说明)
 _TABLE: dict[str, tuple[str, str, bool, str]] = {
-    # ---- 因子挖掘（8：6 可改 + 2 内部）----
+    # ---- 因子挖掘（10：6 可改 + 4 内部）----
     "factor_episodes": ("factor", "每轮训练轮数", True, "每轮进化的训练回合数，越大越稳越慢"),
     "factor_interval": ("factor", "训练间隔(秒)", True, "因子挖掘循环的间隔秒数"),
     "factor_train_time_budget": ("factor", "单轮训练预算(秒)", True, "单轮训练 CPU 时间上限，超时提前收尾"),
@@ -62,6 +62,12 @@ _TABLE: dict[str, tuple[str, str, bool, str]] = {
     "factor_net_fitness_scale": ("factor", "净收益缩放", True, "net 口径的 fitness 缩放系数"),
     "factor_reset_after_rejects": ("factor", "连续被拒重置阈值", False, "连续 N 轮被拒后从零重训（0=关）"),
     "factor_summary_bars": ("factor", "因子摘要窗口", False, "因子摘要统计窗口 K 线数（0=关）"),
+    # 长历史轨（2026-10 由并行会话补为真实字段；此处补注册表以消除"字段存在但未注册"的红灯）
+    # 二者均为软件强制（editable=False）：长历史窗口/重训间隔属调度口径，不由用户热改。
+    "factor_history_bars": ("factor", "长历史挖掘窗口", False,
+                            "长历史轨训练窗口 K 线数（如 1h×10年≈87600；0=只用滚动窗）"),
+    "factor_long_history_min_interval_sec": ("factor", "长历史轨最小重训间隔(秒)", False,
+                                             "长历史轨两次训练的最小间隔秒（如 86400=每日；0=关）"),
     # ---- 策略DRL（15：10 可改 + 5 内部）----
     "strategy_enabled": ("strategy", "策略DRL总开关", True, "关闭后不训练、不观测、不入门链（建议保持关）"),
     "strategy_episodes": ("strategy", "每轮策略训练轮数", True, "每轮策略 DRL 的回合数"),

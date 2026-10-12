@@ -40,7 +40,7 @@ from typing import Any, Callable, Optional
 import numpy as np
 import pandas as pd
 
-from . import factor_env
+from . import factor_env, trials_ledger
 from .agent import ACAgent
 from .factor_env import FactorMiningEnv, net_pnl_parts
 from factors.analysis import (_spearman, factor_quality_gate, factor_turnover,
@@ -327,6 +327,27 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
     # 单轮训练时间预算（秒）：>0 时超时提前结束（连续训练控成本）
     time_budget = float(cfg.get("time_budget", 0.0) or 0.0)
 
+    # ---- 2026-10 缺口1：试验台账（每一次候选评估都追加落盘，drl/trials_ledger.py）----
+    # 没有台账 ⇒ 答不出"我试了多少次" ⇒ 多重检验校正/DSR 无从算起（LdP 第三定律）。
+    # 轮号口径：引擎显式传入（与 evolve_rounds 落库轮号同源）；直调（web 手动挖掘/
+    # 测试/脚本）未传时按台账尾部最大轮号 +1 自增 ⇒ 台账里的轮序列始终连续。
+    # 路径可配（cfg["trials_ledger_path"] > 环境变量 DRL_TRIALS_LEDGER > 默认
+    # data/logs/trials.jsonl）；pytest 且未显式指定 ⇒ 台账整体禁用（绝不写生产路径）。
+    _ledger_path_cfg = cfg.get("trials_ledger_path")
+    _ledger_on = bool(cfg.get("trials_ledger", True))     # 显式关闭开关（复检/基准用）
+    _round_no_cfg = cfg.get("round_no")
+    if _round_no_cfg is None:
+        _resolved_ledger = trials_ledger.resolve_ledger_path(_ledger_path_cfg)
+        _round_no_cfg = (trials_ledger.last_round_no(_resolved_ledger) + 1
+                         if _resolved_ledger is not None else 0)
+    ledger = trials_ledger.default_ledger(
+        _ledger_path_cfg, model="factor_miner",
+        symbol=str(cfg.get("symbol", "") or ""),
+        timeframe=str(cfg.get("timeframe", "") or ""),
+        seed=seed, round_no=int(_round_no_cfg or 0),
+        enabled=(None if _ledger_on else False))
+    _ledger_written0 = ledger.written
+
     # 训练循环（PPO 批量收集 + 多轮 mini-batch）
     history: list[dict] = []
     best_fitness = -1e9          # 旧口径：各轮 fitness 的真实最优（history 曲线语义不变）
@@ -431,6 +452,24 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
                 "selected": list(evals[0]["selected"]),
                 "reason": evals[0]["reason"],
             })
+            # 2026-10 缺口1：**候选评估行**——评估完成即落盘（不等本轮定案），
+            # 崩溃也只丢"评估中的那一条"，已评估的候选一条不少（LdP 第三定律：
+            # 全部试验都要能数出来）。decision 是评估时刻的默认值（provisional），
+            # 本轮定案后由 stage="select" 行给出真实结论。
+            ledger.record(
+                "episode", candidate_id=f"ep{ep}", provisional=True,
+                factors=list(evals[0]["selected"]),
+                select_score=round(metric, 6),
+                report_score=(None if report_fit is None else round(report_fit, 5)),
+                decision="not_chosen", select_reason=evals[0]["reason"],
+                episode=int(ep), legacy_fitness=round(fit, 5),
+                reward_fitness=round(reward_fit, 5),
+                val_fitness=(None if val_fit is None else round(val_fit, 5)),
+                select_optimism=(None if report_fit is None else round(fit - report_fit, 5)),
+                robust_applied=bool(evals[0]["applied"]),
+                k_used=int(evals[0]["k_used"]),
+                sub_scores=[round(float(x), 5) for x in evals[0]["sub_scores"]],
+                fitness_mode=fitness_mode)
             row = {
                 "episode": ep,
                 "fitness": round(fit, 5),
@@ -583,6 +622,70 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
                                h, cost_per_turn)
     oos_ret = float(oos_diag["value"])
 
+    # ---- 2026-10 缺口1/2：轮级记账行（select/report/oos）+ 分布（轮内 + 跨轮滚动）----
+    # 轮内分布来自本轮 episodes 的选择口径分（**零额外算力**：本来就要算"胜出边际"）；
+    # 跨轮滚动来自台账轮级行（stage="report"），不是"每轮多跑几个种子"（生产算力
+    # 不允许：一轮约 60s，×9 会拖垮引擎）。
+    _deployed_score = float(history[-1]["best_fitness"])   # 与落库曲线同值
+    _deployed_report = (None if best_report_fitness is None
+                        else float(best_report_fitness))
+    _publish_ok, _publish_reason = _publish_verdict(report)
+    _round_scores = [float(c["robust_score"]) for c in candidates]
+    _within = trials_ledger.within_round_stats(_round_scores, winner=float(best_metric),
+                                               deployed=_deployed_score)
+    _common = dict(factors=[str(x) for x in selected],
+                   select_score=round(_deployed_score, 6),
+                   report_score=(None if _deployed_report is None
+                                 else round(_deployed_report, 5)),
+                   oos_ret=round(oos_ret, 6),
+                   rank_ic=report.get("rank_ic"), icir=report.get("icir"),
+                   valid=report.get("valid"), publish_ok=_publish_ok,
+                   reason=_publish_reason or str(report.get("reason") or ""),
+                   selection_decision=decision, kept_incumbent=bool(incumbent_kept),
+                   fitness_mode=fitness_mode, gate_enabled=bool(report.get("enabled")))
+    if incumbent_kept:
+        # 边际门未过 ⇒ 部署的是**在训锚点**配方：选中行记 incumbent（挑战者那行的
+        # decision 保持 not_chosen，正是事实）。
+        ledger.record("select", candidate_id="incumbent", decision="chosen",
+                      incumbent_episode=int(best_episode),
+                      challenger_score=round(float(best_metric), 6),
+                      margin_required=(None if not np.isfinite(margin_required)
+                                       else round(float(margin_required), 6)),
+                      margin_actual=(None if not np.isfinite(margin_actual)
+                                     else round(float(margin_actual), 6)),
+                      **_common)
+    else:
+        ledger.record("select", candidate_id=f"ep{best_episode}", decision="chosen",
+                      margin_passed=bool(margin_passed),
+                      margin_required=(None if not np.isfinite(margin_required)
+                                       else round(float(margin_required), 6)),
+                      margin_actual=(None if not np.isfinite(margin_actual)
+                                     else round(float(margin_actual), 6)),
+                      **_common)
+    ledger.record("report", candidate_id=trials_ledger.ROUND_CANDIDATE_ID,
+                  decision=("chosen" if _publish_ok else "not_chosen"),
+                  within_round=_within, **_common)
+    ledger.record("oos", candidate_id=trials_ledger.ROUND_CANDIDATE_ID,
+                  decision=("chosen" if _publish_ok else "not_chosen"),
+                  decay=round(decay, 4), decay_reason=decay_reason,
+                  oos_gross=(None if oos_diag["gross"] is None
+                             else float(oos_diag["gross"])),
+                  oos_turnover=(None if oos_diag["turnover"] is None
+                                else float(oos_diag["turnover"])),
+                  oos_bars=int(oos_diag.get("bars") or 0),
+                  position_ratio=round(position_ratio, 6),
+                  **_common)
+    distribution = trials_ledger.build_distribution(
+        within=_within, path=ledger.path, ledger_enabled=ledger.enabled,
+        reason=("" if ledger.enabled else
+                ("台账被显式关闭（cfg['trials_ledger']=False）" if not _ledger_on else
+                 "台账未启用（pytest 隔离或未解析到路径；显式传 "
+                 "cfg['trials_ledger_path'] 可启用）")))
+    log.info("[factor_miner] 分布：%s",
+             trials_ledger.format_distribution(distribution))
+    ledger_info = {**ledger.info(), "round_no": int(ledger.round_no),
+                   "records_this_round": int(ledger.written - _ledger_written0)}
+
     meta = {
         "algo": "ppo",
         "h": h, "ic_window": ic_window, "max_steps": max_steps,
@@ -708,6 +811,13 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
             # 逐轮候选明细（子窗分向量是核对"是否只在单窗好"的直接证据）
             "candidates": candidates,
         },
+        # 2026-10 缺口2：分布报告（只增字段，不改任何既有字段语义）——
+        #   round   = 轮内候选（episodes）分布：min/中位/max/极差/σ + 胜出边际；
+        #   rolling = 跨轮滚动窗口（最近 20/50 轮）：ok 轮占比 / 中位与 IQR /
+        #             符号一致率 / 翻转计数（数据源=试验台账轮级行，零额外算力）。
+        "distribution": distribution,
+        # 2026-10 缺口1：试验台账落盘状态（在哪、本轮写了几条、有没有失败）
+        "trials_ledger": ledger_info,
     }
     log.info("[factor_miner] 口径=%s(clip=%s) 验证段：turnover=%.4f gross=%s cost=%s "
              "net=%s → best_fitness=%.4f；position_ratio=%.4f；decay=%s（val_ic=%s "
@@ -887,6 +997,29 @@ def _factor_decay(val_rank_ic: Optional[float],
     if v <= 0:
         return FACTOR_DECAY_NA, f"验证段 rank IC 非正({v:.4f})，衰减不可判定"
     return v - o, ""
+
+
+def _publish_verdict(report: Optional[dict]) -> tuple[bool, str]:
+    """台账/日志用的"发布门"结论 —— 与 evolve_engine._oos_gate_passed **同一判据**。
+
+    单一真源是 `factors.analysis.factor_publish_verdict`（方向 rank_ic>0 与信号层
+    |rank_ic|/|icir|/换手/样本），本函数只做"取结论 + 兜底重算"，与引擎消费同一个
+    `result["report"]` ⇒ 台账里的 `publish_ok` 就是引擎实际用来判"是否设为 best /
+    是否级联发布"的那个结论（引擎侧另外叠加的身份可比/回退保护不属于因子质量，
+    故不计入）。无 OOS 报告（段太短）⇒ 不通过（"无样本外证据"，与引擎一致）。
+    """
+    rep = report or {}
+    if not rep.get("enabled"):
+        return False, "OOS 段样本不足，无样本外证据"
+    from factors.analysis import factor_publish_verdict
+    signal_ok = rep.get("valid_signal_only")
+    if signal_ok is None:
+        signal_ok = rep.get("valid")
+    v = factor_publish_verdict(rep.get("rank_ic"), signal_ok=bool(signal_ok),
+                               signal_reason=str(rep.get("reason") or ""))
+    if v["valid"]:
+        return True, ""
+    return False, (v["reason"] or "OOS 安检未通过")
 
 
 def _implied_position_ratio(combo: pd.Series, n_val: int) -> float:

@@ -685,6 +685,25 @@ def _make_cross_oos_env(df, *, state_window: int, decision_interval: int,
     )
 
 
+def _trial_gate_decision(status: str) -> str:
+    """evolve 轮次 status → 试验台账 decision（缺口1 的"最终处置"口径）。
+
+    chosen = 设为 best 并级联发布；rolled_back = 回退到锚点；其余（OOS 被拦、
+    demo 轮等）都是 not_chosen。只对因子挖掘四个训练轮 status 写台账（见 _log_round
+    的钩子）：手动词典外的 status（如 manual_rollback）不是一次"试验"，不记账。
+    """
+    s = str(status or "")
+    if s == "ok":
+        return "chosen"
+    if s.endswith("rollback"):
+        return "rolled_back"
+    return "not_chosen"
+
+
+# 因子挖掘训练轮的四个落库 status（= 一次试验的最终处置；其它 status 不写台账 gate 行）
+_TRIAL_GATE_STATUSES = ("ok", "rollback", "oos_rejected", "demo_blocked")
+
+
 def _fm_position_ratio(result: dict) -> float:
     """因子挖掘轮次的隐含持仓比例（落库用）——替代"从未传入 ⇒ 默认 0.0"的占位值。
 
@@ -2897,6 +2916,11 @@ class EvolveEngine(EvolveObservationsMixin):
                     # 保留本标列，配方 100% 单标可部署（曾混入他标列致单标部署
                     # 权重丢失 combo 大亏 -34%）
                     "symbol": symbol,
+                    # 2026-10 试验台账（缺口1）：轮号与周期随每条记录落盘——轮号取
+                    # **本轮即将产出的轮次号**（训练后 episode 自增 → 值即此处的 +1），
+                    # 与 _log_round 写的 gate 行同源，台账因此可按轮号跨 stage 聚合。
+                    "round_no": int(self._factor_miner_status.get("episode", 0)) + 1,
+                    "timeframe": self._effective_timeframe(),
                 },
                 # 不传 on_progress 避免回调跨线程
             )
@@ -2905,6 +2929,12 @@ class EvolveEngine(EvolveObservationsMixin):
         new_fitness = result["history"][-1]["best_fitness"]
         self._factor_miner_status["episode"] += 1
         self._factor_miner_status["fitness"] = round(new_fitness, 5)
+        # 2026-10 缺口2：轮内候选分布 + 跨轮滚动分布（在训练端算好，status 只透传——
+        # status() 是秒级轮询接口，不能在里面读台账文件）。只增字段、不参与任何判定；
+        # 桩结果缺 meta/字段时为 None（既有测试契约不变）。
+        _fm_meta = result.get("meta") or {}
+        self._factor_miner_status["distribution"] = _fm_meta.get("distribution")
+        self._factor_miner_status["trials_ledger"] = _fm_meta.get("trials_ledger")
 
         # 6.0 P4-E1：demo 合成数据轮短路——不回退比较、不写 best/版本、不触发通知。
         # 此前 demo 轮走 save_agent(is_best=False) 占版本名额（高失败率下版本历史
@@ -4327,6 +4357,26 @@ class EvolveEngine(EvolveObservationsMixin):
                 await s.commit()
         except Exception as e:  # noqa: BLE001
             log.warning("[evolve] 训练轮次落库失败(%s): %s", model, e)
+
+        # 2026-10 缺口1（试验台账）：把"引擎最终怎么处置这一轮"写进台账（stage="gate"）。
+        # 单点接线在这里（而不是改 5 条 _log_round 调用）：一处覆盖 ok/rollback/
+        # oos_rejected/demo_blocked 四种处置，台账因此能回答"这一轮的候选最后有没有
+        # 被采纳"。只写判定元数据，不重复写分数（同轮 stage=report/oos 行已有，且手动
+        # 回退路径的默认 0.0 会把"没测"写成"测到 0"）。轮号与训练端同源
+        # （_factor_miner_status["episode"]，即训练 cfg 里传的 episode+1）。
+        # 台账写失败绝不影响落库：record() 自身吞异常（见 drl/trials_ledger.py）。
+        if model == "factor_miner" and status in _TRIAL_GATE_STATUSES:
+            try:
+                from drl import trials_ledger as _tl
+                _tl.default_ledger(
+                    None, model=model, symbol=symbol, timeframe=timeframe,
+                    round_no=int(self._factor_miner_status.get("episode", 0) or 0),
+                ).record("gate", candidate_id=_tl.ROUND_CANDIDATE_ID,
+                         decision=_trial_gate_decision(status),
+                         publish_ok=bool(status == "ok"), reason=str(status),
+                         status_detail=str(status), data_source=str(data_source))
+            except Exception as e:  # noqa: BLE001
+                log.warning("[evolve] 试验台账 gate 行写入失败（不影响落库）: %s", e)
 
     async def _cross_symbol_oos(self, agent, train_symbol: str,
                                 state_window: int,
