@@ -7,7 +7,7 @@ backtest/_matching.py 共享内核，本引擎与 fast_engine 共用同一实现
 import logging
 from dataclasses import dataclass, field
 from functools import wraps
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 import pandas as pd
 
@@ -53,8 +53,12 @@ class BacktestConfig:
     # P0-3 成本模型：maker/taker 分离费率（默认 None → 沿用 fee_rate 单一费率）
     maker_fee_rate: Optional[float] = None
     taker_fee_rate: Optional[float] = None
-    # P0-3 资金费率（每根K线按持仓价值收取的比例；0=关闭，默认）
+    # P0-3 资金费率（每 8h 结算一次，按持仓价值；0=关闭，默认）
     funding_rate: float = 0.0
+    # 2026-10 真实资金费历史：可选 pd.Series（index=结算时间，值=该次 8h 费率，
+    # 有符号：正=多头付/空头收）。提供时优先于标量 funding_rate，用于替代
+    # "常数费率"近似（资金费随行情在 -0.1%~+0.3%/8h 间波动且会翻符号）。
+    funding_series: Optional[Any] = None
     # P0-2 成交量参与率约束：买单数量上限 = 该K线成交量 × participation_rate
     # （0=不限，默认，保持旧行为）
     participation_rate: float = 0.0
@@ -87,7 +91,8 @@ def run_backtest(df: pd.DataFrame, cfg: BacktestConfig,
     # 结果可能系统性好于实盘；上线前应改用更保守口径并跑成本扫描。
     if (getattr(cfg, "limit_order_model", "none") == "none"
             and not getattr(cfg, "participation_rate", 0.0)
-            and not getattr(cfg, "funding_rate", 0.0)):
+            and not getattr(cfg, "funding_rate", 0.0)
+            and getattr(cfg, "funding_series", None) is None):
         log.warning(
             "[backtest] 当前为乐观执行口径（limit_order_model=none / participation_rate=0 / "
             "funding_rate=0）——回测收益可能高于实盘；实盘就绪请参考 "

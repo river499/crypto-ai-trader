@@ -284,6 +284,17 @@ def run_matching_loop(
     intrabar_stops = bool(getattr(cfg, "intrabar_stops", False))
     # P0-3：每根K线按持仓价值收取的资金费率（永续合约，默认 0 关闭）
     funding_rate = float(getattr(cfg, "funding_rate", 0.0) or 0.0)
+    # 2026-10 真实资金费历史：序列按 bar 时间对齐（ffill），逐次结算取当期费率
+    _fund_series_raw = getattr(cfg, "funding_series", None)
+    _fund_arr = None
+    if _fund_series_raw is not None:
+        try:
+            _fund_arr = ((_fund_series_raw.reindex(data.index, method="ffill")
+                          if hasattr(_fund_series_raw, "reindex")
+                          else __import__("pandas").Series(_fund_series_raw, index=data.index))
+                         .fillna(0.0).to_numpy(dtype=float))
+        except Exception:  # noqa: BLE001
+            _fund_arr = None
     # P1-6 换手/成本统计（_execute_fill 内部无条件累计，与 record_buy_trade 无关）
     stats: dict = {"traded_notional": 0.0, "total_fees": 0.0}
 
@@ -402,15 +413,17 @@ def run_matching_loop(
         # R8 修复：① 每 8h 结算周期只收一次——此前每根 K 线按 8h 档费率收取，
         # 15m 即约 32× 超收；② 空头对称计费（OKX 正资金费=多头付、空头收），
         # 此前 `position > 0` 只对多头收费、空头完全豁免。方向按持仓符号。
-        if funding_rate and position != 0:
+        _rate_now = float(_fund_arr[i]) if _fund_arr is not None else funding_rate
+        if (funding_rate or _fund_arr is not None) and position != 0:
             _bar_ts = data.index[i]
             if _last_fund_ts is None:
                 _last_fund_ts = _bar_ts
             elif (_bar_ts - _last_fund_ts).total_seconds() >= 28800.0:
-                fund = abs(position) * price_close * funding_rate
+                _rate_used = float(_fund_arr[i]) if _fund_arr is not None else funding_rate
+                fund = abs(position) * price_close * _rate_used
                 cash -= fund if position > 0 else -fund
-                if position > 0:
-                    stats["total_fees"] += fund  # 空头收进不计费用（收益）
+                if position > 0 and fund > 0:
+                    stats["total_fees"] += fund  # 空头收进/负费率不计费用
                 _last_fund_ts = _bar_ts
 
         equity = cash + position * price_close
