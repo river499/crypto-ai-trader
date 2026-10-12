@@ -56,23 +56,24 @@ def _longwindow_verdict(ret_30d: Optional[float], ret_90d: Optional[float],
 def _oos_gate_passed(report: Optional[dict]) -> tuple[bool, str]:
     """因子挖掘的 OOS 安检门：判据与 /api/drl/mine-factor 注册前完全一致。
 
-    进化引擎此前把组合因子无条件写进 _cascade_*，策略 DRL 下一轮就直接继承，
-    等于绕过了 API 路径上的 valid 检查。
+    2026-10-11（b 修复，单一真源）：方向判据（rank_ic > 0）与信号层判据
+    （|rank_ic|/|icir|/换手/样本）**只在 factors.analysis.factor_publish_verdict 定义一处**，
+    本函数只负责"消费门的结论 + 兜底重算"。此前这里自带一份 `rank_ic > 0`，
+    与 factor_quality_gate 的 |rank_ic| 判据并存 ⇒ 同一产物两个门结论可能相反
+    （实测 long300 组 9 seed 中 6 个 valid=True 但 IC 全为负）。
+
+    兼容老报告：没有 `valid_signal_only` 时用 `valid` 当信号层结论，方向层照旧由
+    rank_ic 判 —— 与旧行为逐位一致（rank_ic 缺失 = 无方向证据 ⇒ 不额外拒绝）。
     """
     rep = report or {}
     if not rep.get("enabled"):
         return False, "OOS 段样本不足，无样本外证据"
-    if not rep.get("valid"):
-        return False, str(rep.get("reason") or "OOS 安检未通过")
-    # E-EXP（2026-09 修复）：factor_quality_gate 用 |rank_ic| 判门，会放行
-    # OOS 方向反转的因子——组合因子权重按决策时点 IC 定向，OOS rank_ic 为负 =
-    # 实时"反着做"。生产实锤：round 727 发布因子 rank_ic=-0.0416 却 valid=True
-    # （.optim/exp_training/）。组合因子必须正向 rank_ic 才可发布/级联。
-    rank_ic = rep.get("rank_ic")
-    if rank_ic is not None:
-        try:
-            if float(rank_ic) <= 0.0:
-                return False, f"OOS 秩IC非正（{float(rank_ic):.4f}），因子方向反转，拒绝发布"
-        except (TypeError, ValueError):
-            return False, f"OOS 秩IC无效（{rank_ic}），拒绝发布"
+    from factors.analysis import factor_publish_verdict
+    signal_ok = rep.get("valid_signal_only")
+    if signal_ok is None:
+        signal_ok = rep.get("valid")
+    verdict = factor_publish_verdict(rep.get("rank_ic"), signal_ok=bool(signal_ok),
+                                     signal_reason=str(rep.get("reason") or ""))
+    if not verdict["valid"]:
+        return False, verdict["reason"] or "OOS 安检未通过"
     return True, ""

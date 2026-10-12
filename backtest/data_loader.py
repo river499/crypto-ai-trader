@@ -9,6 +9,7 @@
 """
 import asyncio
 import logging
+import math
 import time
 from datetime import datetime, timezone
 from typing import Optional
@@ -178,6 +179,7 @@ async def load_from_exchange(exchange_id: str, symbol: str, timeframe: str = "1h
     """拉取交易所历史K线并写入本地K线库。
 
     binance 优先走公开数据域（直连免代理）；失败回退 ccxt。
+    c 修复：**未收盘那根既不入库也不返回**（它随时会变，入库后又不再回写就成脏尾）。
     """
     since_ms = int(since.timestamp() * 1000) if since else None
     rows: Optional[list] = None
@@ -193,22 +195,119 @@ async def load_from_exchange(exchange_id: str, symbol: str, timeframe: str = "1h
     if rows is None:
         rows = await _fetch_ccxt(exchange_id, symbol, timeframe, since_ms, limit, max_candles)
 
+    # 未收盘 K 防护（离线也成立）：丢弃后入库/返回
+    from . import kline_store
+    rows, dropped = kline_store.drop_unclosed(rows, timeframe)
+    if dropped:
+        log.debug("[回测] %s %s %s 丢弃未收盘 K %d 根", exchange_id, symbol, timeframe, dropped)
+
     # 写入本地K线库（失败不影响返回）
     try:
-        from . import kline_store
-        await asyncio.to_thread(kline_store.save_rows, exchange_id, symbol, timeframe, rows)
+        from . import kline_store as _ks
+        await asyncio.to_thread(_ks.save_rows, exchange_id, symbol, timeframe, rows)
     except Exception as e:  # noqa: BLE001
         log.warning("[回测] K线入库失败（不影响返回）: %s", e)
     return _to_df(rows)
 
 
+# ---------------------------------------------------------------------------
+# 尾部一致性检测/刷新（c 修复，2026-10-11）
+#
+# 背景：本地缓存的**尾部**可能与交易所原生不一致（实测 15m 最近一周 15 个 4h 桶
+# close/volume 偏小）。用原生覆盖尾部后，重采样 4h 与原生 4h 逐桶完全相等
+# （0/1812）⇒ 管线没问题，脏的是缓存尾。
+# 语义：比对"已收盘"尾部 N 根 → 只覆盖**不匹配的那些时间戳**（不整段丢弃），
+#       并 log.warning 报出刷新根数（可见，不静默）；离线/接口异常只告警不阻断。
+# ---------------------------------------------------------------------------
+
+_TAIL_CHECKED: dict = {}                      # {(ex, sym, tf): last_check_ts}
+_TAIL_CHECK_INTERVAL_SEC = 300.0              # 同一序列最多 5 分钟校验一次
+_TAIL_REPAIR_WINDOW_MS = 7 * 86400 * 1000     # 默认修复窗：最近 7 天
+_TAIL_MAX_BARS = 1000                         # 单次校验最多比对 1000 根（1 个请求）
+
+
+def default_tail_bars(timeframe: str) -> int:
+    """默认校验/修复窗口（根数）：最近 7 天，上限 1000 根。
+
+    实测脏尾最远可追到一周前（不是只有最后一根）：原来的"最后 5 根"修不到
+    ⇒ 这里按**时间窗**换算根数（15m→672、1h→168、4h→42、5m→1000 封顶）。
+    """
+    from . import kline_store
+    bars = _TAIL_REPAIR_WINDOW_MS // max(int(kline_store.timeframe_ms(timeframe)), 1)
+    return int(max(20, min(_TAIL_MAX_BARS, bars)))
+
+
+async def refresh_tail_if_needed(exchange_id: str, symbol: str, timeframe: str,
+                                 tail: Optional[int] = None, force: bool = False,
+                                 dry_run: bool = False) -> dict:
+    """比对本地尾部 N 根已收盘 K 与原生同名 K；不一致则用原生覆盖（生产行为）。
+
+    tail=None ⇒ 用 default_tail_bars(timeframe)（最近 7 天，最多 1000 根）。
+    返回 {"checked", "mismatch", "refreshed", "missing_in_local", "skipped"}。
+    - skipped 非空 = 本次没做校验（离线/非 binance/节流），调用方数据仍是"已收盘"的。
+    - dry_run=True 只检测不写库（巡检/报告用）。
+    """
+    from . import kline_store
+    key = (exchange_id, symbol, timeframe)
+    tail = default_tail_bars(timeframe) if tail is None else int(tail)
+    now = time.time()
+    if not force and now - _TAIL_CHECKED.get(key, 0.0) < _TAIL_CHECK_INTERVAL_SEC:
+        return {"checked": 0, "mismatch": 0, "refreshed": 0, "missing_in_local": 0,
+                "skipped": "节流（近期已校验）"}
+    if exchange_id != "binance":
+        return {"checked": 0, "mismatch": 0, "refreshed": 0, "missing_in_local": 0,
+                "skipped": f"非 binance（{exchange_id}）不做尾部校验，已跳过未收盘 K"}
+    try:
+        native = await _fetch_binance_public(symbol, timeframe, None, int(tail))
+    except Exception as e:  # noqa: BLE001
+        log.warning("[klines] 尾部一致性校验失败（离线/接口异常），本次只用本地已收盘 K，"
+                    "尾部可能未定稿: %s %s %s: %s", exchange_id, symbol, timeframe, e)
+        return {"checked": 0, "mismatch": 0, "refreshed": 0, "missing_in_local": 0,
+                "skipped": f"{type(e).__name__}: {e}"}
+    _TAIL_CHECKED[key] = now
+    nat, _ = kline_store.drop_unclosed(native, timeframe)      # 只比对已收盘
+    local = await asyncio.to_thread(kline_store.load_rows, exchange_id, symbol,
+                                    timeframe, int(tail))
+    loc_map = {int(r[0]): r for r in local}
+    bad = []
+    for r in nat:
+        ts = int(r[0])
+        lr = loc_map.get(ts)
+        if lr is None:
+            continue
+        # 相对+绝对容差：忽略浮点表示误差，只修真差异（实测脏尾的量级远大于此）
+        if any(not math.isclose(float(r[i]), float(lr[i]), rel_tol=1e-9, abs_tol=1e-9)
+               for i in range(1, 6)):
+            bad.append(r)
+    missing = sum(1 for r in nat if int(r[0]) not in loc_map)
+    refreshed = 0
+    if bad:
+        if dry_run:
+            log.warning("[klines] 尾部一致性：%s %s %s 有 %d/%d 根与原生不符"
+                        "（dry_run 不写库；最早不符 ts=%s）",
+                        exchange_id, symbol, timeframe, len(bad), len(nat), int(bad[0][0]))
+        else:
+            refreshed = await asyncio.to_thread(kline_store.save_rows, exchange_id, symbol,
+                                                timeframe, bad)
+            log.warning("[klines] 尾部一致性刷新：%s %s %s 已用原生覆盖尾部 %d 根"
+                        "（与原生不符；最早不符 ts=%s）",
+                        exchange_id, symbol, timeframe, refreshed, int(bad[0][0]))
+    return {"checked": len(nat), "mismatch": len(bad), "refreshed": refreshed,
+            "missing_in_local": missing, "skipped": ""}
+
+
 async def load_klines_cached(exchange_id: str, symbol: str, timeframe: str = "1h",
-                             limit: int = 1000, max_candles: int = 0) -> pd.DataFrame:
+                             limit: int = 1000, max_candles: int = 0,
+                             include_unclosed: bool = False) -> pd.DataFrame:
     """本地优先K线加载：本地已覆盖且新鲜直接返回；否则增量补尾部 + 历史回填。
 
     新鲜度：最新一根K线开始时间距今 < max(1.5 周期, 5 分钟) 视为新鲜
     （未收盘K线重复拉取时按时间戳覆盖，不会脏读）。
     数量不足时：binance 用 endTime 向前翻页回填历史；其他交易所返回现有。
+
+    `include_unclosed`（c 修复的逃生口）：默认 False ⇒ 不返回未收盘的那根
+    （训练/回测/因子评估都必须用已完成 K）。**实时展示**路径（行情回退轮询、
+    K 线图）需要盘中那根，显式传 True。
     """
     from . import kline_store
     n_want = int(max_candles or limit)
@@ -221,8 +320,12 @@ async def load_klines_cached(exchange_id: str, symbol: str, timeframe: str = "1h
         # 本地为空：全量拉取（binance 公开域自动向后翻页补足 n_want 根）
         return await load_from_exchange(exchange_id, symbol, timeframe, limit=n_want)
     if cov["count"] >= n_want and cov["max_ts"] and now_ms - cov["max_ts"] < fresh_window:
+        # c 修复：本地足够新鲜时不再回写尾部 ⇒ 先做一次"尾部一致性检测/刷新"，
+        # 否则历史脏尾（未收盘时写入的残值）会一直喂给训练/回测。
+        await refresh_tail_if_needed(exchange_id, symbol, timeframe)
         return await asyncio.to_thread(kline_store.load_df, exchange_id, symbol,
-                                       timeframe, n_want)
+                                       timeframe, n_want,
+                                       include_unclosed=include_unclosed)
 
     # 1) 增量补尾部（本地最新时间戳之后到 now）
     if cov["max_ts"]:
@@ -244,8 +347,12 @@ async def load_klines_cached(exchange_id: str, symbol: str, timeframe: str = "1h
         except Exception as e:  # noqa: BLE001
             log.warning("[klines] 历史回填失败: %s", e)
 
+    # c 修复：回填只补"本地最新之后"的缺口，历史脏尾（本地已有但值不对）不会被它修；
+    # 这里同样做一次尾部一致性检测/刷新（节流，最多 5 分钟一次）。
+    await refresh_tail_if_needed(exchange_id, symbol, timeframe)
     return await asyncio.to_thread(kline_store.load_df, exchange_id, symbol,
-                                   timeframe, n_want)
+                                   timeframe, n_want,
+                                   include_unclosed=include_unclosed)
 
 
 def generate_demo(n: int = 2000, start_price: float = 100.0, timeframe: str = "1h",

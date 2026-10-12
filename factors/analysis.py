@@ -351,8 +351,89 @@ def factor_fitness(rank_ic: float, turnover: float, min_turnover: float = 0.125)
       fitness = |rank_ic| × √(1 / max(turnover, min_turnover))
     - |rank_ic| 类比信号强度（Sharpe 的角色）
     - 1/max(turnover, 0.125) 类比换手惩罚：低换手加分，极端高换手被压制
+
+    注意：**信号强度评分用 |rank_ic| 是刻意的**（BRAIN 式），与"能否发布"无关；
+    发布方向要求见 factor_publish_verdict（2026-10-11 b 修复）。
     """
     return float(abs(rank_ic) * math.sqrt(1.0 / max(turnover, min_turnover)))
+
+
+def factor_publish_verdict(rank_ic: Optional[float] = None, *,
+                           icir: Optional[float] = None,
+                           turnover: Optional[float] = None,
+                           samples: Optional[int] = None,
+                           gates: Optional[dict] = None,
+                           signal_ok: Optional[bool] = None,
+                           signal_reason: str = "",
+                           enabled: bool = True) -> dict:
+    """因子**发布判据的单一真源**：门（factor_quality_gate）与引擎（_oos_gate_passed）
+    都调这里，不允许任何一侧再自带一套阈值/符号判据。
+
+    2026-10-11（b 修复）背景：此前 `factor_quality_gate` 用 **|rank_ic|** 判 `valid`，
+    而 `drl/evolve_rules._oos_gate_passed` 另有一份 `rank_ic > 0` ⇒ 同一份产物
+    "一个门说过、另一个门说不过"（实测 long300 组 9 seed 中 6 个 `valid=True` 但 IC 全为负）。
+
+    三层语义（都保留，不丢信息）：
+      - ``fitness``（信号**强度**）继续用 |rank_ic|（BRAIN 式评分，**不改**）
+      - ``valid_signal_only`` = 信号层达标（|rank_ic|/|icir|/换手/样本），不看方向
+      - ``direction_ok`` = ``rank_ic > 0``：组合权重按决策时点 IC 定向，负 IC = 实时反着做
+        （E-EXP 生产实锤：round 727 发布 rank_ic=-0.0416 却 valid=True）⇒ 不可发布
+      - ``valid`` = 信号达标 **且方向正确**（部署语义）
+      - ``publish_ok`` = ``enabled and valid``（引擎/API 的发布判定）
+
+    参数：
+      signal_ok: 调用方（如 factor_quality_gate 用自定义 gates 判过）直接给定信号层结论；
+                 为 None 时用 icir/turnover/samples 按 `gates`(默认 DEFAULT_GATES) 现算。
+      rank_ic:   None = **调用方未提供方向证据**（老报告）⇒ `direction_ok=None`，
+                 `valid` 退回信号层结论（与旧行为逐位一致，不放行也不拒绝）。
+      enabled:   OOS 段是否有样本外证据（False ⇒ 一律不可发布）。
+    """
+    g = {**DEFAULT_GATES, **(gates or {})}
+    reason_signal = signal_reason
+    if signal_ok is None:
+        why: list = []
+        if samples is not None and int(samples) < g["min_samples"]:
+            why.append(f"样本过少({int(samples)}<{g['min_samples']})")
+        if rank_ic is not None and abs(float(rank_ic)) < g["min_abs_ic"]:
+            why.append(f"|rank_ic|={abs(float(rank_ic)):.4f}<{g['min_abs_ic']}")
+        if icir is not None and abs(float(icir)) < g["min_abs_icir"]:
+            why.append(f"|icir|={abs(float(icir)):.4f}<{g['min_abs_icir']}")
+        if turnover is not None and float(turnover) > g["max_turnover"]:
+            why.append(f"换手过高({float(turnover):.2f}>{g['max_turnover']})")
+        signal_ok = not why
+        reason_signal = "；".join(why)
+
+    # 方向层：唯一一处定义"负 IC 不可发布"
+    direction_ok: Optional[bool]
+    reason_direction = ""
+    if rank_ic is None:
+        direction_ok = None
+    else:
+        try:
+            v = float(rank_ic)
+        except (TypeError, ValueError):
+            direction_ok, reason_direction = False, f"OOS 秩IC无效（{rank_ic}），拒绝发布"
+        else:
+            if v != v:      # NaN
+                direction_ok, reason_direction = False, f"OOS 秩IC无效（{rank_ic}），拒绝发布"
+            elif v <= 0.0:
+                direction_ok = False
+                reason_direction = f"OOS 秩IC非正（{v:.4f}），因子方向反转，拒绝发布"
+            else:
+                direction_ok = True
+
+    valid = bool(signal_ok) and direction_ok is not False
+    reason = "；".join(x for x in (reason_signal, reason_direction) if x)
+    return {
+        "enabled": bool(enabled),
+        "valid": bool(enabled and valid),
+        "publish_ok": bool(enabled and valid),
+        "valid_signal_only": bool(signal_ok),
+        "direction_ok": direction_ok,
+        "reason": reason,
+        "reason_signal": reason_signal,
+        "reason_direction": reason_direction,
+    }
 
 
 def factor_quality_gate(series: pd.Series, close: pd.Series, h: int = 1,
@@ -373,8 +454,13 @@ def factor_quality_gate(series: pd.Series, close: pd.Series, h: int = 1,
          当 cross_validate_data 为 None 时行为与旧版完全一致（不新增返回键）。
 
     返回 {valid, reason, ic, rank_ic, icir, ic_win_rate, turnover, fitness,
-          spread, monotonic, samples, n_ic}
+          spread, monotonic, samples, n_ic,
+          valid_signal_only, direction_ok, publish_ok, reason_signal, reason_direction}
           当 cross_validate_data 提供时追加 cross_validation, cross_detail。
+
+    2026-10-11（b 修复）：`valid` 现在**包含方向要求**（rank_ic > 0，部署语义），
+    信号层结论单列 `valid_signal_only`；判据全部来自 factor_publish_verdict（单一真源）。
+    旧键一个不删；`fitness` 仍用 |rank_ic|（BRAIN 式评分，不变）。
     """
     g = {**DEFAULT_GATES, **(gates or {})}
     icr = factor_ic(series, close, h=h, method=method)
@@ -400,15 +486,25 @@ def factor_quality_gate(series: pd.Series, close: pd.Series, h: int = 1,
     if turnover > g["max_turnover"]:
         reason.append(f"换手过高({turnover:.2f}>{g['max_turnover']})")
 
+    # 发布判据单一真源（信号层原因沿用上面这段，方向层在 factor_publish_verdict 里定义）
+    verdict = factor_publish_verdict(icr.get("rank_ic", 0.0), signal_ok=not reason,
+                                     signal_reason="；".join(reason))
+
     result = {
-        "valid": not reason,
-        "reason": "；".join(reason),
+        "valid": verdict["valid"],
+        "reason": verdict["reason"],
         "ic": icr["ic"], "rank_ic": icr["rank_ic"], "icir": icr["icir"],
         "ic_win_rate": icr["ic_win_rate"],
         "turnover": round(turnover, 4),
         "fitness": round(fitness, 4),
         "spread": spread, "monotonic": monotonic,
         "samples": samples, "n_ic": icr["n"],
+        # 新增键（旧键一个不删）：把"信号存在但方向反了"的信息显式留下
+        "valid_signal_only": verdict["valid_signal_only"],
+        "direction_ok": verdict["direction_ok"],
+        "publish_ok": verdict["publish_ok"],
+        "reason_signal": verdict["reason_signal"],
+        "reason_direction": verdict["reason_direction"],
     }
 
     # 跨品种验证（仅当 cross_validate_data 和 cross_factor_fn 均提供时启用）

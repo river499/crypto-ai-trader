@@ -220,9 +220,11 @@ class MarketDataHub:
             from backtest.data_loader import load_klines_cached
             # 数据源固定 binance：本地 kline_store 的历史缓存来自 binance
             #（self.exchange_id 可能为 okx 等行情交易所，本地库无其数据）。
+            # 实时展示：需要**盘中那根**（c 修复后默认只给已收盘 K）⇒ 显式要未收盘。
             df = await load_klines_cached("binance", symbol, timeframe,
                                           limit=self.fallback_max_candles,
-                                          max_candles=self.fallback_max_candles)
+                                          max_candles=self.fallback_max_candles,
+                                          include_unclosed=True)
         except Exception as e:  # noqa: BLE001
             log.warning("[ws] REST回退拉取失败 %s/%s: %s", symbol, timeframe, e)
             return False
