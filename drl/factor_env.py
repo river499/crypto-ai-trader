@@ -159,6 +159,9 @@ class FactorMiningEnv:
         # 同一步内 old/new fitness 与状态构造会重复计算同一集合，直接命中
         # （2026-10：value 由 float 改为 _composite_parts() 的中间量结构体）
         self._fitness_cache: dict[tuple, dict] = {}
+        # 2026-10 稳健选择：组合因子序列缓存（同键同构）——子窗评分与整段评分
+        # 共用一次合成，不重复合成两条链路
+        self._combo_cache: dict[tuple, pd.Series] = {}
 
 
     def _precompute_ics(self, mat, close, n: int, ic_window: int,
@@ -266,28 +269,23 @@ class FactorMiningEnv:
         parts = self._composite_parts()
         return None if parts is None else dict(parts)
 
-    def _composite_parts(self) -> Optional[dict]:
-        """当前已选组合在验证段的 fitness 与中间量（单一源，0=未选）。
+    def _combo_at_decision(self) -> Optional[pd.Series]:
+        """当前「决策时点 t + 已选集合」的组合因子序列（无前视，带缓存）。
 
-        P2-12：结果按 (决策时点 t, 已选因子集合) 缓存——同一 t 内集合单调增长，
-        old/new fitness 与状态构造重复计算同一集合时直接命中（奖励路径只对
-        真正的新集合做一次合成 + 安检门）；z-score 统计量已在 __init__ 预计算
-        （expanding 口径，无前视），合成从 O(n×k) 降到 O(k)。
+        2026-10 稳健选择（多子窗评分）重构：把 `_composite_parts` 里"权重 → 合成"
+        这段**原样**抽成独立方法，供验证段子窗评分（subwindow_parts）复用——否则
+        子窗评分要在别处重写一遍权重/合成逻辑，两条链路迟早漂移（本仓库已吃过
+        "曲线显示的收益与 fitness 判的不是同一个东西"的亏）。
 
-        run5 E1：fitness 只消费 factor_quality_gate 的 fitness 字段，而该字段
-        = round(factor_fitness(round(rank_ic,6), turnover), 4)——rank_ic 即组合
-        因子全段 _spearman、turnover 即 factor_turnover。原实现先 composite_factor
-        合成组合因子、再过完整 gate（滚动 IR/Newey-West/分层收益全部丢弃），
-        每步 miss 约 5.4ms；轻量路径逐位一致（.optim/verify_evolve_e1_fitness.py
-        600 组含 NaN/并列/常数 PASS），回合级耗时约降 80%。
-
-        2026-10：返回值由 float 改为结构体（fitness + gross/cost/turnover/net），
-        缓存键与命中语义不变；ic 分支的数值路径逐位不变。
+        数值路径与抽取前逐位一致：权重 = 决策时点**已实现**滚动 IC（负 IC 反向暴露，
+        |IC| ≤ 1e-6 给 0.01），合成 = composite_factor(z_mode="expanding",
+        z_map=self._z_exp)（只用截至当期的统计量，无前视）。
+        缓存键与 fitness 缓存同构：(t, tuple(sorted(_selected)))，reset 时一并清空。
         """
         if not self._selected:
             return None
         key = (self._t, tuple(sorted(self._selected)))
-        cached = self._fitness_cache.get(key)
+        cached = self._combo_cache.get(key)
         if cached is not None:
             return cached
         weights = {}
@@ -295,14 +293,21 @@ class FactorMiningEnv:
             ic = self._ics_arr[self._t, i]  # E5：数组标量索引（与 iloc[_t,i] 一致）
             ic = 0.0 if ic != ic else ic
             weights[self.cols[i]] = ic if abs(ic) > 1e-6 else 0.01  # 未实现 IC 给极小权重
-        # E1：轻量 fitness（与 gate["fitness"] 逐位一致，省合成+多余质检字段）
+        # E1：轻量合成（与 gate 路径同式同参）
         combo = composite_factor(self.mat, weights, method="ic", z_mode="expanding",
                                  z_map=self._z_exp)
-        val_slice = combo.iloc[self.n_train:self.n_val]
-        val_close = self.close.iloc[self.n_train:self.n_val]
-        s = val_slice.to_numpy(dtype=float)
-        fwd = forward_returns(val_close, self.h).to_numpy(dtype=float)
-        turnover = factor_turnover(val_slice)
+        self._combo_cache[key] = combo
+        return combo
+
+    def _score_slice(self, s: np.ndarray, fwd: np.ndarray,
+                     turnover: float) -> dict:
+        """单段评分的**单一记账**：组合值 / 前向收益 / 换手 → fitness + 中间量。
+
+        整段验证窗（`_composite_parts`）与验证段子窗（`subwindow_parts`）都走这里，
+        保证"训练奖励消费的分"与"稳健选择排序用的分"是同一个函数（口径不可能漂移）。
+        与抽取前的内联算式逐位一致（同 net_pnl_parts 记账、同 round 位数、
+        同 factor_fitness 调用）。
+        """
         if self.fitness_mode == "net":
             # 验证段可交易净收益（2026-09-29 成本对齐修复）：
             #   gross = mean(sign(combo) × fwd)：跟随因子方向的每根K线平均收益
@@ -324,20 +329,104 @@ class FactorMiningEnv:
             gross, cost, net = _net["gross"], _net["cost"], _net["net"]
             fitness = round((max(0.0, net) if self.net_clip else net)
                             * self.net_fitness_scale, 4)
-            parts = {"fitness": fitness, "mode": "net", "turnover": float(turnover),
-                     "gross": gross, "cost": float(cost), "net": float(net),
-                     "rank_ic": None, "clipped": self.net_clip,
-                     "scale": float(self.net_fitness_scale),
-                     "cost_per_turn": float(self.cost_per_turn)}
-        else:
-            rank_ic = float(round(_spearman(s, fwd), 6))
-            fitness = round(factor_fitness(rank_ic, turnover), 4)
-            parts = {"fitness": fitness, "mode": "ic", "turnover": float(turnover),
-                     "gross": None, "cost": None, "net": None,
-                     "rank_ic": rank_ic, "clipped": False,
-                     "scale": None, "cost_per_turn": float(self.cost_per_turn)}
+            return {"fitness": fitness, "mode": "net", "turnover": float(turnover),
+                    "gross": gross, "cost": float(cost), "net": float(net),
+                    "rank_ic": None, "clipped": self.net_clip,
+                    "scale": float(self.net_fitness_scale),
+                    "cost_per_turn": float(self.cost_per_turn)}
+        rank_ic = float(round(_spearman(s, fwd), 6))
+        fitness = round(factor_fitness(rank_ic, turnover), 4)
+        return {"fitness": fitness, "mode": "ic", "turnover": float(turnover),
+                "gross": None, "cost": None, "net": None,
+                "rank_ic": rank_ic, "clipped": False,
+                "scale": None, "cost_per_turn": float(self.cost_per_turn)}
+
+    def _composite_parts(self) -> Optional[dict]:
+        """当前已选组合在验证段的 fitness 与中间量（单一源，0=未选）。
+
+        P2-12：结果按 (决策时点 t, 已选因子集合) 缓存——同一 t 内集合单调增长，
+        old/new fitness 与状态构造重复计算同一集合时直接命中（奖励路径只对
+        真正的新集合做一次合成 + 安检门）；z-score 统计量已在 __init__ 预计算
+        （expanding 口径，无前视），合成从 O(n×k) 降到 O(k)。
+
+        run5 E1：fitness 只消费 factor_quality_gate 的 fitness 字段，而该字段
+        = round(factor_fitness(round(rank_ic,6), turnover), 4)——rank_ic 即组合
+        因子全段 _spearman、turnover 即 factor_turnover。原实现先 composite_factor
+        合成组合因子、再过完整 gate（滚动 IR/Newey-West/分层收益全部丢弃），
+        每步 miss 约 5.4ms；轻量路径逐位一致（.optim/verify_evolve_e1_fitness.py
+        600 组含 NaN/并列/常数 PASS），回合级耗时约降 80%。
+
+        2026-10：返回值由 float 改为结构体（fitness + gross/cost/turnover/net），
+        缓存键与命中语义不变；ic 分支的数值路径逐位不变。
+
+        2026-10 稳健选择重构：权重/合成 → `_combo_at_decision()`、单段评分 →
+        `_score_slice()`，本方法只剩"取验证段切片 + 走同一条评分链"。
+        数值路径与重构前逐位一致（同一批 numpy 运算、同一顺序、同一 round 位数）。
+        """
+        combo = self._combo_at_decision()
+        if combo is None:
+            return None
+        key = (self._t, tuple(sorted(self._selected)))
+        cached = self._fitness_cache.get(key)
+        if cached is not None:
+            return cached
+        val_slice = combo.iloc[self.n_train:self.n_val]
+        val_close = self.close.iloc[self.n_train:self.n_val]
+        s = val_slice.to_numpy(dtype=float)
+        fwd = forward_returns(val_close, self.h).to_numpy(dtype=float)
+        parts = self._score_slice(s, fwd, factor_turnover(val_slice))
         self._fitness_cache[key] = parts
         return parts
+
+    def subwindow_parts(self, k: int = 4, min_bars: int = 20) -> Optional[dict]:
+        """验证段按 k 个**不重叠**子窗的 fitness 明细（稳健选择用；未选因子返回 None）。
+
+        为什么放在 env：子窗评分必须与训练奖励的 fitness 共用同一条链
+        （同一个 `_combo_at_decision()` 组合 + 同一个 `_score_slice()` 记账），
+        否则"选择时看到的分"与"训练时优化的分"会漂移。
+
+        无前视 / 不越界（本方法只读验证段，OOS 段完全不参与）：
+          * 只读验证段 [self.n_train, self.n_val)——"OOS 只报告、不进选择"的既有
+            纪律不变；
+          * 前向收益在**整段验证窗**上算一次再按子窗切片（与整段评分逐位同源），
+            因此子窗末尾 h 根的标签落在**下一个子窗**内、仍在验证段内：不越出
+            验证段、不触碰 OOS；子窗切片互斥（不重叠）；
+          * 组合权重取自决策时点 t 的已实现滚动 IC（env 内部已 shift(h)），
+            不使用验证段的将来信息定权重。
+
+        参数：k = 期望子窗数；min_bars = 每子窗最少根数（不够就少切，k_used < k，
+        调用方据此决定是否回退单窗口径）。返回
+        {"k_requested","k_used","bars","bars_per","sub":[{fitness,turnover,...}],
+        "full": {...}, "reason"}；其中 full 与 `_composite_parts()` 逐位一致
+        （同一组合、同一整段切片、同一评分链）。
+        """
+        combo = self._combo_at_decision()
+        if combo is None:
+            return None
+        lo, hi = int(self.n_train), int(self.n_val)
+        bars = hi - lo
+        k_used = int(max(1, min(int(k), bars // max(1, int(min_bars)))))
+        val_slice = combo.iloc[lo:hi]
+        s_all = val_slice.to_numpy(dtype=float)
+        # 前向收益在整段验证窗上算一次，子窗只做切片（与整段评分逐位同源）
+        fwd_all = forward_returns(self.close.iloc[lo:hi], self.h).to_numpy(dtype=float)
+        # 等分边界（floor 取整）：各子窗长度差 ≤1 根，最后一窗吸收余数
+        edges = [lo + (bars * i) // k_used for i in range(k_used + 1)]
+        sub: list[dict] = []
+        for i in range(k_used):
+            a, b = edges[i] - lo, edges[i + 1] - lo
+            seg = val_slice.iloc[a:b]
+            p = self._score_slice(s_all[a:b], fwd_all[a:b], factor_turnover(seg))
+            p["bars"] = int(b - a)
+            p["start"] = int(edges[i])
+            sub.append(p)
+        full = self._score_slice(s_all, fwd_all, factor_turnover(val_slice))
+        reason = "" if k_used == int(k) else (
+            f"验证段 {bars} 根，按每子窗 ≥{int(min_bars)} 根只能切 {k_used} 个"
+            f"（请求 {int(k)}）")
+        return {"k_requested": int(k), "k_used": k_used, "bars": int(bars),
+                "bars_per": [int(p["bars"]) for p in sub], "sub": sub,
+                "full": full, "reason": reason}
 
     def valid_actions(self) -> np.ndarray:
         """未选因子索引（动作掩码）。use_action_mask=True 时每步强制选新因子，
@@ -356,6 +445,8 @@ class FactorMiningEnv:
         self._done = False
         # P2-12：缓存键含 t，reset 后旧键全部失效，整体清空防内存膨胀
         self._fitness_cache = {}
+        # 2026-10 稳健选择：组合序列缓存同键同构，一并清空
+        self._combo_cache = {}
         return self._build_state()
 
     def _build_state(self) -> np.ndarray:

@@ -20,6 +20,16 @@
 - oos_ret: 样本外段组合因子隐含仓位（pos=sign(combo)）的**窗口累计净收益（比例）**
   —— 与 net fitness 同一套记账（net_pnl_parts）换到 OOS 段；不可得时为哨兵
   FACTOR_OOSRET_NA（绝不写 0.0），语义与聚合方式见 _oos_net_return
+
+配方**选择**机制（2026-10，过拟合修复；见 ROBUST_SELECT 一节）：
+- 验证段（val）切成 K 个不重叠子窗，候选配方的评分用稳健统计量
+  score = mean(子窗 fitness) − λ·std(子窗 fitness)（K/λ 为代码常量）；
+- best-of-N 选模加"胜出边际"：胜出者须比本轮候选中位高出 ≥1σ（σ=候选分标准差），
+  否则不换配方（保留在训锚点）——同一轮内、同一验证窗、同一口径下的
+  "挑战者 vs 锚点"比较，避免拿噪声当改进；
+- 奖励路径（PPO 的 reward）仍用旧口径单窗 fitness（不动训练动力学）；
+  history/meta 的 fitness 口径不变（evolve_engine 的锚点回退比较不受影响），
+  稳健评分的明细另记在 meta["robust_select"] 里（便于报告核对）。
 """
 import copy
 import logging
@@ -38,6 +48,52 @@ from factors.analysis import (_spearman, factor_quality_gate, factor_turnover,
 from factors.mining import composite_factor
 
 log = logging.getLogger(__name__)
+
+# ===================== 2026-10 稳健选择（配方选择机制过拟合修复） =====================
+# 实测根因（docs/drl因子挖掘-4h长窗复检-2026-10-11.md + .optim/lw_recheck2_results.json）：
+# 同一批配方换评估窗即符号翻转（ctl 窗训练 → prev163 中位 +23.1% / last332 +31.2%，
+# 16/18 为正；长窗训练 → −17.8% / −21.7%，1/18 为正）。训练窗/验证窗一动，选出来的
+# 配方就从赚变亏 ⇒ 选择机制对**单个验证段的偶然性**过拟合，而不是数据或成本问题。
+#
+# 修复分两层（都在"选择"侧，不动 reward 与 PPO 动力学）：
+#   ① 多子窗稳健评分：候选分 = 稳健统计量(子窗 fitness)（默认**最差子窗的分**，
+#      即 maximin），K 个子窗互不重叠、只取自验证段内部（无前视；OOS 段仍
+#      "只报告不参与选择"）；
+#   ② best-of-N 边际门：胜出者必须比本轮候选分的**中位**高出 ≥ margin_sigma·σ，
+#      否则判"本轮无显著胜出者"→ 不换配方（保留在训锚点 base_agent）。
+#
+# 一行回退：ROBUST_SELECT = False（或 cfg["robust_select"]=False）⇒ 完全旧行为：
+# 单窗 fitness 选模、无边际门、history/meta 与旧版逐位一致。
+# 产品口径是"参数软件强制"：K/统计量/边际都是**代码常量**，不新增 settings 字段
+# （test_param_rename_lock 要求 getattr(settings, X) 的 X 必须是真实字段）。
+#
+# **真实数据复检现状（2026-10-12，BTC/USDT 4h，cost=0.002，9 seed × ctl/long 两窗）**：
+#   * 单轮配对（同一批候选只换"挑哪一个"口径，.optim/rs_recheck.py）：
+#     完全样本外窗 last163 上 min 口径 2 好 / 7 差 / 9 平（单侧符号检验 p≈0.09）
+#     ⇒ **未显示收益，略偏负**；
+#   * 8 轮续航链（含边际门，.optim/rs_chain.py，生产同构：每轮换随机种子续训）：
+#     末轮 last163 上 robust 5 好 / 1 差（中位差 +2.5pp），配方变更 7/21 与 19/21
+#     （旧口径恒 21/21）⇒ 略偏正；边际门通过率 ctl 2~5/8、long 7~8/8。
+#   ⇒ 两口径证据方向不一致、都未确证。
+#   2026-10-12 裁定（主控）：**默认关闭**。理由——收益未确证，而代价是确定的：
+#   边际门不过时本轮丢弃 PPO 权重并保留旧配方（ctl 通过率仅 2~5/8，收敛明显变慢），
+#   拿"确定变慢"换"可能更好"不成立。机制与测试全部保留，复检/实验时显式开启：
+#     train_factor_miner(..., cfg={"robust_select": True})
+ROBUST_SELECT = False
+# 验证段子窗数 K（≥ROBUST_MIN_SUBWINDOWS 才算"可用"）
+ROBUST_SUBWINDOWS = 4
+# 稳健统计量："min"（默认，maximin：最差子窗的分）/ "median" /
+# "mean_minus_lambda_std"（对照口径，见 _robust_score 的占优性论证与
+# .optim/rs_lambda_sweep.py 的实测：后两者分别丢水平信息、违反一阶占优）
+ROBUST_STAT = "min"
+# 仅当 ROBUST_STAT="mean_minus_lambda_std" 时生效（对照/复检用；λ=1 即"均值−1σ"）
+ROBUST_LAMBDA = 1.0
+# 子窗数下限：可用子窗 < 此值 ⇒ 整体回退旧口径（并在 meta 记原因），不硬撑
+ROBUST_MIN_SUBWINDOWS = 3
+# 每个子窗最少根数（不够就少切几个窗；防止极短验证段被切成一堆噪声窗）
+ROBUST_MIN_BARS_PER_SUBWINDOW = 20
+# 边际门：胜出者需比本轮候选分中位高出 margin_sigma × 候选分标准差
+ROBUST_MARGIN_SIGMA = 1.0
 
 # 轮次 decay 的"不适用"哨兵（evolve_rounds.decay 是 FLOAT NOT NULL，写不了 NULL）。
 # 为什么 -9.0 不会与真实值混淆：decay = 验证段 rank IC − 样本外 rank IC，两个
@@ -121,6 +177,19 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
     # E-EXP：学习率退火（与 train_drl 同口径）；默认关
     lr_anneal = bool(cfg.get("lr_anneal", False))
     lr_final_ratio = float(cfg.get("lr_final_ratio", 0.2))
+    # 2026-10 稳健选择（配方选择机制过拟合修复，见模块常量块）：
+    # 代码常量是产品口径（参数软件强制），cfg 覆盖仅供测试/A-B 复检（引擎不传）。
+    _robust_cfg = cfg.get("robust_select")
+    robust_select = (ROBUST_SELECT if _robust_cfg is None else bool(_robust_cfg))
+    robust_k = max(1, int(cfg.get("robust_k", ROBUST_SUBWINDOWS)))
+    robust_stat = str(cfg.get("robust_stat", ROBUST_STAT) or ROBUST_STAT)
+    if robust_stat not in ("min", "median", "mean_minus_lambda_std"):
+        raise ValueError(f"未知稳健统计量 robust_stat={robust_stat!r}"
+                         "（可选 min / median / mean_minus_lambda_std）")
+    robust_lam = float(cfg.get("robust_lambda", ROBUST_LAMBDA))
+    robust_margin_sigma = float(cfg.get("robust_margin_sigma", ROBUST_MARGIN_SIGMA))
+    robust_min_bars = max(1, int(cfg.get("robust_min_bars",
+                                         ROBUST_MIN_BARS_PER_SUBWINDOW)))
     # 训练目标口径（2026-09-29 成本对齐修复）：
     #   "ic"  = 旧行为（|rank_ic| × √(1/turnover)），抽象选择质量，与真实回测收益脱节
     #   "net" = 验证段可交易净收益（方向收益 − 换手成本）× scale，对齐"扣成本后能赚多少"
@@ -165,6 +234,10 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
     # （持续进化引擎用），权重必须 deepcopy——否则训练原地修改 best_agent，
     # 回退保护失效。续训只换起点，OOS 安检/回退比较等防线照常生效。
     base_agent = cfg.get("base_agent")
+    # 2026-10 稳健选择：只有**真正接入成功**的基础模型才能当"在训锚点"参与
+    # 边际门（维度不匹配/接入异常时 base_agent 仍非 None，但它的策略不能用来
+    # 决策，否则 _greedy_select 会拿维度不符的网络跑 greedy）。
+    base_agent_ok = False
     if base_agent is not None:
         try:
             if base_agent.state_dim == agent.state_dim and base_agent.n_actions == agent.n_actions:
@@ -175,6 +248,7 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
                 agent.actor.lr = float(cfg.get("lr_actor", 3e-3))
                 agent.critic.lr = float(cfg.get("lr_critic", 6e-3))
                 agent.epsilon = 0.4
+                base_agent_ok = True
             else:
                 log.warning("[factor_miner] 基础模型维度不匹配(%s vs %s)，忽略，从零训练",
                             getattr(base_agent, "state_dim", "?"), agent.state_dim)
@@ -185,8 +259,11 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
 
     # 训练循环（PPO 批量收集 + 多轮 mini-batch）
     history: list[dict] = []
-    best_fitness = -1e9
+    best_fitness = -1e9          # 旧口径：各轮 fitness 的真实最优（history 曲线语义不变）
+    best_metric = -1e9           # 选择口径：稳健评分（关闭稳健时恒等于 fitness）
     best_agent: Optional[ACAgent] = None
+    best_episode = 0
+    candidates: list[dict] = []  # 逐轮候选明细（meta["robust_select"] 用）
     from concurrent.futures import ThreadPoolExecutor
 
     def _collect_one(args: tuple) -> dict:
@@ -236,12 +313,34 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
             # E-EXP：greedy_evals>1 时对多个随机决策时点取平均——单点时点噪声
             # 大，选最优模型可能被"运气好的时点"误导（同样策略不同 t 的
             # fitness 可差数倍），平均后选模更稳。
-            fits = [_greedy_fitness(agent, env, action_masking) for _ in range(greedy_evals)]
-            fit = float(np.mean(fits))
-            if fit > best_fitness:
-                best_fitness = fit
+            evals = [_greedy_eval(agent, env, action_masking, robust_select,
+                                  robust_k, robust_stat, robust_lam, robust_min_bars)
+                     for _ in range(greedy_evals)]
+            fit = float(np.mean([e["fitness"] for e in evals]))
+            metric = float(np.mean([e["score"] for e in evals]))
+            if metric > best_metric:
+                best_metric = metric
+                best_episode = ep
                 # P2：JSON 往返改为 deepcopy（to_dict→from_dict 要序列化全部权重）
                 best_agent = copy.deepcopy(agent)
+            if fit > best_fitness:
+                best_fitness = fit
+            candidates.append({
+                "episode": int(ep),
+                "legacy_fitness": round(fit, 5),
+                "robust_score": round(metric, 6),
+                "applied": bool(all(e["applied"] for e in evals)),
+                "sub_scores": [round(float(x), 5) for x in evals[0]["sub_scores"]],
+                "sub_min": (None if evals[0]["sub_min"] is None
+                            else round(float(evals[0]["sub_min"]), 5)),
+                "sub_median": (None if evals[0]["sub_median"] is None
+                               else round(float(evals[0]["sub_median"]), 5)),
+                "k_used": int(evals[0]["k_used"]),
+                "bars": int(evals[0]["bars"]),
+                "bars_per": [int(x) for x in evals[0]["bars_per"]],
+                "selected": list(evals[0]["selected"]),
+                "reason": evals[0]["reason"],
+            })
             row = {
                 "episode": ep,
                 "fitness": round(fit, 5),
@@ -252,6 +351,13 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
                 # 依旧是一条 0 平线（口径改了也看不到）。best_fitness 初值
                 # -1e9 只在 episodes>=1 的第一轮之前存在，不会泄漏到返回值。
                 "best_fitness": round(best_fitness, 5),
+                # 2026-10 稳健选择新增（附加键，旧调用方只读上面几个键）：
+                # 本轮候选的**选择口径**分与其子窗摘要（报告核对用）；
+                # best_fitness 仍是旧口径的逐轮最优（历史语义不变）。
+                "robust_score": round(metric, 6),
+                "robust_applied": bool(evals[0]["applied"]),
+                "sub_min": (None if evals[0]["sub_min"] is None
+                            else round(float(evals[0]["sub_min"]), 5)),
                 "policy_loss": round(stats["policy_loss"], 6),
                 "value_loss": round(stats["value_loss"], 6),
                 "steps": int(np.mean([t["steps"] for t in trajs])),
@@ -269,13 +375,60 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
                 except Exception as e:  # noqa: BLE001
                     log.warning("[factor_miner] 进度回调异常: %s", e)
 
-    final_agent = best_agent or agent
-
     # run24：空 history 守卫（episodes=0/时间预算首轮即超时/异常时 history 可为空，
     # 调用方 evolve_engine L1313 直接 history[-1] 会 IndexError；strategy/meta 路径
     # 均有守卫，factor 路径补上）
     if not history:
         raise ValueError("RL 挖掘未产出任何训练轮次（history 为空），无法生成因子组合")
+
+    # ---- 2026-10 稳健选择②：best-of-N 边际门（降低"8 轮里挑最幸运那个"的选择偏差）----
+    # 候选分 = 各轮的选择口径分（稳健模式=多子窗 score，否则=旧口径 fitness）。
+    # 胜出者（argmax）必须比**本轮候选中位**高出 margin_sigma × 候选分标准差（σ），
+    # 否则判"本轮没有可区分的胜出者"：
+    #   * 有在训锚点（base_agent 接入成功）⇒ **本轮不换配方**：返回锚点模型/配方。
+    #     理由：best-of-N 的最大值本身就是上偏统计量，噪声级"改进"换配方正是
+    #     跨窗符号翻转的直接来源（每轮都换一个只在本窗走运的配方）；
+    #   * 无锚点（首轮 / 引擎的 from-scratch 重置轮）⇒ 没有可保留的配方，仍采用
+    #     胜出者（meta 记 margin_passed=False，供报告核对），否则管线无法重启。
+    # 回退：ROBUST_SELECT=False / cfg["robust_select"]=False ⇒ 整段跳过（旧行为）。
+    _gate = _margin_gate(best_metric, [c["robust_score"] for c in candidates],
+                         robust_margin_sigma)
+    field_median, field_std = _gate["median"], _gate["std"]
+    margin_required, margin_actual = _gate["required"], _gate["actual"]
+    margin_passed = bool(robust_select and _gate["passed"])
+    # 旧口径对照：若按单窗 fitness 选，会选哪一轮（报告里直接对照两种口径的分歧）
+    legacy_pick = max(candidates, key=lambda c: c["legacy_fitness"]) if candidates else None
+    robust_pick = next((c for c in candidates if c["episode"] == best_episode), None)
+
+    incumbent_eval: Optional[dict] = None
+    incumbent_kept = False
+    if robust_select and base_agent_ok and not margin_passed:
+        # 同轮、同验证窗、同口径的"锚点复评"（锚点配方在**本次**验证窗上的分，
+        # 而不是历史落库的那个数）——报告里可与挑战者直接对照。
+        try:
+            incumbent_eval = _greedy_eval(base_agent, env, action_masking, True,
+                                          robust_k, robust_stat, robust_lam,
+                                          robust_min_bars)
+        except Exception as e:  # noqa: BLE001
+            log.warning("[factor_miner] 锚点配方复评失败（本轮仍保留锚点）: %s", e)
+        incumbent_kept = True
+        log.info("[factor_miner] 稳健选择：本轮无显著胜出者（胜出 %+.4f vs 中位 %+.4f，"
+                 "需 ≥%+.4f），保留在训锚点配方（不换配方）",
+                 best_metric, field_median, margin_required)
+    final_agent = base_agent if incumbent_kept else (best_agent or agent)
+    if incumbent_kept:
+        # 本轮返回的是锚点配方 ⇒ 落库/锚点比较用的 fitness 也必须是**锚点**的
+        # （否则引擎会拿挑战者的分去描述锚点模型）。history 的逐轮 fitness 不动，
+        # 只把最后一行 best_fitness 改成"本轮实际返回值"的口径（该路径为新增，
+        # 旧调用方与既有不变量只在无锚点路径上生效）。
+        _inc_fit = (float(incumbent_eval["fitness"]) if incumbent_eval is not None
+                    else float(best_fitness))
+        history[-1]["best_fitness"] = round(_inc_fit, 5)
+        history[-1]["robust_rejected"] = True
+    decision = ("legacy" if not robust_select
+                else "incumbent_no_margin" if incumbent_kept
+                else "winner" if margin_passed
+                else "winner_no_anchor")
 
     # 最终决策：greedy 跑一个完整 episode，选因子 + 组合权重 + 组合合成
     selected, weights, combo = _fm_finalize(final_agent, env, action_masking)
@@ -362,6 +515,64 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
         "oos_turnover": (None if oos_diag["turnover"] is None
                          else round(float(oos_diag["turnover"]), 6)),
         "position_ratio": round(position_ratio, 6),
+        # 2026-10 稳健选择：子窗评分明细 / 是否因稳健性被否决 / 与旧口径的对照
+        # （只做诊断与复检核对，不参与除"选哪个配方"以外的任何判定）
+        "robust_select": {
+            "enabled": bool(robust_select),
+            # applied = 至少一个候选真正走了多子窗口径（否则整段回退旧口径）
+            "applied": bool(any(c["applied"] for c in candidates)),
+            "metric": ("legacy_single_val" if not robust_select
+                       else f"subwindow_{robust_stat}"),
+            "stat": robust_stat,
+            "k_requested": robust_k,
+            "k_used": int(robust_pick["k_used"]) if robust_pick else 0,
+            "bars_per_subwindow": (list(robust_pick["bars_per"]) if robust_pick else []),
+            "lambda": robust_lam,
+            "min_subwindows": ROBUST_MIN_SUBWINDOWS,
+            "min_bars_per_subwindow": robust_min_bars,
+            "val_bars": int(n_val - n_train),
+            "margin_sigma": robust_margin_sigma,
+            "field_n": int(_gate["n"]),
+            "field_median": (None if not _gate["n"] else round(field_median, 6)),
+            "field_std": (None if not _gate["n"] else round(field_std, 6)),
+            "margin_required": (None if not _gate["n"] or not np.isfinite(margin_required)
+                                else round(margin_required, 6)),
+            "margin_actual": (None if not _gate["n"] or not np.isfinite(margin_actual)
+                              else round(margin_actual, 6)),
+            "margin_passed": bool(margin_passed),
+            # 是否因稳健性被否决（无显著胜出者 ⇒ 保留在训锚点、不换配方）
+            "rejected_by_margin": bool(incumbent_kept),
+            "decision": decision,
+            "winner_episode": int(best_episode),
+            "winner_robust_score": round(float(best_metric), 6),
+            "winner_legacy_fitness": (None if robust_pick is None
+                                      else robust_pick["legacy_fitness"]),
+            "winner_sub_scores": ([] if robust_pick is None
+                                  else robust_pick["sub_scores"]),
+            # 与旧口径的对照：旧口径（单窗 fitness 的逐轮最优）会选哪一轮
+            "legacy_pick": (None if legacy_pick is None else {
+                "episode": legacy_pick["episode"],
+                "legacy_fitness": legacy_pick["legacy_fitness"],
+                "robust_score": legacy_pick["robust_score"],
+                "sub_scores": legacy_pick["sub_scores"],
+            }),
+            "legacy_vs_robust_same_episode": bool(
+                legacy_pick is not None and legacy_pick["episode"] == best_episode),
+            # 同轮同窗复评的锚点（挑战者 vs 锚点，同一口径；无锚点/未触发时为 None）
+            "incumbent": (None if incumbent_eval is None else {
+                "legacy_fitness": round(float(incumbent_eval["fitness"]), 5),
+                "robust_score": round(float(incumbent_eval["score"]), 6),
+                "sub_scores": [round(float(x), 5)
+                               for x in incumbent_eval["sub_scores"]],
+                "selected": list(incumbent_eval["selected"]),
+            }),
+            # 本轮落库 fitness 的来源（返回锚点配方时由锚点复评给出）
+            "round_fitness_source": ("incumbent" if incumbent_kept
+                                     else "legacy_best_over_episodes"),
+            "round_fitness": round(float(history[-1]["best_fitness"]), 5),
+            # 逐轮候选明细（子窗分向量是核对"是否只在单窗好"的直接证据）
+            "candidates": candidates,
+        },
     }
     log.info("[factor_miner] 口径=%s(clip=%s) 验证段：turnover=%.4f gross=%s cost=%s "
              "net=%s → best_fitness=%.4f；position_ratio=%.4f；decay=%s（val_ic=%s "
@@ -374,6 +585,23 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
              f"{decay:+.4f}" if not decay_reason else f"n/a({decay_reason})",
              meta["val_rank_ic"], meta["oos_rank_ic"],
              "" if not decay_reason else f"；{decay_reason}")
+    # 稳健选择摘要（一行）：口径/子窗/胜出者/边际/决定 + 旧口径会选谁
+    _rs = meta["robust_select"]
+    _wsub = ",".join(f"{x:+.3f}" for x in _rs["winner_sub_scores"]) or "n/a"
+    _lpk = _rs["legacy_pick"]
+    log.info("[factor_miner] 稳健选择：%s K=%d(实用 %d/段 %d 根) λ=%.2f 边际=%.2fσ；"
+             "胜出 ep=%d 稳健分=%+.4f 子窗=[%s]（旧口径分=%s）；候选中位=%s σ=%s "
+             "边际实得=%s → %s；旧口径会选 ep=%s（稳健分=%s）%s",
+             _rs["metric"], _rs["k_requested"], _rs["k_used"], _rs["val_bars"],
+             _rs["lambda"], _rs["margin_sigma"], _rs["winner_episode"],
+             _rs["winner_robust_score"], _wsub, _rs["winner_legacy_fitness"],
+             _rs["field_median"], _rs["field_std"], _rs["margin_actual"],
+             ("通过→采用胜出者" if _rs["margin_passed"] else
+              "未通过→保留锚点配方" if _rs["rejected_by_margin"] else
+              "未通过→无锚点，仍采用胜出者"),
+             ("n/a" if _lpk is None else _lpk["episode"]),
+             ("n/a" if _lpk is None else _lpk["robust_score"]),
+             "" if _rs["enabled"] else "（稳健开关关闭：本行为旧口径回退）")
     return {
         "agent": final_agent,
         "history": history,
@@ -529,17 +757,126 @@ def _implied_position_ratio(combo: pd.Series, n_val: int) -> float:
     return float(np.mean(np.abs(pos) > 0.0))
 
 
-def _greedy_fitness(agent: ACAgent, env: FactorMiningEnv,
-                    action_masking: bool = False) -> float:
-    """确定性策略跑一个 episode 的最终组合 fitness（验证段评估）。"""
+def _robust_score(sub_fitness, stat: str = ROBUST_STAT,
+                  lam: float = ROBUST_LAMBDA) -> float:
+    """稳健评分：由 K 个子窗 fitness 合成一个标量（选择口径）。
+
+    **为什么默认 min（maximin），而不是 mean−λ·std / median**（选型证据见
+    .optim/rs_lambda_sweep.py，全部可复跑）：
+
+      * 目标就是"配方必须在每个子窗都成立"（跨窗不稳健 = 不可部署的实测根因，
+        见模块顶部注释）⇒ 取**最差子窗的分**作评分，正是 maximin 的直接实现；
+      * `mean − λ·std` **违反一阶占优**：某候选在每个子窗都不差于另一个，却可能
+        被排在后面——因为 λ·std 同时惩罚**上行**分散（某一窗特别好会被当成
+        "不一致"）。合成实证：候选 C=[20.0, 0.1, 0.1, 0.0975]（四窗全为正、且逐窗
+        ≥ D）、D=[5.0, 0.025, 0.025, 0.0244] ⇒ mean−1σ 给 C=−3.541 < D=−0.886，
+        即**把逐窗都更好的配方毙掉**（σ 由 SW0 的大幅度主导）。这正是交付报告里
+        "稳健评分把好配方也毙了"的风险，min 不会（min(C)=0.0975 > min(D)=0.0244）；
+      * `median` 同样丢水平信息，但对"两窗极好两窗极差"的候选过于宽容
+        （K=4 时只看中间两窗），与本轮要消灭的"只在部分窗为王"缺陷不对齐；
+      * min 的已知代价：评分只由最差子窗决定（单点噪声敏感、水平信息丢失）。
+        缓解手段是子窗本身是段内均值（≥20 根、生产上 100~330 根）＋ 后面的
+        "胜出边际"门（分不清就保留锚点），并且 min/median/mean−λstd 三者都留在
+        本函数里可用（cfg["robust_stat"]）供复检对照。
+
+    不可用输入（空/全非有限）→ nan（调用方据此回退旧口径，绝不写 0.0 冒充）。
+    """
+    a = np.asarray([float(x) for x in (sub_fitness or [])], dtype=float)
+    a = a[np.isfinite(a)]
+    if a.size == 0:
+        return float("nan")
+    if stat == "min":
+        return float(a.min())
+    if stat == "median":
+        return float(np.median(a))
+    if stat == "mean_minus_lambda_std":
+        return float(a.mean() - float(lam) * a.std())
+    raise ValueError(f"未知稳健统计量: {stat!r}")
+
+
+def _margin_gate(winner_score: float, field_scores,
+                 sigma: float = ROBUST_MARGIN_SIGMA) -> dict:
+    """best-of-N 的"胜出边际"门：胜出者需比本轮候选分的**中位**高出 ≥ sigma·σ。
+
+    统计含义：best-of-N 的最大值是**上偏**统计量——即便 N 个候选取自同一个分布，
+    最大值也会比中位高约 1σ（N=8 时 E[max−median]≈1.0σ）⇒ "谁是 max" 本身不足以
+    证明"谁更好"。门限把"明显好于这一批"与"这一批里的最大值"分开。
+    返回 {"median","std","required","actual","passed","n"}；空输入 → 全 nan、
+    passed=False（调用方按"无候选"处理，绝不写 0.0 冒充"刚好达标"）。
+    浮点容差：N=2 时 σ 与 |best−median| 数学上相等（仅差 1 ulp），不加容差会抖动。
+    """
+    a = np.asarray([float(x) for x in (field_scores or [])], dtype=float)
+    a = a[np.isfinite(a)]
+    if a.size == 0:
+        return {"median": float("nan"), "std": float("nan"), "required": float("nan"),
+                "actual": float("nan"), "passed": False, "n": 0}
+    med = float(np.median(a))
+    std = float(a.std())
+    required = float(sigma) * std
+    actual = float(winner_score) - med
+    tol = 1e-12 * max(1.0, abs(med))
+    return {"median": med, "std": std, "required": required, "actual": actual,
+            "passed": bool(actual > 0.0 and (actual - required) >= -tol),
+            "n": int(a.size)}
+
+
+def _greedy_eval(agent: ACAgent, env: FactorMiningEnv, action_masking: bool = False,
+                 robust: bool = True, k: int = ROBUST_SUBWINDOWS,
+                 stat: str = ROBUST_STAT, lam: float = ROBUST_LAMBDA,
+                 min_bars: int = ROBUST_MIN_BARS_PER_SUBWINDOW) -> dict:
+    """确定性策略跑一个 episode → 候选配方 + 两种口径的评分明细。
+
+    返回 {"fitness", "score", "applied", "sub_scores", "sub_min", "sub_median",
+          "selected", "k_used", "bars", "bars_per", "reason"}：
+      fitness = **旧口径**（整段验证窗 fitness，= env 的 final_fitness，与
+                history/锚点比较的口径一致）；
+      score   = **选择口径**：robust=True 且子窗可用（k_used ≥ 下限）时
+                = _robust_score(子窗分)，否则退回 fitness（applied=False + reason）。
+    """
     state = env.reset()
+    info: dict = {}
     for _ in range(env.max_steps * 3 + 1):
         mask = env.valid_actions() if action_masking else None
         action = agent.greedy_action(state, mask=mask)
         state, _r, done, info = env.step(action)
         if done:
-            return float(info.get("final_fitness", 0.0))
-    return 0.0
+            break
+    fit = float(info.get("final_fitness", 0.0))
+    out = {"fitness": fit, "score": fit, "applied": False, "sub_scores": [],
+           "sub_min": None, "sub_median": None, "k_used": 0, "bars": 0,
+           "bars_per": [], "selected": list(info.get("selected") or []), "reason": ""}
+    if not robust:
+        out["reason"] = "robust_select=False（旧口径：单窗 fitness 选模）"
+        return out
+    sw = env.subwindow_parts(k=k, min_bars=min_bars)
+    if sw is None:
+        out["reason"] = "未选出因子（无子窗可评）"
+        return out
+    subs = [float(p["fitness"]) for p in sw["sub"]]
+    out.update(sub_scores=subs, sub_min=min(subs),
+               sub_median=float(np.median(subs)), k_used=int(sw["k_used"]),
+               bars=int(sw["bars"]), bars_per=[int(x) for x in sw["bars_per"]],
+               reason=sw["reason"] or ("" if sw["k_used"] >= ROBUST_MIN_SUBWINDOWS
+                                       else f"可用子窗 {sw['k_used']} < 下限 "
+                                            f"{ROBUST_MIN_SUBWINDOWS}，回退旧口径"))
+    if sw["k_used"] >= ROBUST_MIN_SUBWINDOWS:
+        sc = _robust_score(subs, stat, lam)
+        if np.isfinite(sc):
+            out["score"] = sc
+            out["applied"] = True
+        else:
+            out["reason"] = "子窗分非有限，回退旧口径"
+    return out
+
+
+def _greedy_fitness(agent: ACAgent, env: FactorMiningEnv,
+                    action_masking: bool = False) -> float:
+    """确定性策略跑一个 episode 的最终组合 fitness（验证段评估，旧口径）。
+
+    保留为独立入口（语义与历史一致：整段验证窗 fitness）；稳健选择走
+    `_greedy_eval`（同一次 rollout 的 score 字段）。
+    """
+    return float(_greedy_eval(agent, env, action_masking, robust=False)["fitness"])
 
 
 def _greedy_select(agent: ACAgent, env: FactorMiningEnv,
