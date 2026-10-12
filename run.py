@@ -11,6 +11,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+# 2026-10 占用优化：限制 BLAS/OMP 线程（须早于 numpy 首次导入才生效；默认 min(4,核数)，
+# 可用 CAT_BLAS_THREADS 覆盖）。让出核心给交易循环，避免训练期行情/风控抖动。
+from core.runtime_tuning import install_thread_limits as _install_thread_limits
+
+_install_thread_limits()
+
 
 def cmd_cost_scan(args: argparse.Namespace) -> None:
     """成本压力测试（P1-4）：同一策略在费用/滑点放大倍数下的敏感性扫描。"""

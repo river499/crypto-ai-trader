@@ -140,6 +140,15 @@ async def lifespan(app: FastAPI):
         await settings.prewarm_proxy()
     except Exception as e:  # noqa: BLE001
         log.warning("[main] 代理预热失败: %s", e)
+    # 2026-10 占用优化：启动预热完成后冻结启动期长生命周期对象（缩小 GC 扫描集合，
+    # 降低长期运行进程的 GC 停顿；对象释放仍由引用计数负责）
+    try:
+        from core.runtime_tuning import freeze_gc
+        _frozen = freeze_gc()
+        if _frozen:
+            log.info("[startup] GC 永久代已冻结 %d 个长生命周期对象", _frozen)
+    except Exception as e:  # noqa: BLE001
+        log.debug("[startup] GC freeze 跳过: %s", e)
     if settings.trading_auto_start:
         # 自动启动失败（实盘密钥错误/网络不可达等）仅告警降级：
         # 曾直接抛异常使整个 Web UI 起不来，连修复配置的页面都不可用

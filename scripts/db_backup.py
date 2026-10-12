@@ -82,16 +82,38 @@ def verify_backup(path: Path, name: str) -> tuple[bool, dict]:
         return False, info
 
 
-def clean_old(keep_days: int) -> list[str]:
-    """删除超过保留期的备份，返回清理的文件名。"""
-    removed = []
+def clean_old(keep_days: int, *, dry_run: bool = False) -> list[str]:
+    """删除超过保留期的备份（含 -wal/-shm 伴生文件与遗留 _verify_* 临时库），返回清理的文件名。
+
+    2026-10 占用优化：
+    - 此前只 glob `*.db`：备份被删后其 `-wal/-shm` 伴生文件永留（空转占位）；
+    - `_verify_*` 恢复演练遗留的临时库/伴生文件同样无主；
+    - dry_run=True 只统计不删除（便于先看能回收多少）。
+    """
+    removed: list[str] = []
     cutoff = time.time() - keep_days * 86400
     if not BACKUP_DIR.exists():
         return removed
+
+    def _drop(f: Path) -> None:
+        if not dry_run:
+            f.unlink(missing_ok=True)
+        removed.append(f.name)
+
     for f in BACKUP_DIR.glob("*.db"):
         if f.stat().st_mtime < cutoff:
-            f.unlink(missing_ok=True)
-            removed.append(f.name)
+            _drop(f)
+    # 伴生文件：无同名 .db 或已过期的 -wal/-shm + 遗留 _verify_* 临时库
+    for f in list(BACKUP_DIR.glob("*.db-wal")) + list(BACKUP_DIR.glob("*.db-shm")) + \
+            list(BACKUP_DIR.glob("_verify_*")):
+        if f.name in removed or f.name.removesuffix("-wal").removesuffix("-shm") in removed:
+            _drop(f)
+            continue
+        stem = f.name.split("-")[0]
+        base = BACKUP_DIR / stem
+        if f.name.startswith("_verify_") or not base.exists():
+            if f.stat().st_mtime < cutoff:
+                _drop(f)
     return removed
 
 
@@ -152,10 +174,22 @@ def main() -> int:
     ap.add_argument("--vacuum", action="store_true", help="备份前先 VACUUM")
     ap.add_argument("--prune-equity-days", type=int, default=0,
                     help="删除 trader.db 中超过 N 天的 EquitySnapshot（0=跳过；建议 90）")
+    ap.add_argument("--prune-only", action="store_true",
+                    help="只执行保留期清理（不新建备份）——供定时任务单独回收磁盘")
+    ap.add_argument("--prune-dry-run", action="store_true",
+                    help="配合 --prune-only：只列出将被清理的文件，不实际删除")
     args = ap.parse_args()
 
     if args.verify:
         return run_verify()
+
+    if args.prune_only:
+        removed = clean_old(args.keep_days, dry_run=args.prune_dry_run)
+        print(f"[backup] 保留期清理（> {args.keep_days} 天，dry_run={args.prune_dry_run}）"
+              f"：{len(removed)} 个文件")
+        for n in removed:
+            print(f"  - {n}")
+        return 0
 
     if args.vacuum:
         v = vacuum_main()
