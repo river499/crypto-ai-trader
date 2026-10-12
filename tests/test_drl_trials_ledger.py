@@ -67,7 +67,8 @@ def test_record_writes_all_required_fields_as_valid_json(tmp_path):
     assert rec["select_score"] is None
     assert rec["ts"] > 0 and rec["schema"] == tl.LEDGER_SCHEMA
     # 未提供的必填字段写 None（不写 0.0 冒充"没测"）
-    for k in ("report_score", "oos_ret", "rank_ic", "icir", "valid", "publish_ok"):
+    for k in ("report_score", "oos_ret", "rank_ic", "icir", "valid", "publish_ok",
+              "weights"):
         assert rec[k] is None, (k, rec[k])
 
 
@@ -396,3 +397,110 @@ def test_last_round_no_reads_max_round(tmp_path):
     for i in (1, 4, 2):
         tl.default_ledger(p, round_no=i).record("episode", candidate_id=f"ep{i}")
     assert tl.last_round_no(p) == 4
+
+
+# ===================== 5) v2：权重入库 + v1 优雅降级 =====================
+
+def _v2_row(**kw) -> dict:
+    """造一条 v2 轮级行（默认权重与因子一一对应）。"""
+    row = {"schema": 2, "round_no": 1, "stage": "report", "candidate_id": "round",
+           "factors": ["a", "b"], "weights": {"a": 0.5, "b": -0.25},
+           "select_score": 0.1, "publish_ok": True}
+    row.update(kw)
+    return row
+
+
+def test_schema_is_v2_and_weights_is_required_field(tmp_path):
+    """schema 1→2：`weights` 进入必填字段，落盘记录带 schema=2 与权重。"""
+    assert tl.LEDGER_SCHEMA == 2
+    assert "weights" in tl.REQUIRED_FIELDS
+    p = tmp_path / "trials.jsonl"
+    led = tl.default_ledger(p, round_no=1)
+    assert led.info()["schema"] == 2
+    led.record("episode", candidate_id="ep1", factors=["a", "b"],
+               weights={"a": 0.5, "b": -0.25}, decision_t=300)
+    rec = tl.read_records(p)[0]
+    assert rec["schema"] == 2
+    assert rec["weights"] == {"a": 0.5, "b": -0.25} and rec["decision_t"] == 300
+    assert tl.weights_status(rec) == (tl.WEIGHTS_OK, "")
+    assert tl.weights_of(rec) == {"a": 0.5, "b": -0.25}
+    # 权重为 numpy 标量也必须是合法 JSON（不写 NaN）
+    led.record("episode", candidate_id="ep2", factors=["a"],
+               weights={"a": np.float64(0.25)})
+    raw = p.read_text(encoding="utf-8")
+    assert "NaN" not in raw and json.loads(raw.splitlines()[-1])["weights"] == {"a": 0.25}
+
+
+def test_weights_status_graceful_degradation_matrix():
+    """读取方降级矩阵：ok / missing(v1) / empty / mismatch —— **绝不**补等权或 0。"""
+    # ok：一一对应
+    assert tl.weights_status(_v2_row())[0] == tl.WEIGHTS_OK
+    assert tl.weights_of(_v2_row()) == {"a": 0.5, "b": -0.25}
+    # ok 但顺序不同 ⇒ 仍可用，reason 提示顺序（不误判为坏数据）
+    st, why = tl.weights_status(_v2_row(weights={"b": -0.25, "a": 0.5}))
+    assert st == tl.WEIGHTS_OK and "顺序" in why
+    assert list(tl.weights_of(_v2_row(weights={"b": -0.25, "a": 0.5}))) == ["b", "a"]
+    # v1 旧记录：没有 weights 键 ⇒ missing（且 reason 指明 v1）
+    v1 = {"schema": 1, "round_no": 1, "stage": "report", "factors": ["a", "b"]}
+    st, why = tl.weights_status(v1)
+    assert st == tl.WEIGHTS_MISSING and "v1" in why, (st, why)
+    assert tl.weights_of(v1) is None
+    # 该 stage 不承载配方（gate 行）⇒ empty
+    assert tl.weights_status(_v2_row(weights=None, factors=[]))[0] == tl.WEIGHTS_EMPTY
+    assert tl.weights_status(_v2_row(weights={}))[0] == tl.WEIGHTS_EMPTY
+    assert tl.weights_of(_v2_row(weights={})) is None
+    # 对不上 ⇒ mismatch（长度/名字/类型），一律 None
+    for bad in ({"a": 0.5}, {"a": 0.5, "b": 0.1, "c": 0.0}, {"a": 0.5, "c": 0.1},
+                {"a": "x", "b": 0.1}, [0.5, 0.1]):
+        row = _v2_row(weights=bad)
+        assert tl.weights_status(row)[0] == tl.WEIGHTS_MISMATCH, bad
+        assert tl.weights_of(row) is None, bad
+    assert tl.weights_status(_v2_row(factors=[]))[0] == tl.WEIGHTS_MISMATCH
+    assert tl.weights_status(None)[0] == tl.WEIGHTS_MISMATCH
+    # 退化输入永不抛
+    for row in (None, {}, {"weights": 3}, {"weights": {"a": None}, "factors": ["a"]}):
+        tl.weights_status(row)
+        tl.weights_of(row)
+
+
+def test_weights_coverage_counts_and_is_exposed_in_rolling_report(tmp_path):
+    """覆盖度：多少轮可精确复现；`rolling_report()["weights"]` 与日志摘要都要写出来。"""
+    p = tmp_path / "trials.jsonl"
+    led = tl.default_ledger(p, round_no=1)
+    led.record("report", candidate_id="round", factors=["a"], weights={"a": 0.5},
+               select_score=1.0, publish_ok=True)
+    # 混一条 v1 旧行（同文件、同 stage）——读取方必须把它标注出来
+    with open(p, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"schema": 1, "round_no": 2, "stage": "report",
+                            "candidate_id": "round", "factors": ["b"],
+                            "select_score": -1.0, "publish_ok": False}) + "\n")
+    led.set_context(round_no=3)
+    led.record("report", candidate_id="round", factors=["b"], weights={"b": -0.5},
+               select_score=2.0, publish_ok=True)
+    cov = tl.weights_coverage(tl.round_records(p))
+    assert cov["with_weights"] == 2 and cov["legacy_missing"] == 1
+    assert cov["schema_versions"] == [1, 2] and cov["total"] == 3
+    roll = tl.rolling_report(p)
+    assert roll["weights"] == cov, "滚动报告必须带权重覆盖度（复算方据此判断样本量）"
+    assert roll["rounds"] == 3, "旧行仍参与分数统计（只是不能精确复现）"
+    txt = tl.format_distribution(tl.build_distribution([1.0], path=p))
+    assert "权重复现 2/3 轮" in txt and "v1 旧记录 1 轮无权重" in txt
+    assert tl.weights_coverage([])["total"] == 0
+    assert tl.weights_coverage(None)["with_weights"] == 0
+
+
+def test_mixed_v1_v2_file_reads_and_rolls_without_error(tmp_path):
+    """v1/v2 混存文件：读取、去重、滚动统计、日志摘要全都不炸。"""
+    p = tmp_path / "trials.jsonl"
+    rows = [_v2_row(round_no=1, select_score=1.0),
+            {"schema": 1, "round_no": 2, "stage": "report", "candidate_id": "round",
+             "factors": ["a"], "select_score": -1.0},
+            _v2_row(round_no=3, select_score=2.0)]
+    p.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n",
+                 encoding="utf-8")
+    assert len(tl.read_records(p)) == 3
+    assert len(tl.round_records(p)) == 3
+    st = tl.rolling_report(p)["select"][0]
+    assert st["n"] == 3 and st["flips"] == 2
+    assert tl.weights_of(tl.read_records(p)[1]) is None      # v1 行不伪造权重
+    assert tl.weights_of(tl.read_records(p)[0]) is not None

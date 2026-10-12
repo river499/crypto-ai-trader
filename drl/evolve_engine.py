@@ -2921,6 +2921,10 @@ class EvolveEngine(EvolveObservationsMixin):
                     # 与 _log_round 写的 gate 行同源，台账因此可按轮号跨 stage 聚合。
                     "round_no": int(self._factor_miner_status.get("episode", 0)) + 1,
                     "timeframe": self._effective_timeframe(),
+                    # 交易所随台账落盘：复现方要按 (exchange, symbol, timeframe) 从
+                    # data/klines.db 取同一窗数据（与 _fetch_latest_data 同源字段）
+                    "exchange": str(getattr(settings, "default_exchange", "binance")
+                                    or "binance"),
                 },
                 # 不传 on_progress 避免回调跨线程
             )

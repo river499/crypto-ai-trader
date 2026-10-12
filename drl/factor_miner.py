@@ -459,6 +459,10 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
             ledger.record(
                 "episode", candidate_id=f"ep{ep}", provisional=True,
                 factors=list(evals[0]["selected"]),
+                # v2：该候选**自己的**权重（与 factors 同序）+ 其决策时点 ⇒ 单条候选
+                # 也能被逐位重建（不复现整轮也不需要别的信息）
+                weights=dict(evals[0]["weights"]),
+                decision_t=int(evals[0]["t"]),
                 select_score=round(metric, 6),
                 report_score=(None if report_fit is None else round(report_fit, 5)),
                 decision="not_chosen", select_reason=evals[0]["reason"],
@@ -633,7 +637,33 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
     _round_scores = [float(c["robust_score"]) for c in candidates]
     _within = trials_ledger.within_round_stats(_round_scores, winner=float(best_metric),
                                                deployed=_deployed_score)
+    # v2（2026-10）：权重 + 复现上下文入库——没有权重就只能用"等权约定"近似重建历史
+    # 配方（docs/分析-PBO体检-2026-10-12.md 的最大不确定性来源），有了它 + 窗口/段位
+    # 上下文，本轮所有分数可在第三方环境逐位重建（见 trials_ledger 模块 docstring）。
+    # `weights` 是 _fm_finalize 用的**全精度**权重（产生本行分数的就是它）；
+    # `weights_stored` 是引擎落库/级联用的 4 位小数量化副本（== result["weights"]）。
+    _weights = {str(k): float(v) for k, v in weights.items()}
+    _ctx = _ledger_context(
+        env, df, n=n, n_train=n_train, n_sel=n_sel, n_val=n_val, h=h,
+        ic_window=ic_window, max_steps=max_steps,
+        ratios={"train": train_ratio, "val": val_ratio,
+                "select": nested_select_ratio, "report": nested_report_ratio,
+                "train_eval": nested_train_eval_ratio},
+        fitness_mode=fitness_mode, cost_per_turn=cost_per_turn,
+        net_fitness_scale=net_fitness_scale, net_clip=bool(net_clip),
+        greedy_evals=greedy_evals, exchange=str(cfg.get("exchange", "") or ""),
+        decision_t=int(env._t))
     _common = dict(factors=[str(x) for x in selected],
+                   weights=dict(_weights),
+                   weights_stored={k: round(v, 4) for k, v in _weights.items()},
+                   context=_ctx,
+                   # 与 candidates 行对称的平铺决策时点（与 context["decision_t"] 同值、
+                   # 同一处求值；候选行也有 `decision_t`）
+                   decision_t=int(_ctx["decision_t"]),
+                   # 与 factors+weights **同一次决策状态**（decision_t）上的段位分：
+                   # 这两条才是"从台账权重能重建出来"的数（见 _val_parts/_report_parts）
+                   deployed_select_score=_num_of(_val_parts, "fitness"),
+                   deployed_report_score=_num_of(_report_parts, "fitness"),
                    select_score=round(_deployed_score, 6),
                    report_score=(None if _deployed_report is None
                                  else round(_deployed_report, 5)),
@@ -729,6 +759,14 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
         "oos_turnover": (None if oos_diag["turnover"] is None
                          else round(float(oos_diag["turnover"]), 6)),
         "position_ratio": round(position_ratio, 6),
+        # 2026-10 v2 台账配套：**部署配方**在其决策时点的选择段(B1)/报告段(B2)分。
+        # 与曲线口径 best_fitness 的区别：后者是"胜出候选在它自己的决策时点"的分
+        # （选择机制口径）；这里是"最终部署的那份权重"在同一状态上的分 ⇒ 它就是
+        # 台账 `deployed_select_score`/`deployed_report_score` 的来源，也是"只用台账
+        # weights 就能逐位重建"的那个数（复现路径见 drl/trials_ledger.py docstring）。
+        "deployed_select_fitness": _num_of(_val_parts, "fitness"),
+        "deployed_report_fitness": _num_of(_report_parts, "fitness"),
+        "deployed_decision_t": int(env._t),
         # 2026-10 nested：段位分离明细（选择段 B1 / 报告段 B2 的对照 + 选择乐观偏差）
         # —— "报告段分"是**从不参与选择**的那段数据上的分；"选择乐观偏差" =
         # 选择段分 − 报告段分（同一批候选、同一配方），本字段是结构性修复的量化证据。
@@ -1022,6 +1060,73 @@ def _publish_verdict(report: Optional[dict]) -> tuple[bool, str]:
     return False, (v["reason"] or "OOS 安检未通过")
 
 
+def _combo_weights(env: FactorMiningEnv, selected: Optional[list]) -> dict:
+    """决策时点（``env._t``）的组合权重：已实现滚动 IC 方向（负 IC 反向暴露）。
+
+    **单一实现**（`_fm_finalize` 与 `_greedy_eval` 共用，也是台账 `weights` 字段的来源）：
+    未实现 IC（|IC| ≤ 1e-6）给 0.01 极小权重；NaN → 0.0。与 `factor_env._combo_at_decision`
+    的权重算式**逐位同式**（同一 `_ics` 源、同一阈值、同一兜底），因此"台账里记的权重"
+    就是"产生这一行分数的那份权重"——这是 v2 台账可精确复现的前提。
+    返回 dict 按 `selected` 顺序（== 落库 `factors` 顺序）。
+
+    **入参契约（P0 事故教训，2026-10）**：`selected` 必须是**因子名**列表
+    （== `factor_env` 的 `info["selected"]` / `result["selected_factors"]`），
+    **不是列下标**。曾写成 `weights[env.cols[i]]`（把 `i` 当名字又当下标）⇒ 每轮第一次
+    候选评估就 `TypeError: list indices must be integers...` 崩训练主循环。传下标现在会
+    立刻 `ValueError`（`list.index` 找不到）——**报错好过静默算错**，别加"两种都收"的兼容。
+    """
+    weights: dict[str, float] = {}
+    for i in (selected or []):
+        ic = env._ics.iloc[env._t, env.cols.index(i)]     # i = 因子名（list.index）
+        ic = 0.0 if ic != ic else ic
+        weights[str(i)] = float(ic if abs(ic) > 1e-6 else 0.01)
+    return weights
+
+
+def _ledger_context(env: FactorMiningEnv, df: pd.DataFrame, *, n: int, n_train: int,
+                    n_sel: int, n_val: int, h: int, ic_window: int, max_steps: int,
+                    ratios: dict, fitness_mode: str, cost_per_turn: float,
+                    net_fitness_scale: float, net_clip: bool, greedy_evals: int,
+                    exchange: str, decision_t: int) -> dict:
+    """台账 v2 `context`：**复现该轮分数所需的最小上下文**（窗口 + 段位 + 口径 + 合成式）。
+
+    有了它，第三方只凭台账 + K 线库就能逐位重建本轮的
+    `deployed_select_score`/`deployed_report_score`/`oos_ret`/`rank_ic`（配方来自同记录的
+    `factors`+`weights`，数据来自 `window_start_ms/end_ms` 钉住的窗口，见模块 docstring
+    的复现路径）。
+    """
+    def _ms(ts) -> Optional[int]:
+        try:
+            return int(pd.Timestamp(ts).timestamp() * 1000)
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+    return {
+        "exchange": str(exchange or ""),
+        "h": int(h), "ic_window": int(ic_window), "max_steps": int(max_steps),
+        "train_ratio": float(ratios.get("train", 0.6)),
+        "val_ratio": float(ratios.get("val", 0.2)),
+        "nested": bool(env.nested),
+        "select_ratio": float(ratios.get("select", NESTED_SELECT_RATIO)),
+        "report_ratio": float(ratios.get("report", NESTED_REPORT_RATIO)),
+        "train_eval_ratio": float(ratios.get("train_eval", NESTED_TRAIN_EVAL_RATIO)),
+        "fitness_mode": str(fitness_mode),
+        "cost_per_turn": float(cost_per_turn),
+        "net_fitness_scale": float(net_fitness_scale),
+        "net_clip": bool(net_clip),
+        "greedy_evals": int(greedy_evals),
+        # 合成式（与 _fm_finalize / factor_env._combo_at_decision 同式）
+        "composite": "composite_factor(method='ic', z_mode='expanding')",
+        "n_bars": int(n), "n_train": int(n_train), "n_sel": int(n_sel),
+        "n_val": int(n_val),
+        # 窗口身份：按 ms 取数 ⇒ 台账追加新轮后旧轮仍可被逐位重建
+        "window_start_ms": _ms(df.index[0]) if len(df) else None,
+        "window_end_ms": _ms(df.index[-1]) if len(df) else None,
+        # 部署配方的决策时点（本轮 weights / deployed_* 分数就是这个时点的）
+        "decision_t": int(decision_t),
+    }
+
+
 def _implied_position_ratio(combo: pd.Series, n_val: int) -> float:
     """组合因子隐含持仓比例：样本外段 pos=sign(combo) 非零的 bar 占比（0-1）。
 
@@ -1212,9 +1317,11 @@ def _greedy_eval(agent: ACAgent, env: FactorMiningEnv, action_masking: bool = Fa
     """确定性策略跑一个 episode → 候选配方 + 两种口径的评分明细。
 
     返回 {"fitness", "score", "applied", "sub_scores", "sub_min", "sub_median",
-          "selected", "k_used", "bars", "bars_per", "reason"}：
+          "selected", "weights", "t", "k_used", "bars", "bars_per", "reason"}：
       fitness = **选择段口径**（nested 时 = B1；legacy 时 = 旧 val = 奖励评估段，
                 两者同值）——history/锚点比较用的就是它（与旧锚点同量纲可比）；
+      weights = 该候选在**本次 rollout 的决策时点**（`t`）的组合权重（台账 v2 落盘用；
+                与 factor_env._combo_at_decision 的权重逐位同式）；
       reward_fitness = env 奖励评估段的最终 fitness（= info["final_fitness"]；
                 legacy 下 == fitness；nested 下是训练段末段，PPO 真正优化的那个数）；
       report_fitness = **B2（报告段）** fitness：既不参与训练也不参与选择；
@@ -1243,6 +1350,8 @@ def _greedy_eval(agent: ACAgent, env: FactorMiningEnv, action_masking: bool = Fa
     out = {"fitness": fit, "score": fit, "applied": False, "sub_scores": [],
            "sub_min": None, "sub_median": None, "k_used": 0, "bars": 0,
            "bars_per": [], "selected": list(info.get("selected") or []), "reason": "",
+           # v2 台账：该候选自己的权重 + 决策时点（复现该候选分数所需）
+           "weights": _combo_weights(env, info.get("selected")), "t": int(env._t),
            "reward_fitness": reward_fit,
            "report_fitness": (None if rep_parts is None
                               else float(rep_parts["fitness"])),
@@ -1372,6 +1481,8 @@ def _fm_finalize(final_agent, env, action_masking: bool):
 
     2026-10 限本标挖掘：weights 键是 env 过滤后的裸因子名，合成必须用 env.mat
     （行数不变、列已对齐裸名）——外部多标矩阵列名带前缀会找不到列（曾 combo 大亏）。
+    权重算式走 `_combo_weights`（**单一实现**：与 env 内部记账、与台账 v2 的 weights 同源，
+    保证"台账里记的权重"就是"产生这些分数的权重"）。
     """
     # ---- 最终决策：greedy 跑一个完整 episode ----
     decision = _greedy_select(final_agent, env, action_masking)
@@ -1380,11 +1491,7 @@ def _fm_finalize(final_agent, env, action_masking: bool):
         raise ValueError("RL 未选出任何因子（奖励未学出来），请调整参数或检查数据")
 
     # 组合权重：决策时点已实现的滚动 IC 方向（负 IC 反向暴露）
-    weights: dict[str, float] = {}
-    for i in selected:
-        ic = env._ics.iloc[env._t, env.cols.index(i)]
-        ic = 0.0 if ic != ic else ic
-        weights[i] = ic if abs(ic) > 1e-6 else 0.01
+    weights = _combo_weights(env, selected)
     # 2026-10 限本标挖掘：weights 键是 env 过滤后的裸因子名（adx_14），
     # 外部 mat 仍是多标矩阵（列名带前缀）→ composite_factor 找不到列 → 报
     # "没有可用于合成的因子"。合成必须用 env 内部过滤后的 mat（env.mat，

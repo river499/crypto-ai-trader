@@ -31,7 +31,8 @@
 ## 记录语义（字段与 stage）
 必填字段见 `REQUIRED_FIELDS`（缺什么写 None，**绝不**用 0.0 冒充"没测"）。
 - `stage="episode"`：一次候选评估。`candidate_id="ep<ep>"`，`select_score` = 选择口径分，
-  `report_score` = B2（选择外）分，`decision` 为评估时刻默认 `not_chosen`（`provisional=True`）。
+  `report_score` = B2（选择外）分，`weights` = **该候选自己的**权重向量（与 `factors` 同序），
+  `decision_t` = 该候选的决策时点，`decision` 为评估时刻默认 `not_chosen`（`provisional=True`）。
 - `stage="select"`：本轮定案行。`decision="chosen"`；候选挑战者胜出时 `candidate_id="ep<ep>"`，
   边际门未过而保留锚点配方时为 `candidate_id="incumbent"` + `kept_incumbent=True`。
 - `stage="report"`：轮级记账行（`candidate_id="round"`），跨轮滚动统计的唯一数据源；
@@ -40,6 +41,47 @@
 - `stage="oos"`：样本外安检行（`candidate_id="round"`）：`oos_ret` + 门判定明细。
 - `stage="gate"`：**发布/回退**判定行（`candidate_id="round"`，由 evolve_engine 的
   `_log_round` 写入）：`decision ∈ {chosen, not_chosen, rolled_back}`，`reason` = 落库 status。
+
+## v2（2026-10）：权重入库 —— 让"精确复现"成为可能
+v1 只记 `factors`，权重缺失 ⇒ PBO/DSR 体检只能用**等权约定**重建历史配方
+（`docs/分析-PBO体检-2026-10-12.md`：符号 41/41 对，但秩相关弱 −0.09~+0.14、
+重建值系统性更负 1.49×/1.94×）。**v2 起每条承载配方的记录都带 `weights`
+（`{"factor": weight}`，与同记录 `factors` 同序）**：
+- 候选行（`stage="episode"`）：该候选**自己的**全精度权重；`decision_t` = 其决策时点；
+- 轮级行（`select`/`report`/`oos`）：**最终部署**配方的全精度权重 = 产生本行
+  `deployed_select_score`/`deployed_report_score`/`oos_ret`/`rank_ic` 的那一份；
+  另有 `weights_stored` = 引擎落库/级联用的 4 位小数量化副本
+  （== `train_factor_miner()["weights"]`，复现"部署态"用它）。
+
+**v1 → v2 兼容（读取方必须优雅降级）**：旧记录没有 `weights` 字段 ⇒
+`weights_status(rec)` 给出 `("missing", "v1 旧记录…")`、`weights_of(rec)` 返回 **None**；
+**绝不**用 0 或等权"补"一个权重（那是把"没记"伪装成"记了"）。`weights_coverage(rows)`
+给出"多少轮可精确复现"，`rolling_report()["weights"]` 一并带出，`format_distribution`
+的日志行末尾会写 `权重复现 x/y 轮`。`schema` 字段按记录写入（v1 行是 1、v2 行是 2）。
+
+**复现"这一轮的分数"所需的一切都在 v2 记录里**：`factors` + `weights` + 轮级 `context`
+（窗口首尾 ms、段位边界 n_train/n_sel/n_val、h/ic_window/口径开关/合成式/决策时点）。
+最小复现路径（只看台账 + K 线库，不需要模型权重文件）::
+
+    rec = read_records(path, stages=("report",))[-1]
+    ctx = rec["context"]
+    df = kline_store.load_df(exchange, rec["symbol"], rec["timeframe"],
+                             start_ms=ctx["window_start_ms"], end_ms=ctx["window_end_ms"])
+    env = FactorMiningEnv(compute_factor_matrix(df), df["close"],
+                          h=ctx["h"], ic_window=ctx["ic_window"], max_steps=ctx["max_steps"],
+                          train_ratio=ctx["train_ratio"], val_ratio=ctx["val_ratio"],
+                          nested=ctx["nested"], select_ratio=ctx["select_ratio"],
+                          report_ratio=ctx["report_ratio"], train_eval_ratio=ctx["train_eval_ratio"],
+                          fitness_mode=ctx["fitness_mode"], cost_per_turn=ctx["cost_per_turn"],
+                          net_fitness_scale=ctx["net_fitness_scale"], net_clip=ctx["net_clip"],
+                          symbol=rec["symbol"])
+    env._t = ctx["decision_t"]
+    env._selected = [env.cols.index(f) for f in rec["factors"]]
+    env._fitness_cache, env._combo_cache = {}, {}
+    env.segment_parts("select")["fitness"]     # == rec["deployed_select_score"]
+    env.segment_parts("report")["fitness"]     # == rec["deployed_report_score"]
+    combo = env._combo_at_decision()           # == 训练端 result["composite"]
+（实测逐位一致，偏差 0.0；见 tests/test_factor_miner_repro_from_ledger.py）
 """
 from __future__ import annotations
 
@@ -60,7 +102,8 @@ log = logging.getLogger(__name__)
 # ===================== 落盘位置（可配；代码常量，不新增 settings 字段） =====================
 # 产品口径是"参数软件强制"（tests/test_param_rename_lock 要求 getattr(settings, X) 的 X
 # 必须是真实字段）⇒ 台账位置不新增 settings 字段，只用：显式入参 / 环境变量 / 默认常量。
-LEDGER_SCHEMA = 1
+# schema 版本：1 = 只有 factors（无权重）；2 = 含 weights/weights_stored/context（可精确复现）
+LEDGER_SCHEMA = 2
 LEDGER_FILENAME = "trials.jsonl"
 LEDGER_ENV_VAR = "DRL_TRIALS_LEDGER"
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -81,8 +124,8 @@ ROUND_CANDIDATE_ID = "round"
 # 每条记录至少要有这些键（缺省写 None —— 不写 0.0 冒充"没测"）
 REQUIRED_FIELDS = (
     "ts", "round_no", "model", "symbol", "timeframe", "stage", "candidate_id",
-    "seed", "factors", "select_score", "report_score", "oos_ret", "decision",
-    "rank_ic", "icir", "valid", "publish_ok", "reason",
+    "seed", "factors", "weights", "select_score", "report_score", "oos_ret",
+    "decision", "rank_ic", "icir", "valid", "publish_ok", "reason",
 )
 
 # 读回时默认只看尾部 1MB（约 4k 行）：滚动统计只需最近 20/50 轮，不必整文件解析
@@ -294,6 +337,7 @@ class TrialLedger:
     # ---------- 便于自证/诊断 ----------
     def info(self) -> dict:
         return {"enabled": bool(self.enabled),
+                "schema": LEDGER_SCHEMA,
                 "path": (str(self.path) if self.path else None),
                 "written": int(self.written),
                 "failures": int(self.failures),
@@ -355,6 +399,91 @@ def read_records(path: Any, *, max_bytes: int = TAIL_READ_BYTES,
     if limit and limit > 0:
         out = out[-int(limit):]
     return out
+
+
+# ===================== 权重读回（v2）：缺权重必须优雅降级，绝不用等权/0 冒充 =====================
+
+# weights_status 的取值（读取方按它决定"这一轮能不能精确复现"）
+WEIGHTS_OK = "ok"                # weights 与 factors 一一对应（可精确复现该配方）
+WEIGHTS_MISSING = "missing"      # v1 旧记录：根本没有 weights 字段
+WEIGHTS_EMPTY = "empty"          # 该 stage 不承载配方（如 gate 行）⇒ 空
+WEIGHTS_MISMATCH = "mismatch"    # weights 与 factors 对不上（长度/名字/类型）⇒ 不可信
+
+
+def weights_status(rec: dict) -> tuple:
+    """一条记录的权重可用性：返回 ``(status, reason)``，status 见 WEIGHTS_* 常量。
+
+    **v1 → v2 兼容的唯一判据**：旧记录（没有 `weights` 键）返回
+    ``(WEIGHTS_MISSING, "v1 旧记录（schema<2）无 weights，无法精确复现该配方")``，
+    调用方据此把这一轮排除出"精确复现"集合，而**不是**拿等权或 0 补一个权重
+    （那会把"没记"伪装成"记了"，正是本轮要消灭的缺陷）。
+    """
+    if not isinstance(rec, dict):
+        return WEIGHTS_MISMATCH, "记录不是 dict"
+    w = rec.get("weights")
+    if "weights" not in rec:
+        sch = rec.get("schema")
+        return WEIGHTS_MISSING, (f"v{sch} 旧记录（schema<2）无 weights，"
+                                 f"无法精确复现该配方" if sch else
+                                 "旧记录无 weights，无法精确复现该配方")
+    if w is None or w == {}:
+        return WEIGHTS_EMPTY, "该 stage 不承载配方（无权重）"
+    if not isinstance(w, dict):
+        return WEIGHTS_MISMATCH, f"weights 不是 dict（{type(w).__name__}）"
+    factors = rec.get("factors")
+    if not isinstance(factors, (list, tuple)) or not factors:
+        return WEIGHTS_MISMATCH, "factors 缺失/为空，无法校验权重对应关系"
+    fset = [str(f) for f in factors]
+    if len(w) != len(fset):
+        return WEIGHTS_MISMATCH, f"权重数 {len(w)} != 因子数 {len(fset)}"
+    if set(str(k) for k in w) != set(fset):
+        return WEIGHTS_MISMATCH, "权重键集合与 factors 不一致"
+    try:
+        for v in w.values():
+            float(v)
+    except (TypeError, ValueError):
+        return WEIGHTS_MISMATCH, "权重含非数值"
+    if [str(k) for k in w] != fset:
+        return WEIGHTS_OK, "权重与 factors 的**顺序**不一致（键集合一致，按名字取用）"
+    return WEIGHTS_OK, ""
+
+
+def weights_of(rec: dict) -> Optional[dict]:
+    """读回配方权重（v2+）；不可用时返回 **None**（不抛、不补等权、不补 0）。
+
+    返回 dict 按记录里的书写顺序（== `factors` 顺序）。
+    """
+    status, _why = weights_status(rec)
+    if status != WEIGHTS_OK:
+        return None
+    try:
+        return {str(k): float(v) for k, v in rec["weights"].items()}
+    except (TypeError, ValueError):
+        return None
+
+
+def weights_coverage(records: Optional[Iterable[dict]]) -> dict:
+    """权重覆盖度：台账里有多少条记录可精确复现（PBO/DSR 复算方据此判断样本量）。"""
+    n_ok = n_missing = n_empty = n_mismatch = 0
+    schemas: set = set()
+    for r in (records or []):
+        if isinstance(r, dict) and r.get("schema") is not None:
+            schemas.add(r["schema"])
+        status, _why = weights_status(r)
+        if status == WEIGHTS_OK:
+            n_ok += 1
+        elif status == WEIGHTS_MISSING:
+            n_missing += 1
+        elif status == WEIGHTS_EMPTY:
+            n_empty += 1
+        else:
+            n_mismatch += 1
+    total = n_ok + n_missing + n_empty + n_mismatch
+    return {"with_weights": n_ok, "without_weights": n_missing + n_empty + n_mismatch,
+            "legacy_missing": n_missing, "empty": n_empty, "mismatch": n_mismatch,
+            "total": total, "schema_versions": sorted(schemas),
+            "note": ("with_weights = 可精确复现的配方数；legacy_missing = v1 旧记录"
+                     "（无权重，只能用等权近似）")}
 
 
 def last_round_no(path: Any, *, max_bytes: int = TAIL_READ_BYTES) -> int:
@@ -527,7 +656,9 @@ def rolling_report(path: Any, *, windows: Sequence[int] = ROLLING_WINDOWS,
         recs = read_records(path, max_bytes=max_bytes, stages=tuple(stages))
     out: dict[str, Any] = {"rounds": len(recs),
                            "basis": "轮级行 stage=report；窗口=最近 N 条记账轮次",
-                           "windows": [int(w) for w in windows]}
+                           "windows": [int(w) for w in windows],
+                           # v2：多少轮带权重（可精确复现）——PBO/DSR 复算方看这个数
+                           "weights": weights_coverage(recs)}
     for key in value_keys:
         # ok 标志与分数必须来自**同一批行**（下标对齐）；窗口切片由
         # rolling_window_stats 内部完成（不在这里预先切片，避免两处口径漂移）
@@ -552,7 +683,8 @@ def build_distribution(round_scores: Optional[Iterable] = None, *,
     w = (within if within is not None
          else within_round_stats(round_scores, winner=winner, deployed=deployed))
     rolling: dict = {"rounds": 0, "basis": "", "windows": [int(x) for x in windows],
-                     "select": [], "report": []}
+                     "select": [], "report": [],
+                     "weights": weights_coverage([])}
     if ledger_enabled and path:
         rolling = rolling_report(path, windows=windows)
     return {
@@ -592,6 +724,11 @@ def format_distribution(dist: Optional[dict]) -> str:
                 f"同号={_pct(st['sign_consistency'])} 翻转={st['flips']}")
         if not stats:
             parts.append(f"跨轮{label}：n=0（台账未启用或无轮级行）")
+    cov = roll.get("weights") or {}
+    if cov.get("total"):
+        parts.append(f"权重复现 {cov.get('with_weights', 0)}/{cov['total']} 轮"
+                     + (f"（v1 旧记录 {cov['legacy_missing']} 轮无权重）"
+                        if cov.get("legacy_missing") else ""))
     return "；".join(parts)
 
 

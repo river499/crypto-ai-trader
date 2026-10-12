@@ -83,6 +83,76 @@ def test_ledger_counts_candidates_of_a_real_round(tmp_path):
     assert len(raw) == 7 and all(json.loads(ln) for ln in raw)
 
 
+# ===================== 1b) v2：权重的落盘与对齐 =====================
+
+def test_candidate_and_round_rows_carry_aligned_weights(tmp_path):
+    """v2：候选行带**自己的**权重、轮级行带**部署配方**权重，且都与 factors 一一对应同序。"""
+    p = tmp_path / "trials.jsonl"
+    df, mat, _ics = _directional_fixture(n=600)
+    res = train_factor_miner(df, mat=mat, cfg=_cfg(p))
+    recs = tl.read_records(p)
+    assert all(r["schema"] == tl.LEDGER_SCHEMA == 2 for r in recs)
+    # 每条承载配方的记录：weights 键集合 == factors 集合、顺序一致、值有限
+    for r in recs:
+        status, why = tl.weights_status(r)
+        assert status == tl.WEIGHTS_OK, (r["stage"], status, why)
+        w = tl.weights_of(r)
+        assert list(w) == list(r["factors"]), r["stage"]
+        assert set(w) == set(r["factors"])
+        assert all(isinstance(v, float) and v == v for v in w.values())
+    # 候选行 = 该候选自己的权重（不同候选可以不同）；且带自己的决策时点
+    eps = _rows(p, "episode")
+    assert all(isinstance(r["decision_t"], int) and r["decision_t"] > 0 for r in eps)
+    cands = res["meta"]["robust_select"]["candidates"]
+    assert [list(r["weights"]) for r in eps] == [list(c["selected"]) for c in cands]
+    # 轮级行 = 最终部署配方（与返回的 selected_factors/weights 对齐）
+    for stage in ("select", "report", "oos"):
+        row = _rows(p, stage)[0]
+        assert row["factors"] == list(res["selected_factors"]), stage
+        assert list(row["weights"]) == list(res["selected_factors"]), stage
+        assert row["weights_stored"] == res["weights"], (
+            f"{stage}: weights_stored 必须 == 引擎落库/级联用的 4 位小数副本")
+    # 全精度 vs 4 位副本：同一份权重的两种精度（不改变既有字段语义）
+    rep = _rows(p, "report")[0]
+    for k, v in tl.weights_of(rep).items():
+        assert v == pytest.approx(rep["weights_stored"][k], abs=5e-5)
+    # 复现上下文齐备（窗口 + 段位 + 口径 + 决策时点）
+    ctx = rep["context"]
+    for k in ("exchange", "h", "ic_window", "max_steps", "train_ratio", "val_ratio",
+              "nested", "select_ratio", "report_ratio", "train_eval_ratio",
+              "fitness_mode", "cost_per_turn", "net_fitness_scale", "net_clip",
+              "composite", "n_bars", "n_train", "n_sel", "n_val",
+              "window_start_ms", "window_end_ms", "decision_t"):
+        assert k in ctx, k
+    assert (ctx["n_bars"], ctx["n_train"], ctx["n_val"]) == (
+        len(df), res["meta"]["train_bars"],
+        res["meta"]["train_bars"] + res["meta"]["val_bars"])
+    assert ctx["decision_t"] == res["meta"]["deployed_decision_t"] == rep["decision_t"]
+    assert rep["deployed_select_score"] == res["meta"]["deployed_select_fitness"]
+    assert rep["deployed_report_score"] == res["meta"]["deployed_report_fitness"]
+    # 滚动报告带权重覆盖度（复算方看这个数）
+    assert res["meta"]["distribution"]["rolling"]["weights"]["with_weights"] == 1
+
+
+def test_ledger_weights_rebuild_the_deployed_composite(tmp_path):
+    """台账轮级权重重建的组合因子必须与训练端 composite 逐位相同（0.0 偏差）。"""
+    import numpy as np
+    from factors.mining import composite_factor
+    p = tmp_path / "trials.jsonl"
+    df, mat, _ics = _directional_fixture(n=600)
+    res = train_factor_miner(df, mat=mat, cfg=_cfg(p))
+    rep = _rows(p, "report")[0]
+    combo = composite_factor(mat, tl.weights_of(rep), method="ic", z_mode="expanding")
+    dev = float(np.nanmax(np.abs(combo.to_numpy() - res["composite"].to_numpy())))
+    stored = composite_factor(mat, rep["weights_stored"], method="ic", z_mode="expanding")
+    dev_stored = float(np.nanmax(np.abs(stored.to_numpy() - res["composite"].to_numpy())))
+    print(f"\n[权重] 全精度重建 maxdiff={dev:.3e}；4 位副本重建 maxdiff={dev_stored:.3e}")
+    assert dev == 0.0, "全精度台账权重必须逐位重建部署组合因子"
+    assert dev_stored >= dev, "量化副本不可能比全精度更接近原值"
+    # 4 位副本仍是同一份配方（键与顺序一致），差异只来自量化
+    assert list(rep["weights_stored"]) == list(rep["factors"])
+
+
 def test_record_per_candidate_is_flushed_before_round_ends(tmp_path, monkeypatch):
     """候选行在**评估时刻**落盘：即便本轮后续抛异常，已评估的候选也已在文件里。"""
     p = tmp_path / "trials.jsonl"
