@@ -62,8 +62,11 @@ def _parse_ss_link(line: str) -> dict:
 
 
 
+# 新协议（本地客户端转换）：与 _NODE_MARKERS / 解析分支共用同一事实源
+_NEW_PROTO_TYPES = ("hysteria2", "hysteria", "tuic", "wireguard")
+
 _NODE_MARKERS = ("ss://", "vmess://", "trojan://", "ssr://",
-                 "hysteria2://", "hysteria://", "tuic://", "wireguard://",
+                 *(f"{t}://" for t in _NEW_PROTO_TYPES),
                  "socks5://", "socks4://", "http://", "https://", "proxies:")
 
 
@@ -148,7 +151,7 @@ _QX_TYPES = {"socks5", "socks4", "http", "https", "ss", "vmess", "trojan", "ssr"
 
 
 
-_NEW_PROTO_TYPES = {"hysteria2", "hysteria", "tuic", "wireguard"}
+
 
 
 def _parse_generic_link(line: str, scheme: str) -> dict:
@@ -267,7 +270,7 @@ def parse_nodes_text(text: str, _json_depth: int = 0) -> list[dict]:
             nodes.append(_parse_trojan_link(line))
         elif low.startswith("ssr://"):
             nodes.append(_parse_ssr_link(line))
-        elif low.startswith(("hysteria2://", "hysteria://", "tuic://", "wireguard://")):
+        elif low.startswith(tuple(f"{x}://" for x in _NEW_PROTO_TYPES)):
             scheme = line.split("://", 1)[0].lower()
             nodes.append(_parse_generic_link(line, scheme))
         else:

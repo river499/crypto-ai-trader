@@ -23,7 +23,7 @@ from typing import Callable, Optional
 
 import numpy as np
 
-from .env import (ACTION_BUCKETS, TradingEnv, run_episode,
+from .env import (TradingEnv, run_episode,
                   _precompute_features, policy_env_kwargs, action_buckets_for,
                   buckets_require_short)
 from .multi_asset import _factor_block
@@ -1789,9 +1789,9 @@ def train_drl(df, cfg: dict, on_progress: Optional[Callable[[dict], None]] = Non
         if not pine_code and distill_enabled:
             try:
                 from .distill import distill_agent as _distill
-                from .pine_export import estimate_pine_bytes, PINE_MAX_BYTES
-                if estimate_pine_bytes(env.state_dim, distill_hidden,
-                                       len(ACTION_BUCKETS)) <= PINE_MAX_BYTES:
+                from .distill import estimate_student_exportable as _can_export
+                # 单一事实源：与 distill 模块同一判据（此前内联重复实现）
+                if _can_export(final_agent, distill_hidden):
                     log.info("[drl] teacher 装不进 Pine（%s），蒸馏小网络导出（hidden=%s）",
                              pine_note[:60], distill_hidden)
                     distill_agent_obj = _distill(

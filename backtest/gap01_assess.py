@@ -45,8 +45,11 @@ def assess_gap01(symbol_reports, cost_scan=None, *,
                            "note": f"verdict={verdict}（不满足通过标准）"})
             fails += 1
         else:
+            # 显式"无法判定/缺失"与未知判定都按证据不足处理；note 区分二者便于排查
+            _why = ("证据不足" if verdict in _INCONCLUSIVE_VERDICTS
+                    else f"未知判定 {verdict!r}（按证据不足处理）")
             checks.append({"key": f"{sym}.verdict", "ok": None,
-                           "note": f"verdict={verdict or '缺失'}（证据不足）"})
+                           "note": f"verdict={verdict or '缺失'}（{_why}）"})
             inconclusive += 1
 
         oos = float(sr.get("oos_ret") or 0.0)

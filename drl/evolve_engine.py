@@ -18,6 +18,7 @@
 import asyncio
 import concurrent.futures
 import json
+import functools
 import logging
 import math
 import random
@@ -564,6 +565,7 @@ def _strategy_lineage_name(symbol: str, timeframe: str, train_cfg: dict,
     return f"DRL_{sym}_{tf}_{fp}"
 
 
+@functools.lru_cache(maxsize=64)   # 纯函数：同品种/周期复用同一 Pattern（匹配热路径）
 def _strategy_lineage_regex(symbol: str, timeframe: str) -> "re.Pattern":
     """同品种同周期的谱系名匹配（前缀 DRL_<品种>_<周期>_，任意指纹后缀）。"""
     sym, tf = _sanitize_lineage_tag(symbol, timeframe)

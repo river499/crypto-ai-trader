@@ -217,7 +217,7 @@ def support_resistance_series(highs, lows, closes, window: int = 10, min_touches
 
 def price_action_features(ohlcv) -> dict:
     """蜡烛形态、量价关系、突破与连续趋势等价格行为特征。"""
-    if len(ohlcv) < 21:
+    if len(ohlcv) < PA_MIN_BARS:
         return {}
     closes = np.array([c[4] for c in ohlcv], dtype=float)
     opens = np.array([c[1] for c in ohlcv], dtype=float)
@@ -280,7 +280,7 @@ def price_action_features_series(highs, lows, closes, opens, volumes) -> list[di
         streak_arr[i] = streak_arr[i - 1] + 1 if direction[i] == direction[i - 1] else 1
     # breakout 窗口极值：closes[i-n:i], n=min(20,i-a)——对有效 bar（i>=20）恒为 20；
     # 用 20 根滑动窗口预计算（sliding_window_view(w)[i-20] = closes[i-20:i]）
-    if n >= 21:
+    if n >= PA_MIN_BARS:
         from numpy.lib.stride_tricks import sliding_window_view
         _sw = sliding_window_view(closes, 20)  # 形状 (n-19, 20)，_sw[j] = closes[j:j+20]
         win_max = np.max(_sw, axis=1)          # win_max[i-20] = max(closes[i-20:i])
@@ -291,7 +291,7 @@ def price_action_features_series(highs, lows, closes, opens, volumes) -> list[di
     result: list[dict] = []
     # P2-13：vol_ratio 的 19 根滚动均量用 cumsum 一次预计算（原逐根切片 mean O(19n)），
     # 口径不变：volumes[max(0,i-19):i].mean()，i>=20 恒为前 19 根。
-    if n >= 21:
+    if n >= PA_MIN_BARS:
         _cs = np.concatenate(([0.0], np.cumsum(volumes)))  # _cs[k] = sum(volumes[:k])
         vol_mean19 = np.full(n, np.nan)
         # rolling_sum[i] = sum(volumes[max(0,i-19):i])；i>=20 时 = _cs[i]-_cs[i-19]

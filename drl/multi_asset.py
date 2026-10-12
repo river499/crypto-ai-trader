@@ -348,26 +348,6 @@ class MultiAssetPool:
         return [a.name for a in self._usable if a.name != "main"]
 
 
-def build_pool(main_df: pd.DataFrame, main_features: np.ndarray,
-               extra_dfs: Optional[dict] = None,
-               extra_assets: Optional[list] = None,
-               state_window: int = 1,
-               backend: str = "numpy",
-               factor_composite: Optional[dict] = None,
-               window_len: int = 0,
-               extra_mix_ratio: float = 0.5,
-               curriculum: bool = False,
-               curriculum_start: float = 0.3,
-               log=None) -> MultiAssetPool:
-    """便捷构造：main_features 可由调用方预计算（主标的复用旧路径特征）。"""
-    return MultiAssetPool(
-        main_df, main_features, extra_dfs=extra_dfs, extra_assets=extra_assets,
-        state_window=state_window, backend=backend,
-        factor_composite=factor_composite, window_len=window_len,
-        extra_mix_ratio=extra_mix_ratio, curriculum=curriculum,
-        curriculum_start=curriculum_start, log=log)
-
-
 def _build_composite_factor(df: pd.DataFrame, weights: dict,
                             symbol: str = "") -> Optional[np.ndarray]:
     """按配方在任意标的 df 上复算级联组合因子列（长度 == len(df)）。
