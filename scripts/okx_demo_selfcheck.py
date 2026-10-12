@@ -226,6 +226,49 @@ async def check_order_cycle(ex, symbol: str, pos_mode: str, dry_run: bool) -> No
         record("order/cycle", status, f"{type(e).__name__}: {msg}{hint}")
 
 
+async def save_demo_creds(args) -> int:
+    """把**模拟盘专用** key 存入 DB KV（`exchange_okx_demo_*`）。
+
+    OKX 模拟盘与实盘 key 不通用（实测 50101），故单独存放；交互模式用 getpass 不回显，
+    密钥不落 shell 历史、不出现在任何输出里（只回显长度与前缀）。
+    """
+    import getpass
+    if args.demo_key:
+        key, sec, pwd = args.demo_key, args.demo_secret, args.demo_pass
+    else:
+        key = getpass.getpass("模拟盘 API key（不回显）: ").strip()
+        sec = getpass.getpass("模拟盘 secret（不回显）: ").strip()
+        pwd = getpass.getpass("模拟盘 passphrase（不回显）: ").strip()
+    if not (key and sec and pwd):
+        record("save_demo_creds", "FAIL", "三项都必须填写")
+        return 1
+    try:
+        from core.database import Database
+        db = Database(getattr(settings, "database_url", None) or "sqlite+aiosqlite:///data/trader.db")
+        try:
+            await db.init()
+        except Exception:  # noqa: BLE001
+            pass
+        await db.kv_set("exchange_okx_demo_api_key", key, is_secret=True)
+        await db.kv_set("exchange_okx_demo_secret", sec, is_secret=True)
+        await db.kv_set("exchange_okx_demo_password", pwd, is_secret=True)
+        back = await db.kv_get_secret("exchange_okx_demo_api_key") or ""
+        close = getattr(db, "close", None)
+        if close:
+            try:
+                await close()
+            except Exception:  # noqa: BLE001
+                pass
+        record("save_demo_creds", "PASS" if back == key else "FAIL",
+               f"已存入 DB KV key={mask(key)} len={len(key)}（回读{'一致' if back == key else '不一致'}）")
+    except Exception as e:  # noqa: BLE001
+        record("save_demo_creds", "FAIL", f"{type(e).__name__}: {str(e)[:80]}")
+        return 1
+    print("\n下一步：确认已在 OKX 模拟交易页领取模拟资金，然后运行 "
+          "python scripts/okx_demo_selfcheck.py（模拟盘闭环）。", flush=True)
+    return 0
+
+
 async def main() -> int:
     ap = argparse.ArgumentParser(description="OKX 模拟盘自检（实盘前对账）")
     ap.add_argument("--symbol", default="BTC/USDT:USDT")
@@ -233,7 +276,15 @@ async def main() -> int:
     ap.add_argument("--yes-live", action="store_true", help="与 --live 同时给出才允许真实盘")
     ap.add_argument("--dry-run", action="store_true", help="只读检查，不下单")
     ap.add_argument("--proxy", default=None, help="覆盖代理 URL（默认取 settings.proxy_url）")
+    ap.add_argument("--save-demo-creds", action="store_true",
+                    help="交互式录入模拟盘 key（getpass 不回显）存入 DB KV 后退出")
+    ap.add_argument("--demo-key", default="", help="非交互录入：模拟盘 API key（会留 shell 历史，慎用）")
+    ap.add_argument("--demo-secret", default="", help="非交互录入：模拟盘 secret")
+    ap.add_argument("--demo-pass", default="", help="非交互录入：模拟盘 passphrase")
     args = ap.parse_args()
+
+    if args.save_demo_creds or args.demo_key:
+        return await save_demo_creds(args)
 
     demo = not (args.live and args.yes_live)
     if not demo:
