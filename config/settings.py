@@ -214,6 +214,9 @@ class Settings(BaseSettings):
     # 逗号分隔（如 "13,14"）——命中时段不启动长历史轮，且不消耗节流计时（时段过后即跑）
     factor_long_history_startup_delay_sec: int = 0
     factor_long_history_quiet_hours: str = ""
+    # 近期子窗加权（根数半衰期；0=关闭）。9 年长历史跨多 regime 时给近期样本更高权重
+    # 以抗漂移；只作用于因子挖掘环境的评分口径（选择/报告/子窗），OOS 安检门不变。
+    factor_recency_half_life_bars: int = 0
     # 2026-10 遗留清理（阶段二「参数全层重命名」遗留缺陷项 1）：以下 3 个字段此前只是
     # evolve_engine.py 里 `getattr(settings, "<名>", <兜底>)` 的内联兜底，settings 从未
     # 声明对应字段 → 永远无法配置（恒走兜底）。补为真实字段，默认值 = 原兜底值（行为

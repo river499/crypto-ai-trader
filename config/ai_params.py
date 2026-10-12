@@ -55,6 +55,13 @@ EDITABLE_KEYS: frozenset[str] = frozenset({
 _TABLE: dict[str, tuple[str, str, bool, str]] = {
     # ---- 因子挖掘（10：6 可改 + 4 内部）----
     "factor_episodes": ("factor", "每轮训练轮数", True, "每轮进化的训练回合数，越大越稳越慢"),
+    # 2026-10 长历史轨 + 低峰执行 + 近期子窗加权（默认全部关闭 = 旧行为）
+    "factor_long_history_startup_delay_sec": ("factor", "长历史启动延迟(秒)", True,
+                                              "启动后 N 秒内不启动长历史轮（低峰执行）"),
+    "factor_long_history_quiet_hours": ("factor", "静默时段(UTC小时)", True,
+                                        "如 13,14：命中整点不启动且不消耗节流计时"),
+    "factor_recency_half_life_bars": ("factor", "近期加权半衰期(根)", True,
+                                      "0=关闭；>0 给近期样本更高权重抗 regime 漂移"),
     "factor_interval": ("factor", "训练间隔(秒)", True, "因子挖掘循环的间隔秒数"),
     "factor_train_time_budget": ("factor", "单轮训练预算(秒)", True, "单轮训练 CPU 时间上限，超时提前收尾"),
     "factor_fitness_mode": ("factor", "适应度口径", True, "net=扣成本净收益 / ic=抽象 IC 评分"),

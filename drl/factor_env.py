@@ -148,7 +148,8 @@ def _segments_of(b: dict) -> dict:
 
 
 def net_pnl_parts(factor_values, fwd, turnover: float,
-                  cost_per_turn: float) -> dict:
+                  cost_per_turn: float,
+                  recency_weights: Optional[np.ndarray] = None) -> dict:
     """net 口径的**单一记账源**：逐根方向收益 gross、换手成本 cost、净收益 net。
 
     2026-10（轮次 oos_ret 接线）抽出的共享算式：`_composite_parts` 的 net 奖励路径
@@ -168,7 +169,17 @@ def net_pnl_parts(factor_values, fwd, turnover: float,
     """
     fwd_a = np.nan_to_num(np.asarray(fwd, dtype=float), nan=0.0)
     pos = np.nan_to_num(np.sign(np.asarray(factor_values, dtype=float)), nan=0.0)
-    gross = float(np.mean(pos * fwd_a)) if len(fwd_a) else 0.0
+    # 2026-10 近期子窗加权（可选）：recency_weights=None ⇒ 与历史实现逐位一致；
+    # 传入时按权重求 gross（权重由环境按半衰期生成并归一化到均值 1，量纲不变）。
+    # OOS 安检/轮次 oos_ret 一律**不传**权重 ⇒ 安全门判据不被加权影响。
+    if recency_weights is not None and len(fwd_a):
+        _w = np.asarray(recency_weights, dtype=float)[: len(fwd_a)]
+        if len(_w) == len(fwd_a) and float(np.sum(_w)) > 0:
+            gross = float(np.average(pos * fwd_a, weights=_w))
+        else:
+            gross = float(np.mean(pos * fwd_a))
+    else:
+        gross = float(np.mean(pos * fwd_a)) if len(fwd_a) else 0.0
     cost = float(turnover) * float(cost_per_turn)
     return {"gross": gross, "cost": cost, "net": gross - cost, "pos": pos, "fwd": fwd_a}
 
@@ -189,6 +200,7 @@ class FactorMiningEnv:
                  precomputed_corr: Optional[np.ndarray] = None,
                  precomputed_corr_n_train: Optional[int] = None,
                  precomputed_turnover: Optional[np.ndarray] = None,
+                 recency_half_life_bars: float = 0.0,
                  use_action_mask: bool = False,
                  fitness_mode: str = "ic",
                  cost_per_turn: float = 0.0,
@@ -219,6 +231,8 @@ class FactorMiningEnv:
         #           2026-10：净分**有符号**（net_clip=False 默认）——净亏为负，
         #           不再被 max(0,·) 压成同一个 0.0（详见 _composite_parts）。
         self.fitness_mode = str(fitness_mode or "ic").lower()
+        # 近期子窗加权半衰期（根数；0=关闭 ⇒ 全部走无权均值，逐位回到旧行为）
+        self.recency_half_life_bars = float(recency_half_life_bars or 0.0)
         self.cost_per_turn = float(cost_per_turn or 0.0)
         self.net_fitness_scale = float(net_fitness_scale or 1.0)
         # 2026-10 fitness 恒 0 修复（口径开关，一行回退）：
@@ -477,7 +491,8 @@ class FactorMiningEnv:
             # 现在输出**有符号净分**（净赚>0 / 净亏<0，符号正确）；旧行为一行
             # 开关回退：模块常量 NET_FITNESS_CLIP=True 或 net_clip=True。
             # 记账算式统一走 net_pnl_parts（与轮次 oos_ret 同一源，杜绝口径漂移）。
-            _net = net_pnl_parts(s, fwd, turnover, self.cost_per_turn)
+            _net = net_pnl_parts(s, fwd, turnover, self.cost_per_turn,
+                                 recency_weights=self._recency_weights(len(fwd)))
             gross, cost, net = _net["gross"], _net["cost"], _net["net"]
             fitness = round((max(0.0, net) if self.net_clip else net)
                             * self.net_fitness_scale, 4)
@@ -492,6 +507,21 @@ class FactorMiningEnv:
                 "gross": None, "cost": None, "net": None,
                 "rank_ic": rank_ic, "clipped": False,
                 "scale": None, "cost_per_turn": float(self.cost_per_turn)}
+
+    def _recency_weights(self, n: int) -> Optional[np.ndarray]:
+        """近期子窗权重：最后一根权重=1、半衰期之前的根=0.5，归一化到均值 1。
+
+        半衰期 <=0 或长度 <=1 ⇒ None（调用方回退无权均值，逐位不变）。
+        用途：9 年长历史跨多 regime，给近期样本更高权重以抗 regime 漂移；
+        只作用于**环境内的评分口径**（选择/报告/子窗），OOS 安检门不传权重。
+        """
+        hl = float(getattr(self, "recency_half_life_bars", 0.0) or 0.0)
+        n = int(n)
+        if hl <= 0 or n <= 1:
+            return None
+        idx = np.arange(n, dtype=float)
+        w = np.power(0.5, (n - 1 - idx) / hl)
+        return w / float(w.mean())
 
     def _composite_parts(self) -> Optional[dict]:
         """当前已选组合在验证段的 fitness 与中间量（单一源，0=未选）。

@@ -79,6 +79,42 @@ def _warn_strategy_forced_once(requested: bool) -> None:
                 requested, STRATEGY_DISABLED_REASON)
 
 
+# 2026-10 用户拍板：**停止 DRL 因子挖掘循环**（省算力），后续是否换目标另议。
+# 依据（本仓实测取证，见 docs/ 与 scripts/exp/）：15m/1h/4h 三周期零成本下仍为负、
+# 9.2 年长窗 C 中位 −74.6%、DSR≈0 —— 无可部署边缘。
+# 与策略开关同款「软件强制」：常量是唯一开关，改回 True 即完整恢复（训练代码/
+# 模型卡/复检脚本/级联注入等既有能力一律保留、不删一行）。False 时的四层强制：
+#   1) _loop_factories() 不注册 evolve_factor_miner ⇒ 启动/热启用/保活监督
+#      （三条共用的唯一循环清单）都建不出因子挖掘任务，生产循环不再训练；
+#   2) _factor_miner_loop 循环体自身直接返回（绕过工厂的直接调用也不训练）；
+#   3) apply_config 的任何热更新都打不开它（每次热更后复核循环清单，仅首次告警），
+#      trigger_factor_miner() 手动触发一律拒绝（接口转 HTTP 400 + 原因）；
+#   4) status() 显式暴露「已强制关闭 + 原因」（factor_enabled=False /
+#      factor_disabled_reason），但不清理既有 fitness/history/轮次数据——仍可读。
+# 注意：本开关只管**生产循环跑不跑**。`drl/factor_miner.py` 的训练逻辑与
+# `_train_factor_miner_once()` 本体一律不改（复检/实验仍可直接调用），已部署组合
+# 因子的**推理**路径（factor_signal 策略消费、/factor/deploy）也不经过这里。
+FACTOR_TRAINING_ENABLED = False  # 因子挖掘循环已停用（三周期实测无边缘）；改回 True 即恢复
+
+# 软件强制关闭因子挖掘时对外的统一话术（status / API 报错共用，避免两处措辞漂移）
+FACTOR_DISABLED_REASON = ("因子挖掘已强制关闭（引擎层软件强制：15m/1h/4h 三周期实测"
+                          "无可部署边缘，生产循环停跑；既有训练历史仍可读）")
+
+# 「已被强制关闭」告警只打一次（每次 apply_config 都刷屏会把日志淹掉）
+_FACTOR_FORCE_WARNED = False
+
+
+def _warn_factor_forced_once(requested: Any) -> None:
+    """任何试图打开因子挖掘循环的入口告警**一次**，说明已被软件强制关闭。"""
+    global _FACTOR_FORCE_WARNED
+    if _FACTOR_FORCE_WARNED:
+        return
+    _FACTOR_FORCE_WARNED = True
+    log.warning("[evolve] 因子挖掘开启请求已被忽略并强制关闭（请求=%s）：%s"
+                "（改 drl/evolve_engine.py::FACTOR_TRAINING_ENABLED=True 可恢复）",
+                requested, FACTOR_DISABLED_REASON)
+
+
 class InsufficientDataError(RuntimeError):
     """数据不足的业务分支（非崩溃）：_run_loop 用 warning 记日志、不带全栈。
 
@@ -843,15 +879,23 @@ class EvolveEngine(EvolveObservationsMixin):
         # True——引擎对外依然显示"运行中"，实际已永久停训，只能重启进程或手动
         # 关开一次开关。下面这组状态供 _supervise_loop 周期巡检并重建死循环。
         # 2026-10 配置关闭 + 软件强制：_loop_names 与 _loop_factories 同源
-        # （STRATEGY_TRAINING_ENABLED=False 时策略循环根本不进清单）——保活监督/
-        # 恢复不会对已关闭的循环重建（否则 factories[name] KeyError → 引擎启动失败）。
+        # （STRATEGY_TRAINING_ENABLED / FACTOR_TRAINING_ENABLED=False 时对应循环
+        # 根本不进清单）——保活监督/恢复不会对已关闭的循环重建（否则
+        # factories[name] KeyError → 引擎启动失败）。
         # 顺带把 settings.strategy_enabled 归零：配置文件里残留的 true 也不能让
         # "软件强制"变成只瞒着引擎的内部状态（其余读取该字段的调用点保持一致的 False）。
         if not STRATEGY_TRAINING_ENABLED and getattr(settings, "strategy_enabled", False):
             _warn_strategy_forced_once(True)
             settings.strategy_enabled = False
         _active_loops = list(self._loop_factories())
-        self._loop_names = tuple(_active_loops) if _active_loops else ("evolve_factor_miner",)
+        # 清单**允许为空**：两条训练循环都被软件强制关闭时，引擎仍要能启动
+        # （只剩保活监督空转巡检）——不能回落成硬编码的 ("evolve_factor_miner",)，
+        # 那会让 _spawn_loops() 在 factories 里 KeyError、整个引擎启动失败。
+        self._loop_names = tuple(_active_loops)
+        if not self._loop_names:
+            log.warning("[evolve] 当前没有任何训练循环会启动：因子挖掘=%s；策略DRL=%s",
+                        "关闭（软件强制）" if not FACTOR_TRAINING_ENABLED else "开启",
+                        "关闭（软件强制）" if not STRATEGY_TRAINING_ENABLED else "按配置")
         self._restarts: dict[str, int] = {n: 0 for n in self._loop_names}
         self._last_restart: dict[str, float] = {n: 0.0 for n in self._loop_names}
         self._supervise_interval = 30.0
@@ -1031,12 +1075,19 @@ class EvolveEngine(EvolveObservationsMixin):
             # 保活监督：两条循环任一条意外退出，都由巡检发现并重建
             self._spawn_supervisor()
             self._supervise_status["alive"] = True
-            log.info("[evolve] 持续进化引擎已启动（因子挖掘=%ds，%s，"
-                     "首次训练将在15s后开始；保活巡检间隔=%ds）",
-                     self._factor_miner_interval,
+            # 2026-10 软件强制：横幅如实反映"哪些循环真的会跑"，避免日志说
+            # "因子挖掘15s后开始"而实际一个训练循环都没有（停用原因见 status()）。
+            _running_loops = "、".join(self._loop_names) or "无（全部训练循环已关闭）"
+            log.info("[evolve] 持续进化引擎已启动（实际循环=%s；因子挖掘=%s；%s；"
+                     "保活巡检间隔=%ds）",
+                     _running_loops,
+                     ("%ds" % self._factor_miner_interval) if FACTOR_TRAINING_ENABLED
+                     else "已停用（软件强制）",
                      ("策略DRL=%ds" % self._strategy_drl_interval) if STRATEGY_TRAINING_ENABLED
                      else "策略DRL训练已停用（软件强制）",
                      int(self._supervise_interval))
+            if not FACTOR_TRAINING_ENABLED:
+                log.warning("[evolve] %s", FACTOR_DISABLED_REASON)
         else:
             log.info("[evolve] 持续进化引擎已禁用（engine_enabled=false）")
 
@@ -1663,12 +1714,24 @@ class EvolveEngine(EvolveObservationsMixin):
         log.info("[evolve] 持续训练已恢复")
 
     async def trigger_factor_miner(self) -> dict:
-        """手动触发一次因子挖掘训练（同步执行，不阻塞太久需容忍）。"""
+        """手动触发一次因子挖掘训练（同步执行，不阻塞太久需容忍）。
+
+        2026-10 软件强制：因子挖掘生产循环已停跑（FACTOR_TRAINING_ENABLED=False），
+        手动触发**一律拒绝**——否则"自动循环不跑但手动能跑"会让停用形同虚设
+        （接口也是"怎么点都不启动"的一部分）。返回 reason 供 API 转 400。
+        哨兵顺序：先报"未运行/已停止"（更具体的现场状态，既有契约不变），
+        再报"已强制关闭"（引擎在跑但因子挖掘被软件强制关闭）。
+        注：训练本体 `_train_factor_miner_once()` **不加**此守卫——复检/实验
+        仍可直接调用（本开关只堵"生产循环要不要跑"这一层）。
+        """
         if not self._running:
             return {"ok": False, "reason": "持续进化引擎未运行"}
         # 2026-10 审计修复（留档项）：停止/禁用状态下手动触发拒绝（同 trigger_strategy_drl）
         if self._stop_event.is_set():
             return {"ok": False, "reason": "持续进化已停止/禁用，无法手动触发"}
+        if not FACTOR_TRAINING_ENABLED:
+            return {"ok": False, "disabled": True, "factor_enabled": False,
+                    "reason": FACTOR_DISABLED_REASON}
         # P2：忙态守卫——另一条训练正在进行时直接拒绝（此前连点会在
         # _train_lock 上排队，连续执行数轮完整训练）
         if self._train_lock.locked():
@@ -1962,6 +2025,25 @@ class EvolveEngine(EvolveObservationsMixin):
         return bool(STRATEGY_TRAINING_ENABLED
                     and getattr(settings, "strategy_enabled", False))
 
+    def _factor_miner_view(self, anchor: dict) -> dict:
+        """因子挖掘管线视图（status() 用）。
+
+        2026-10 软件强制：`FACTOR_TRAINING_ENABLED=False` 时显式标注「已强制关闭 +
+        原因」（enabled/disabled_reason），并把 active/next_run 压平——停跑后残留的
+        状态（上一轮的 active、旧的 next_run）不得被前端读成"正在跑/马上跑"，
+        否则用户看到的是"已关闭"和"训练中/即将开始"同时为真的矛盾状态。
+        **历史数据不动**：episode/fitness/last_run/rounds_total/combo_* 等仍原样透传
+        （_pipeline_view 拿的是底层状态字典的快照），已训练记录仍可读、可复检。
+        """
+        out = self._pipeline_view("factor_miner", self._factor_miner_status, anchor)
+        out["enabled"] = bool(FACTOR_TRAINING_ENABLED)
+        out["disabled_reason"] = ("" if FACTOR_TRAINING_ENABLED
+                                  else FACTOR_DISABLED_REASON)
+        if not FACTOR_TRAINING_ENABLED:
+            out["active"] = False
+            out["next_run"] = 0
+        return out
+
     def _strategy_drl_view(self, anchor: dict) -> dict:
         """策略DRL 管线视图（status() 用）。
 
@@ -2019,7 +2101,7 @@ class EvolveEngine(EvolveObservationsMixin):
             "engine_symbols": self._symbols,
             "current_symbol": self._symbols[self._symbol_idx % len(self._symbols)],
             "engine_timeframe": self._effective_timeframe(),
-            "factor_miner": self._pipeline_view("factor_miner", self._factor_miner_status, anchors["factor_miner"]),
+            "factor_miner": self._factor_miner_view(anchors["factor_miner"]),
             "strategy_drl": self._strategy_drl_view(anchors["strategy_drl"]),
             # 2026-10 谱系隔离：当前配置谱系名（DRL_<品种>_<周期>_<指纹>）——
             # 前端曲线/版本弹层按它请求 /rounds?model=... / /versions?name=...
@@ -2030,8 +2112,11 @@ class EvolveEngine(EvolveObservationsMixin):
             "stall_rounds": self._stall_rounds,
             "factor_interval": self._factor_miner_interval,
             "strategy_interval": self._strategy_drl_interval,
-            # 2026-10 软件强制：策略DRL 训练开关（**实际生效值**，恒 False）——
-            # 前端只读状态用它显示"已停用"，而不是让人以为还能开。
+            # 2026-10 软件强制：两条训练循环的开关（**实际生效值**）——
+            # 前端只读状态据此显示"已停用/已强制关闭"，而不是让人以为还能开。
+            "factor_enabled": bool(FACTOR_TRAINING_ENABLED),
+            "factor_disabled_reason": ("" if FACTOR_TRAINING_ENABLED
+                                       else FACTOR_DISABLED_REASON),
             "strategy_enabled": self._strategy_effective_enabled(),
             "strategy_disabled_reason": ("" if STRATEGY_TRAINING_ENABLED
                                          else STRATEGY_DISABLED_REASON),
@@ -2283,6 +2368,8 @@ class EvolveEngine(EvolveObservationsMixin):
                    "_factor_long_min_interval", conv=int, min_v=0, max_v=86400000)
             _check("factor_long_history_startup_delay_sec", "factor_long_history_startup_delay_sec",
                    "_long_startup_delay", conv=int, min_v=0, max_v=86400)
+            _check("factor_recency_half_life_bars", "factor_recency_half_life_bars",
+                   conv=int, min_v=0, max_v=1000000)
             if ("factor_long_history_quiet_hours" in changes
                     and changes["factor_long_history_quiet_hours"] is not None):
                 _qh_raw = str(changes["factor_long_history_quiet_hours"] or "")
@@ -2439,6 +2526,24 @@ class EvolveEngine(EvolveObservationsMixin):
             log.warning("[evolve] 未找到 config.yaml，配置仅内存生效")
 
         log.info("[evolve] 应用配置变更: %s", applied)
+        # 4) 2026-10 软件强制（第 3 层）：**配置热更新打不开因子挖掘循环**。
+        #    与策略开关同款口径——本方法不重建循环，但循环清单以 _loop_factories()
+        #    为唯一来源，这里在每次热更后复核一遍并把残留名字就地摘掉（否则保活监督
+        #    会照着旧清单把已关闭的循环重建回来）；影响训练口径的 factor_* 变更
+        #    如实告警一次：改了参数也不会开始训练。
+        if not FACTOR_TRAINING_ENABLED:
+            _wanted = tuple(self._loop_factories())
+            _dropped = [n for n in self._loop_names if n not in _wanted]
+            if _dropped:
+                log.warning("[evolve] 配置热更新后复核：循环清单剔除 %s（%s）",
+                            _dropped, FACTOR_DISABLED_REASON)
+                self._loop_names = _wanted
+                for _n in _dropped:
+                    self._restarts.pop(_n, None)
+                    self._last_restart.pop(_n, None)
+            _factor_keys = sorted(k for k in applied if k.startswith("factor_"))
+            if _factor_keys:
+                _warn_factor_forced_once(_factor_keys)
         return {"ok": True, "applied": applied, "persisted": persisted}
 
     def _effective_timeframe(self) -> str:
@@ -2641,7 +2746,14 @@ class EvolveEngine(EvolveObservationsMixin):
             raise
 
     async def _factor_miner_loop(self) -> None:
-        """因子挖掘持续训练循环（最高优先级：链路源头，下游依赖其产出）。"""
+        """因子挖掘持续训练循环（最高优先级：链路源头，下游依赖其产出）。
+
+        2026-10 软件强制：常量关闭时**直接不进入循环体**（防御性兜底——本协程
+        正常不会被创建/重建，但任何绕过 _loop_factories 的直接调用也不得训练）。
+        """
+        if not FACTOR_TRAINING_ENABLED:
+            log.warning("[evolve] 因子挖掘循环未启动：%s", FACTOR_DISABLED_REASON)
+            return
         await self._run_loop(self._factor_miner_status, self._train_factor_miner_once,
                              self._factor_miner_interval, "因子挖掘", pipeline="factor_miner")
 
@@ -2672,13 +2784,17 @@ class EvolveEngine(EvolveObservationsMixin):
         （combo 路径）。本清单是启动/恢复/保活监督共用的唯一来源，不注册即整条链
         （训练循环、观测、门链）都不再触发；代码保留完整（可逆）。
 
-        **软件强制（2026-10，用户拍板）**：`STRATEGY_TRAINING_ENABLED=False` 时，
-        无论 settings.strategy_enabled（配置文件 / 接口 / 热改）传什么，都不注册
-        evolve_strategy_drl —— 自动进化循环不再启动策略训练。改回常量 True 即恢复。
+        **软件强制（2026-10，用户拍板）**：
+        1) `FACTOR_TRAINING_ENABLED=False` 时不注册 evolve_factor_miner——因子挖掘
+           生产循环不再启动（15m/1h/4h 三周期实测无可部署边缘）；
+        2) `STRATEGY_TRAINING_ENABLED=False` 时，无论 settings.strategy_enabled
+           （配置文件 / 接口 / 热改）传什么，都不注册 evolve_strategy_drl。
+        两条都可逆：改回对应常量 True 即完整恢复。清单**允许为空**（两条都关时
+        引擎照常启动，只剩保活监督空转巡检，不再报"马上开跑"）。
         """
-        out = {
-            "evolve_factor_miner": self._factor_miner_loop,
-        }
+        out = {}
+        if FACTOR_TRAINING_ENABLED:
+            out["evolve_factor_miner"] = self._factor_miner_loop
         if STRATEGY_TRAINING_ENABLED and getattr(settings, "strategy_enabled", False):
             out["evolve_strategy_drl"] = self._strategy_drl_loop
         return out
@@ -2702,10 +2818,18 @@ class EvolveEngine(EvolveObservationsMixin):
 
         start() / set_enabled(True) / 保活监督三条路径共用同一入口（"三条"指这三条调用路径），消除
         "哪条路径漏建了哪条管线"这类只在热切换时才暴露的漏配。
+
+        2026-10 软件强制：清单里出现**工厂未注册**的名字（如已关闭的因子挖掘，
+        名单由旧版本/外部赋值残留）时跳过而不是 KeyError——启动路径绝不能因为
+        一个已关闭的循环把整个引擎拖崩（apply_config 也会就地复核并摘掉这类残留）。
         """
         factories = self._loop_factories()
         created = 0
         for name in self._loop_names:
+            if name not in factories:
+                log.warning("[evolve] 循环 %s 不在当前工厂清单中（已软件强制关闭？），跳过创建",
+                            name)
+                continue
             t = self._find_task(name)
             if t is not None:
                 if not t.done():
@@ -2759,7 +2883,14 @@ class EvolveEngine(EvolveObservationsMixin):
         log.info("[evolve] 保活监督已停止")
 
     async def _restart_loop(self, name: str, now: float) -> None:
-        """重建一条已退出的训练循环，记录自愈次数并通知（通知已去重）。"""
+        """重建一条已退出的训练循环，记录自愈次数并通知（通知已去重）。
+
+        2026-10 软件强制：工厂清单里没有的名字（已关闭的因子挖掘等）**不重建**——
+        保活只对"本来就该跑"的循环生效，关闭的循环不能靠巡检复活。
+        """
+        if name not in self._loop_factories():
+            log.warning("[evolve] 保活：%s 已不在工厂清单中（软件强制关闭？），不重建", name)
+            return
         dead = self._find_task(name)
         detail = "任务已丢失"
         if dead is not None:
@@ -2947,6 +3078,10 @@ class EvolveEngine(EvolveObservationsMixin):
                     # data/klines.db 取同一窗数据（与 _fetch_latest_data 同源字段）
                     "exchange": str(getattr(settings, "default_exchange", "binance")
                                     or "binance"),
+                    # 2026-10 近期子窗加权（0=关闭）：9 年长历史跨多 regime，给近期样本
+                    # 更高权重抗漂移；只作用于环境评分口径，OOS 安检门不传权重
+                    "recency_half_life_bars": int(
+                        getattr(settings, "factor_recency_half_life_bars", 0) or 0),
                 },
                 # 不传 on_progress 避免回调跨线程
             )

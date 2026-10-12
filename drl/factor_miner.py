@@ -274,6 +274,8 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
         # 2026-10 架构决策（限本标挖掘）：传入主标 → env 动作空间只保留本标列，
         # 配方 100% 单标可部署（曾混入他标列导致单标部署权重丢失 combo 大亏）
         symbol=str(cfg.get("symbol", "") or ""),
+        # 2026-10 近期子窗加权（0=关闭）：只影响环境评分口径，OOS 不传权重
+        recency_half_life_bars=float(cfg.get("recency_half_life_bars", 0.0) or 0.0),
     )
 
     # 因子矩阵（未传则从 OHLCV 计算全部内置因子）与时间切分、IC/ICIR/z 预计算
