@@ -1,0 +1,504 @@
+{
+  "window_end_ms": 1791778500000,
+  "window_end_iso": "2026-10-12T04:15:00",
+  "segments": {
+    "train": [
+      0,
+      3000
+    ],
+    "select": [
+      3000,
+      3500
+    ],
+    "report": [
+      3500,
+      3750
+    ],
+    "oos": [
+      3750,
+      5000
+    ]
+  },
+  "cost_per_turn": 0.002,
+  "by_symbol": {
+    "BTC/USDT": {
+      "n": 22,
+      "B1_sign_agree": 22,
+      "B1_spearman": 0.13495200451722192,
+      "B1_pearson": 0.15719157006627815,
+      "B1_median_abs_diff": 6.859825521648096e-05,
+      "B1_median_ratio_recon_over_db": 1.4896398762178005,
+      "C_sign_agree": 20,
+      "C_spearman": -0.0378317334839074,
+      "C_pearson": -0.37709723877979984,
+      "C_median_abs_diff": 0.16341898438380037,
+      "rows": [
+        {
+          "round_no": 1997,
+          "status": "oos_rejected",
+          "db_fitness": -0.0856,
+          "db_net": -0.0001712,
+          "db_oos_ret": 0.0,
+          "recon_b1_net": -0.00023623550352448313,
+          "recon_oos_net": -0.00026496616026374184,
+          "recon_b1_turnover": 0.13827655310621242,
+          "n_factors_resolved": 8
+        },
+        {
+          "round_no": 1999,
+          "status": "ok",
+          "db_fitness": -0.0898,
+          "db_net": -0.0001796,
+          "db_oos_ret": 0.0,
+          "recon_b1_net": -0.0002144080295333231,
+          "recon_oos_net": -0.00026489595391182704,
+          "recon_b1_turnover": 0.09819639278557114,
+          "n_factors_resolved": 8
+        },
+        {
+          "round_no": 2001,
+          "status": "ok",
+          "db_fitness": -0.0838,
+          "db_net": -0.0001676,
+          "db_oos_ret": -0.189542,
+          "recon_b1_net": -9.543899309152124e-05,
+          "recon_oos_net": -0.00016463668043638572,
+          "recon_b1_turnover": 0.07414829659318638,
+          "n_factors_resolved": 8
+        },
+        {
+          "round_no": 2003,
+          "status": "ok",
+          "db_fitness": -0.0805,
+          "db_net": -0.000161,
+          "db_oos_ret": -0.219807,
+          "recon_b1_net": -0.0002532045207441729,
+          "recon_oos_net": -0.00024290754118514124,
+          "recon_b1_turnover": 0.10220440881763528,
+          "n_factors_resolved": 8
+        },
+        {
+          "round_no": 2005,
+          "status": "ok",
+          "db_fitness": -0.0557,
+          "db_net": -0.0001114,
+          "db_oos_ret": -0.098056,
+          "recon_b1_net": -0.0001117809484147517,
+          "recon_oos_net": -0.00015545483033561918,
+          "recon_b1_turnover": 0.07014028056112225,
+          "n_factors_resolved": 8
+        },
+        {
+          "round_no": 2007,
+          "status": "ok",
+          "db_fitness": -0.0584,
+          "db_net": -0.0001168,
+          "db_oos_ret": -0.179198,
+          "recon_b1_net": -0.00026186289363571146,
+          "recon_oos_net": -0.00023457214816398382,
+          "recon_b1_turnover": 0.1062124248496994,
+          "n_factors_resolved": 8
+        },
+        {
+          "round_no": 2009,
+          "status": "ok",
+          "db_fitness": -0.0462,
+          "db_net": -9.24e-05,
+          "db_oos_ret": -0.192843,
+          "recon_b1_net": -0.00011543319477239464,
+          "recon_oos_net": -0.00019335040652998628,
+          "recon_b1_turnover": 0.07414829659318638,
+          "n_factors_resolved": 8
+        },
+        {
+          "round_no": 2011,
+          "status": "ok",
+          "db_fitness": -0.0722,
+          "db_net": -0.0001444,
+          "db_oos_ret": -0.164807,
+          "recon_b1_net": -0.00010807280317166254,
+          "recon_oos_net": -0.00015193758159134552,
+          "recon_b1_turnover": 0.07014028056112225,
+          "n_factors_resolved": 8
+        },
+        {
+          "round_no": 2013,
+          "status": "ok",
+          "db_fitness": -0.037,
+          "db_net": -7.4e-05,
+          "db_oos_ret": -0.091841,
+          "recon_b1_net": -0.00018269868288309392,
+          "recon_oos_net": -0.00017480195624583513,
+          "recon_b1_turnover": 0.0781563126252505,
+          "n_factors_resolved": 8
+        },
+        {
+          "round_no": 2015,
+          "status": "oos_rejected",
+          "db_fitness": -0.0365,
+          "db_net": -7.3e-05,
+          "db_oos_ret": -0.154535,
+          "recon_b1_net": -0.00015798737515674655,
+          "recon_oos_net": -0.0001395547039795139,
+          "recon_b1_turnover": 0.05410821643286573,
+          "n_factors_resolved": 8
+        },
+        {
+          "round_no": 2017,
+          "status": "ok",
+          "db_fitness": -0.0557,
+          "db_net": -0.0001114,
+          "db_oos_ret": -0.211451,
+          "recon_b1_net": -0.0001871747343388118,
+          "recon_oos_net": -0.0001713720544444711,
+          "recon_b1_turnover": 0.06613226452905811,
+          "n_factors_resolved": 8
+        },
+        {
+          "round_no": 2019,
+          "status": "ok",
+          "db_fitness": -0.0747,
+          "db_net": -0.0001494,
+          "db_oos_ret": -0.072125,
+          "recon_b1_net": -0.00016177775910436681,
+          "recon_oos_net": -0.00022991368595442975,
+          "recon_b1_turnover": 0.0781563126252505,
+          "n_factors_resolved": 8
+        },
+        {
+          "round_no": 2021,
+          "status": "oos_rejected",
+          "db_fitness": -0.0347,
+          "db_net": -6.94e-05,
+          "db_oos_ret": -0.123823,
+          "recon_b1_net": -0.00016295945945047675,
+          "recon_oos_net": -0.0001572655703414386,
+          "recon_b1_turnover": 0.050100200400801605,
+          "n_factors_resolved": 8
+        },
+        {
+          "round_no": 2023,
+          "status": "ok",
+          "db_fitness": -0.0415,
+          "db_net": -8.3e-05,
+          "db_oos_ret": -0.121421,
+          "recon_b1_net": -0.00017899963333002815,
+          "recon_oos_net": -0.0001842997956610677,
+          "recon_b1_turnover": 0.0781563126252505,
+          "n_factors_resolved": 8
+        },
+        {
+          "round_no": 2025,
+          "status": "oos_rejected",
+          "db_fitness": -0.0366,
+          "db_net": -7.32e-05,
+          "db_oos_ret": -0.228611,
+          "recon_b1_net": -0.00019365940804242683,
+          "recon_oos_net": -0.00019431748973801374,
+          "recon_b1_turnover": 0.08216432865731463,
+          "n_factors_resolved": 8
+        },
+        {
+          "round_no": 2027,
+          "status": "oos_rejected",
+          "db_fitness": -0.0623,
+          "db_net": -0.0001246,
+          "db_oos_ret": -0.161188,
+          "recon_b1_net": -0.00010795221441703045,
+          "recon_oos_net": -0.000172604501736668,
+          "recon_b1_turnover": 0.0781563126252505,
+          "n_factors_resolved": 8
+        },
+        {
+          "round_no": 2029,
+          "status": "ok",
+          "db_fitness": -0.0427,
+          "db_net": -8.54e-05,
+          "db_oos_ret": -0.144194,
+          "recon_b1_net": -0.00014739127710625876,
+          "recon_oos_net": -0.00012745234929374376,
+          "recon_b1_turnover": 0.07414829659318638,
+          "n_factors_resolved": 8
+        },
+        {
+          "round_no": 2031,
+          "status": "oos_rejected",
+          "db_fitness": -0.0375,
+          "db_net": -7.5e-05,
+          "db_oos_ret": -0.194175,
+          "recon_b1_net": -0.00016884213441476176,
+          "recon_oos_net": -0.0001750443251384368,
+          "recon_b1_turnover": 0.08617234468937876,
+          "n_factors_resolved": 8
+        },
+        {
+          "round_no": 2033,
+          "status": "oos_rejected",
+          "db_fitness": -0.0499,
+          "db_net": -9.98e-05,
+          "db_oos_ret": -0.162389,
+          "recon_b1_net": -0.00018409849196467492,
+          "recon_oos_net": -0.00020609365080790788,
+          "recon_b1_turnover": 0.09418837675350701,
+          "n_factors_resolved": 8
+        },
+        {
+          "round_no": 2035,
+          "status": "oos_rejected",
+          "db_fitness": -0.0924,
+          "db_net": -0.0001848,
+          "db_oos_ret": -0.195513,
+          "recon_b1_net": -0.00017146249656623883,
+          "recon_oos_net": -0.00020900704394546634,
+          "recon_b1_turnover": 0.09418837675350701,
+          "n_factors_resolved": 8
+        },
+        {
+          "round_no": 2037,
+          "status": "ok",
+          "db_fitness": -0.0733,
+          "db_net": -0.0001466,
+          "db_oos_ret": -0.182213,
+          "recon_b1_net": -0.00018446802688019224,
+          "recon_oos_net": -0.00021607060152707352,
+          "recon_b1_turnover": 0.06613226452905811,
+          "n_factors_resolved": 8
+        },
+        {
+          "round_no": 2039,
+          "status": "ok",
+          "db_fitness": -0.05,
+          "db_net": -0.0001,
+          "db_oos_ret": -0.218391,
+          "recon_b1_net": -0.00014065808658258314,
+          "recon_oos_net": -0.0001609982023324999,
+          "recon_b1_turnover": 0.07414829659318638,
+          "n_factors_resolved": 8
+        }
+      ]
+    },
+    "ETH/USDT": {
+      "n": 19,
+      "B1_sign_agree": 19,
+      "B1_spearman": -0.08771929824561404,
+      "B1_pearson": -0.1557581236723855,
+      "B1_median_abs_diff": 9.139437555597438e-05,
+      "B1_median_ratio_recon_over_db": 1.9350111129752605,
+      "C_sign_agree": 17,
+      "C_spearman": 0.38070175438596493,
+      "C_pearson": 0.2050809259663626,
+      "C_median_abs_diff": 0.17822845813485524,
+      "rows": [
+        {
+          "round_no": 1998,
+          "status": "oos_rejected",
+          "db_fitness": -0.0898,
+          "db_net": -0.0001796,
+          "db_oos_ret": 0.0,
+          "recon_b1_net": -0.0002447944064854654,
+          "recon_oos_net": -0.00026741308931415827,
+          "recon_b1_turnover": 0.12625250501002003,
+          "n_factors_resolved": 8
+        },
+        {
+          "round_no": 2000,
+          "status": "ok",
+          "db_fitness": -0.082,
+          "db_net": -0.000164,
+          "db_oos_ret": 0.0,
+          "recon_b1_net": -0.00016934208800705486,
+          "recon_oos_net": -0.00018656100801209854,
+          "recon_b1_turnover": 0.11022044088176353,
+          "n_factors_resolved": 8
+        },
+        {
+          "round_no": 2002,
+          "status": "oos_rejected",
+          "db_fitness": -0.0565,
+          "db_net": -0.00011300000000000001,
+          "db_oos_ret": -0.178482,
+          "recon_b1_net": -0.00014430024345672314,
+          "recon_oos_net": -0.0002535418651447508,
+          "recon_b1_turnover": 0.0781563126252505,
+          "n_factors_resolved": 8
+        },
+        {
+          "round_no": 2004,
+          "status": "ok",
+          "db_fitness": -0.0932,
+          "db_net": -0.0001864,
+          "db_oos_ret": -0.22664,
+          "recon_b1_net": -0.00017673122438392636,
+          "recon_oos_net": -0.00023071973958463423,
+          "recon_b1_turnover": 0.08216432865731463,
+          "n_factors_resolved": 8
+        },
+        {
+          "round_no": 2006,
+          "status": "ok",
+          "db_fitness": -0.0493,
+          "db_net": -9.86e-05,
+          "db_oos_ret": -0.210403,
+          "recon_b1_net": -0.00025756517272460314,
+          "recon_oos_net": -0.00024101274580815647,
+          "recon_b1_turnover": 0.10220440881763528,
+          "n_factors_resolved": 8
+        },
+        {
+          "round_no": 2008,
+          "status": "oos_rejected",
+          "db_fitness": -0.0721,
+          "db_net": -0.00014419999999999998,
+          "db_oos_ret": -0.217721,
+          "recon_b1_net": -0.00018564490643867922,
+          "recon_oos_net": -0.00029695213273480466,
+          "recon_b1_turnover": 0.08617234468937876,
+          "n_factors_resolved": 8
+        },
+        {
+          "round_no": 2010,
+          "status": "ok",
+          "db_fitness": -0.0475,
+          "db_net": -9.5e-05,
+          "db_oos_ret": -0.132323,
+          "recon_b1_net": -0.00015316318786164513,
+          "recon_oos_net": -0.0003523495753281256,
+          "recon_b1_turnover": 0.09018036072144289,
+          "n_factors_resolved": 8
+        },
+        {
+          "round_no": 2012,
+          "status": "ok",
+          "db_fitness": -0.0597,
+          "db_net": -0.0001194,
+          "db_oos_ret": -0.205942,
+          "recon_b1_net": -0.0002310403268892461,
+          "recon_oos_net": -0.0002105610073934726,
+          "recon_b1_turnover": 0.08216432865731463,
+          "n_factors_resolved": 8
+        },
+        {
+          "round_no": 2014,
+          "status": "ok",
+          "db_fitness": -0.0667,
+          "db_net": -0.0001334,
+          "db_oos_ret": -0.166326,
+          "recon_b1_net": -5.6774917789116674e-05,
+          "recon_oos_net": -0.00017838161964535968,
+          "recon_b1_turnover": 0.07414829659318638,
+          "n_factors_resolved": 8
+        },
+        {
+          "round_no": 2016,
+          "status": "ok",
+          "db_fitness": -0.0227,
+          "db_net": -4.5400000000000006e-05,
+          "db_oos_ret": -0.112884,
+          "recon_b1_net": -0.00019916636427607954,
+          "recon_oos_net": -0.00011414208322138712,
+          "recon_b1_turnover": 0.0781563126252505,
+          "n_factors_resolved": 8
+        },
+        {
+          "round_no": 2018,
+          "status": "ok",
+          "db_fitness": -0.0234,
+          "db_net": -4.68e-05,
+          "db_oos_ret": -0.190607,
+          "recon_b1_net": -0.00017336536147125433,
+          "recon_oos_net": -0.00019477448828629124,
+          "recon_b1_turnover": 0.07014028056112225,
+          "n_factors_resolved": 8
+        },
+        {
+          "round_no": 2020,
+          "status": "oos_rejected",
+          "db_fitness": -0.0236,
+          "db_net": -4.72e-05,
+          "db_oos_ret": -0.224117,
+          "recon_b1_net": -0.00037942606293566697,
+          "recon_oos_net": -0.00027938793182691655,
+          "recon_b1_turnover": 0.11422845691382766,
+          "n_factors_resolved": 8
+        },
+        {
+          "round_no": 2022,
+          "status": "ok",
+          "db_fitness": -0.0271,
+          "db_net": -5.4199999999999996e-05,
+          "db_oos_ret": -0.133975,
+          "recon_b1_net": -0.00013464886857857662,
+          "recon_oos_net": -0.00019394153178275988,
+          "recon_b1_turnover": 0.06212424849699399,
+          "n_factors_resolved": 8
+        },
+        {
+          "round_no": 2024,
+          "status": "ok",
+          "db_fitness": -0.042,
+          "db_net": -8.400000000000001e-05,
+          "db_oos_ret": -0.144878,
+          "recon_b1_net": -0.00018098995243764736,
+          "recon_oos_net": -0.00014450422004226625,
+          "recon_b1_turnover": 0.07414829659318638,
+          "n_factors_resolved": 8
+        },
+        {
+          "round_no": 2028,
+          "status": "ok",
+          "db_fitness": -0.0359,
+          "db_net": -7.18e-05,
+          "db_oos_ret": -0.230463,
+          "recon_b1_net": -0.00027004344764720053,
+          "recon_oos_net": -0.0002762591988482572,
+          "recon_b1_turnover": 0.09018036072144289,
+          "n_factors_resolved": 8
+        },
+        {
+          "round_no": 2030,
+          "status": "ok",
+          "db_fitness": -0.0344,
+          "db_net": -6.88e-05,
+          "db_oos_ret": -0.172415,
+          "recon_b1_net": -0.00026747085943682207,
+          "recon_oos_net": -0.00024354136711768494,
+          "recon_b1_turnover": 0.08617234468937876,
+          "n_factors_resolved": 8
+        },
+        {
+          "round_no": 2032,
+          "status": "ok",
+          "db_fitness": -0.0265,
+          "db_net": -5.3e-05,
+          "db_oos_ret": -0.168142,
+          "recon_b1_net": -0.00017035886284893392,
+          "recon_oos_net": -0.0001974006540784078,
+          "recon_b1_turnover": 0.08216432865731463,
+          "n_factors_resolved": 8
+        },
+        {
+          "round_no": 2038,
+          "status": "oos_rejected",
+          "db_fitness": -0.0655,
+          "db_net": -0.000131,
+          "db_oos_ret": -0.247123,
+          "recon_b1_net": -0.0002223943755559744,
+          "recon_oos_net": -0.00024521104827151386,
+          "recon_b1_turnover": 0.07414829659318638,
+          "n_factors_resolved": 8
+        },
+        {
+          "round_no": 2040,
+          "status": "ok",
+          "db_fitness": -0.035,
+          "db_net": -7.000000000000001e-05,
+          "db_oos_ret": -0.233921,
+          "recon_b1_net": -9.412154264531397e-05,
+          "recon_oos_net": -0.00021097679773965453,
+          "recon_b1_turnover": 0.0781563126252505,
+          "n_factors_resolved": 8
+        }
+      ]
+    }
+  }
+}
