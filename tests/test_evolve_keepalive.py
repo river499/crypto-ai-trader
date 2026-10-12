@@ -24,9 +24,17 @@ class _StubDB:
         return None
 
 
-def _make_engine(tmp_path):
+def _make_engine(tmp_path, monkeypatch):
+    """构造引擎：把巡检/重试压到毫秒级，测试不必等真实间隔。
+
+    2026-10 软件强制：因子挖掘生产循环（FACTOR_TRAINING_ENABLED=False）被关闭后
+    清单里没有任何训练循环，而本文件测的是**保活机制本身**（重建已死的循环），
+    必须有"本来就该跑"的循环当试验对象——故按"一行回退"在本文件内把开关打开。
+    机制与是否真挖因子无关：改动只是让被测对象存在（配置怎么切都不受影响）。
+    """
     from core.bus import EventBus
     from drl.evolve_engine import EvolveEngine
+    monkeypatch.setattr("drl.evolve_engine.FACTOR_TRAINING_ENABLED", True)
     eng = EvolveEngine(_StubDB(), EventBus(), tmp_path / "models")
     # 把巡检/重试压到毫秒级，测试不必等真实间隔
     eng._supervise_interval = 0.05
@@ -72,9 +80,9 @@ def _pick_live_pipeline(eng) -> str:
     return "evolve_factor_miner" if "evolve_factor_miner" in live else live[0]
 
 
-async def test_supervisor_rebuilds_dead_training_loops(tmp_path):
+async def test_supervisor_rebuilds_dead_training_loops(tmp_path, monkeypatch):
     """训练循环一启动就崩 → 保活监督必须把它们都重建起来。"""
-    eng = _make_engine(tmp_path)
+    eng = _make_engine(tmp_path, monkeypatch)
 
     async def _crash():
         raise RuntimeError("训练循环崩溃")
@@ -97,9 +105,9 @@ async def test_supervisor_rebuilds_dead_training_loops(tmp_path):
         await eng.stop()
 
 
-async def test_supervisor_reaps_finished_task_from_task_list(tmp_path):
+async def test_supervisor_reaps_finished_task_from_task_list(tmp_path, monkeypatch):
     """反复重建不得让 _tasks 无限增长（否则 tasks_alive 会失真）。"""
-    eng = _make_engine(tmp_path)
+    eng = _make_engine(tmp_path, monkeypatch)
 
     async def _crash():
         raise RuntimeError("崩")
@@ -117,9 +125,9 @@ async def test_supervisor_reaps_finished_task_from_task_list(tmp_path):
         await eng.stop()
 
 
-async def test_status_flags_degraded_when_a_loop_dies(tmp_path):
+async def test_status_flags_degraded_when_a_loop_dies(tmp_path, monkeypatch):
     """循环死掉但引擎仍 running —— 必须能被 status() 判为降级。"""
-    eng = _make_engine(tmp_path)
+    eng = _make_engine(tmp_path, monkeypatch)
     eng._supervise_interval = 5.0  # 拉长巡检，先观察"尚未自愈"的窗口
 
     _install_stub_loops(eng, _forever)
@@ -144,9 +152,9 @@ async def test_status_flags_degraded_when_a_loop_dies(tmp_path):
         await eng.stop()
 
 
-async def test_spawn_loops_fills_missing_pipeline_without_duplicating(tmp_path):
+async def test_spawn_loops_fills_missing_pipeline_without_duplicating(tmp_path, monkeypatch):
     """热切换/巡检路径必须「缺哪条补哪条」，且不重复创建存活的循环。"""
-    eng = _make_engine(tmp_path)
+    eng = _make_engine(tmp_path, monkeypatch)
 
     _install_stub_loops(eng, _forever)
     try:
@@ -164,9 +172,9 @@ async def test_spawn_loops_fills_missing_pipeline_without_duplicating(tmp_path):
         await eng.stop()
 
 
-async def test_enable_refills_loops_even_when_supervisor_task_present(tmp_path):
+async def test_enable_refills_loops_even_when_supervisor_task_present(tmp_path, monkeypatch):
     """_tasks 非空不等于循环齐全——监督任务占槽不得让热切换漏建整组循环。"""
-    eng = _make_engine(tmp_path)
+    eng = _make_engine(tmp_path, monkeypatch)
     _install_stub_loops(eng, _forever)
     try:
         eng._spawn_supervisor()          # 只有监督，没有任何训练循环
@@ -182,13 +190,13 @@ async def test_enable_refills_loops_even_when_supervisor_task_present(tmp_path):
         await eng.stop()
 
 
-async def test_run_loop_survives_non_exception_base_error(tmp_path):
+async def test_run_loop_survives_non_exception_base_error(tmp_path, monkeypatch):
     """循环体抛出非 Exception 基类错误时不得终结任务（此前会静默停训）。"""
 
     class _Weird(BaseException):
         pass
 
-    eng = _make_engine(tmp_path)
+    eng = _make_engine(tmp_path, monkeypatch)
     eng._RETRY_INTERVAL = 0.4  # 失败退避窗口，给断言留出观测时间
     calls = {"n": 0}
     seen = {"err": ""}
@@ -227,9 +235,9 @@ async def test_run_loop_survives_non_exception_base_error(tmp_path):
             await task
 
 
-async def test_stop_cancels_supervisor_and_clears_tasks(tmp_path):
+async def test_stop_cancels_supervisor_and_clears_tasks(tmp_path, monkeypatch):
     """stop() 必须连保活监督一起收掉，且清空任务列表（不残留）。"""
-    eng = _make_engine(tmp_path)
+    eng = _make_engine(tmp_path, monkeypatch)
     _install_stub_loops(eng, _forever)
     eng._spawn_loops()
     eng._spawn_supervisor()

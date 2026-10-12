@@ -61,7 +61,7 @@ def test_registry_covers_all_param_fields():
     from config.ai_params import PARAMS
     covered = set(PARAMS)
     fields = _param_fields()
-    assert len(fields) == 76, f"settings 参数字段数变化: {len(fields)}"
+    assert len(fields) == 79, f"settings 参数字段数变化: {len(fields)}"
     # （71→74：2026-10 遗留清理把 3 个原"死设置" engine_stall_rounds/
     #  engine_rounds_keep/engine_stop_training_grace 补成可配置字段）
     # （74→76：2026-10 长历史轨把 factor_history_bars /
@@ -112,7 +112,7 @@ def test_registry_shape_for_ui():
             for key in ("key", "label", "type", "editable"):
                 assert key in p, f"{g['key']}.{p.get('key')} 缺 {key}"
         total += len(g["params"])
-    assert total == 76  # 74→76：长历史轨 2 字段补注册，见 test_registry_covers_all_param_fields
+    assert total == 79  # 76→79：近期子窗加权/静默时段/半衰期 3 字段补注册（2026-10-12）
 
 
 def test_editable_surface_frozen_to_symbols_and_timeframe():
@@ -126,7 +126,7 @@ def test_editable_surface_frozen_to_symbols_and_timeframe():
     from config.ai_params import EDITABLE_KEYS, PARAMS, editable_keys, registry
     assert set(EDITABLE_KEYS) == {"engine_symbols", "engine_timeframe"}
     assert editable_keys() == {"engine_symbols", "engine_timeframe"}
-    assert len(PARAMS) == 76, "注册表条目不得因软件强制而删除（74→76：长历史轨 2 字段）"
+    assert len(PARAMS) == 79, "注册表条目不得因软件强制而删除（76→79：新增 3 字段）"
     flagged = sorted(k for k, m in PARAMS.items() if m["editable"])
     assert flagged == ["engine_symbols", "engine_timeframe"], flagged
     # registry() 透给前端的 editable 必须与 editable_keys() 同口径（不是 _TABLE 的历史标记）
@@ -136,10 +136,10 @@ def test_editable_surface_frozen_to_symbols_and_timeframe():
 
 
 def test_software_forced_params_keep_recommended_docs():
-    """软件强制的 74 项仍须保留推荐值/说明（内置值可被审计，不是黑洞）。"""
+    """软件强制的 77 项仍须保留推荐值/说明（内置值可被审计，不是黑洞）。"""
     from config.ai_params import PARAMS, editable_keys
     forced = [k for k in PARAMS if k not in editable_keys()]
-    assert len(forced) == 74, f"软件强制项数量异常: {len(forced)}"
+    assert len(forced) == 77, f"软件强制项数量异常: {len(forced)}"
     for k in forced:
         meta = PARAMS[k]
         assert meta["desc"], f"{k} 缺 desc（强制内置值也得说清是什么）"

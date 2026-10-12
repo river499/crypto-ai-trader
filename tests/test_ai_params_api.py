@@ -39,7 +39,7 @@ def test_config_get_returns_registry_meta(api):
     assert d["config"]["factor_episodes"] == 8
     groups = d["meta"]["groups"]
     assert [g["key"] for g in groups] == ["factor", "strategy", "evolve", "risk", "advanced"]
-    assert sum(len(g["params"]) for g in groups) == 76  # 74→76：长历史轨 2 字段补注册
+    assert sum(len(g["params"]) for g in groups) == 79  # 76→79：新增 3 字段补注册
     adv = next(g for g in groups if g["key"] == "advanced")
     assert adv["collapsed"] is True
     # 2026-10 软件强制：74 项仍在注册表里（作为强制默认值文档 + UI 只读展示），
