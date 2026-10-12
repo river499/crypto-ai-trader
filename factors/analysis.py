@@ -580,11 +580,12 @@ def signal_layer_reason(rank_ic: Optional[float] = None, icir: Optional[float] =
     判据分两层（MULTISCALE_IC_GATE=True 时）：
       * **显著性层（恒定生效）**：样本数 → |rank_ic| ≥ min_abs_ic（**不变**）→
         |t_hac| ≥ MIN_ABS_T_HAC（新增，HAC/Newey-West）→ 换手。
-        ⇒ 通过条件 = 旧条件 + 一条 t 判据 ⇒ **通过集合是旧口径的子集**（多尺度证据
-        不可用时尤其干净：判据 = 旧判据 ∧ |t_hac| ≥ 4，绝不放行旧口径拒掉的单元）。
-      * **稳定性层**：多尺度证据可用（合格尺度 ≥ 2）⇒ 用跨尺度一致性 + 最长尺度 +
-        分段一致性，**替代**旧的单尺度 |icir| ≥ min_abs_icir；不可用（样本太短）
-        ⇒ 按 MULTISCALE_FALLBACK_ICIR 兜底（默认 True = 退回旧 |icir| 判据）。
+        多尺度证据**不可用**时通过集合 = 旧口径 ∧ |t_hac| ≥ 6 ⇒ **严格是旧口径的子集**；
+        可用时旧 |icir| 判据被替换（不是叠加）⇒ 非单调，用 39,168 个圆移标签单元做
+        逐格假阳性对照证明「新门 ≤ 旧门」（见模块头注释与 .optim/gate_ms_report.md）。
+      * **稳定性层**：多尺度证据可用（合格尺度 ≥ 2）⇒ |rank_ic| ≥ MULTISCALE_MIN_LEVEL_IC
+        + 跨尺度一致性 + 最长尺度 + 分段一致性，**替代**旧的单尺度 |icir| ≥ min_abs_icir；
+        不可用（样本太短）⇒ 按 MULTISCALE_FALLBACK_ICIR 兜底（默认 True = 退回旧 icir 判据）。
 
     关闭 MULTISCALE_IC_GATE ⇒ 完全不看 t_hac / multiscale，逐位回到旧判据。
     """
