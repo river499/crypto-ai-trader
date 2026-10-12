@@ -95,6 +95,56 @@ ROBUST_MIN_BARS_PER_SUBWINDOW = 20
 # 边际门：胜出者需比本轮候选分中位高出 margin_sigma × 候选分标准差
 ROBUST_MARGIN_SIGMA = 1.0
 
+# ===================== 2026-10 nested：段位分离（结构性修复，与 robust 正交） =====================
+# 病根（上一轮实测 + 父任务裁定）：候选配方的分与"挑赢家"用的是**同一段**数据
+# （旧 val），best-of-N 在这段上取最大值 ⇒ 选择乐观偏差从结构上无法避免；而这段
+# 数据同时又是 PPO 的奖励评估段 ⇒ 候选本身也被这段数据塑造。
+#
+# 本机制把时间轴切成四段（互不重叠、并集=全窗口）：
+#   A  = train  [0, n_train)     决策信息 + **PPO 奖励评估窗**（A 的末段，长度=旧 val）
+#   B1 = select [n_train, n_sel) **只**用于挑配方；不参与训练
+#   B2 = report [n_sel, n_val)   既不参与训练也不参与选择：只出"选择外"的报告分
+#   C  = oos    [n_val, n)       仍只做 OOS 安检（纪律不变）
+# ⇒ "决定选哪个配方的那段"与"用来报告/比较配方好坏的那段"不再是同一段。
+#
+# 一行回退：NESTED_SELECT = False（或 cfg["nested_select"]=False）⇒ 完全旧切分：
+# n_sel == n_val（B1=旧 val、B2 空、奖励评估窗=旧 val），数值行为逐位不变。
+#
+# **fitness 语义（父任务要求 2 的取舍，论证见交付报告）**：
+#   history[*].fitness / best_fitness **保持"选择段（B1）"口径**（= 旧 val 口径的同角色
+#   量，per-bar 均值×scale ⇒ 与旧锚点同量纲可比）；**不**改成 B2 口径，原因是
+#   evolve_engine 的锚点回退比较（`_should_rollback`，drl/evolve_rules.py:15）读它：
+#   B2 口径比选择段口径系统性低（少了选择乐观那部分），而回退分支**不保存挑战者**
+#   ⇒ 旧锚点（选择段口径，偏高）会永远压住新分 ⇒ 永久回退循环（消费方不许改，
+#   故不能在 factor_miner 侧单方面换尺度）。
+#   "选择外"的诚实分改由**新增**字段承载：`fitness_oos_select_free`（B2 口径）+
+#   history[*]["fitness_report"] + meta["nested_select"]（含逐轮选择乐观偏差明细）。
+NESTED_SELECT = True
+# ============ nested 实测证据（2026-10-12，BTC/USDT 4h，cost=0.002） ============
+# 协议：9 seed × 2 数据窗（ctl=811 根 / long=1658 根）× 2×2 开关（nested/robust）；
+# 主评估窗 last163 **硬断言**与两臂的 A/B1/B2/train_eval 零重叠（.optim/ns_recheck.py）；
+# 续航链 3 条/臂（8 轮续训、生产同构，.optim/ns_chain.py）。
+#   * 结构目标达成：**跨训练窗符号翻转率 9/9（100%）→ 3~4/9（33~44%）**；
+#     跨窗离散度（ctl 与 long 的 last163 中位之差）0.163 → 0.049（3× 变小）；
+#     续航链同向：跨窗差 0.24 → 0.06（3 条链逐条同向）。
+#   * 代价与收益对称、都是真的：ctl 窗 last163 中位 +8.05% → +1.56%（配对 1 好 8 差，
+#     p=0.998 ⇒ "更差"显著）；long 窗 −8.23% → −3.37%（9 好 0 差，p=0.002 ⇒ "更好"
+#     显著）；平均≈不变（配对中位 −0.085 / +0.046）。⇒ 配方不再随训练窗翻符号，
+#     但也没有整体变好；4h 在 cost=0.002 下两臂都仍不可部署（与既有结论一致）。
+#   * 选择乐观偏差（赢家 B1 − B2；B2 从不参与训练/选择）实测：ctl 中位 +0.596
+#     （16/18 为正；B1 逐轮中位 0.96 vs B2 0.39）⇒ 旧曲线口径系统性高估；
+#     long 中位 −0.039（B1 0.17 vs B2 0.22，无系统性高估）。
+#   * 与 B2 的预测力对照（对 last163 的 Spearman，nested 臂）：ctl B1 0.75 / B2 0.40；
+#     long B1 −0.15 / B2 0.36 ⇒ 下一轮若允许"用 B2 做一致性校验"，long 侧有据可依。
+# ⇒ 默认**开启**（父任务本轮判据=符号一致性/翻转率下降，实测下降且三个独立口径同向）；
+#   要回退旧行为只改这一行（或 cfg["nested_select"]=False）。
+# 段位比例（占全长 n）：B1=10%（选择）、B2=5%（报告）；A 仍是 train_ratio=0.6
+# （训练数据量与旧臂相同 ⇒ A/B 不掺"训练数据多少"这个混杂因子）；奖励评估窗=20%（=旧 val 长度）。
+# 详细理由见 drl/factor_env.py 的 NESTED_* 常量块注释。
+NESTED_SELECT_RATIO = 0.10
+NESTED_REPORT_RATIO = 0.05
+NESTED_TRAIN_EVAL_RATIO = 0.20
+
 # 轮次 decay 的"不适用"哨兵（evolve_rounds.decay 是 FLOAT NOT NULL，写不了 NULL）。
 # 为什么 -9.0 不会与真实值混淆：decay = 验证段 rank IC − 样本外 rank IC，两个
 # rank IC 都落在 [-1, 1] ⇒ 真实值域恰好是 [-2, 2]，永远到不了 -9.0。
@@ -190,6 +240,14 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
     robust_margin_sigma = float(cfg.get("robust_margin_sigma", ROBUST_MARGIN_SIGMA))
     robust_min_bars = max(1, int(cfg.get("robust_min_bars",
                                          ROBUST_MIN_BARS_PER_SUBWINDOW)))
+    # 2026-10 nested（段位分离，见模块常量块）：与 robust_select 正交——两者都关时
+    # 才是"完全旧行为"。数据不足时 split_bounds 会自动回退 legacy 并在 meta 记原因。
+    _nested_cfg = cfg.get("nested_select")
+    nested_select = (NESTED_SELECT if _nested_cfg is None else bool(_nested_cfg))
+    nested_select_ratio = float(cfg.get("nested_select_ratio", NESTED_SELECT_RATIO))
+    nested_report_ratio = float(cfg.get("nested_report_ratio", NESTED_REPORT_RATIO))
+    nested_train_eval_ratio = float(cfg.get("nested_train_eval_ratio",
+                                            NESTED_TRAIN_EVAL_RATIO))
     # 训练目标口径（2026-09-29 成本对齐修复）：
     #   "ic"  = 旧行为（|rank_ic| × √(1/turnover)），抽象选择质量，与真实回测收益脱节
     #   "net" = 验证段可交易净收益（方向收益 − 换手成本）× scale，对齐"扣成本后能赚多少"
@@ -209,20 +267,32 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
         corr_threshold=corr_threshold,
         fitness_mode=fitness_mode, cost_per_turn=cost_per_turn,
         net_fitness_scale=net_fitness_scale, net_clip=net_clip,
+        # 2026-10 nested 段位分离：四个比例一起传，保证 worker env 与主 env、
+        # 与 _fm_prepare_data 的切分**同源同值**（split_bounds 为单一事实源）
+        nested=nested_select, select_ratio=nested_select_ratio,
+        report_ratio=nested_report_ratio, train_eval_ratio=nested_train_eval_ratio,
         # 2026-10 架构决策（限本标挖掘）：传入主标 → env 动作空间只保留本标列，
         # 配方 100% 单标可部署（曾混入他标列导致单标部署权重丢失 combo 大亏）
         symbol=str(cfg.get("symbol", "") or ""),
     )
 
     # 因子矩阵（未传则从 OHLCV 计算全部内置因子）与时间切分、IC/ICIR/z 预计算
-    prep = _fm_prepare_data(df, mat, h, ic_window, train_ratio, val_ratio)
+    prep = _fm_prepare_data(df, mat, h, ic_window, train_ratio, val_ratio,
+                            nested_select, nested_select_ratio,
+                            nested_report_ratio, nested_train_eval_ratio)
     mat, close = prep["mat"], prep["close"]
     n, n_train, n_val = prep["n"], prep["n_train"], prep["n_val"]
+    n_sel, bounds = prep["n_sel"], prep["bounds"]
     oos_mat = prep["oos_mat"]
     _ics_raw, _icir, _z_exp = prep["ics_raw"], prep["icir"], prep["z_exp"]
+    _corr_train = prep.get("corr_train")
+    _turnover = prep.get("turnover")
 
     env = FactorMiningEnv(mat, close, seed=seed, precomputed_ics=_ics_raw,
                           precomputed_icir=_icir, precomputed_z=_z_exp,
+                          precomputed_corr=_corr_train,
+                          precomputed_corr_n_train=n_train,
+                          precomputed_turnover=_turnover,
                           use_action_mask=action_masking, **_env_kwargs)
     agent = ACAgent(env.state_dim, env.n_actions, hidden=hidden,
                     lr_actor=float(cfg.get("lr_actor", 3e-3)),
@@ -263,7 +333,8 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
     best_metric = -1e9           # 选择口径：稳健评分（关闭稳健时恒等于 fitness）
     best_agent: Optional[ACAgent] = None
     best_episode = 0
-    candidates: list[dict] = []  # 逐轮候选明细（meta["robust_select"] 用）
+    best_report_fitness: Optional[float] = None   # 胜出者的 B2（选择外）分，只记录
+    candidates: list[dict] = []  # 逐轮候选明细（meta["robust_select"]/["nested_select"] 用）
     from concurrent.futures import ThreadPoolExecutor
 
     def _collect_one(args: tuple) -> dict:
@@ -272,6 +343,9 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
                                     seed=seed + ep_i * 1000 + worker_i,
                                     precomputed_ics=_ics_raw, precomputed_icir=_icir,
                                     precomputed_z=_z_exp,  # E3：共享预计算 z
+                                    precomputed_corr=_corr_train,  # 长历史：共享训练段相关矩阵
+                                    precomputed_corr_n_train=n_train,
+                                    precomputed_turnover=_turnover,   # 共享换手率
                                     use_action_mask=action_masking,
                                     **_env_kwargs)
         # D1：独立 rng 采样（绝不共享 agent._rng，保证多线程可复现）
@@ -309,26 +383,42 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
                                       segment_lengths=[t["steps"] for t in trajs],
                                       actor_grad_clip=float(cfg.get("actor_grad_clip", 1.0)))
             # 本批平均 fitness（从 info 汇总：collect_episode 不返回 info，
-            # 用验证段确定性评估当前策略的选择质量）
+            # 用**选择段**确定性评估当前策略的选择质量；nested 时它=B1，legacy=旧 val）
             # E-EXP：greedy_evals>1 时对多个随机决策时点取平均——单点时点噪声
             # 大，选最优模型可能被"运气好的时点"误导（同样策略不同 t 的
             # fitness 可差数倍），平均后选模更稳。
             evals = [_greedy_eval(agent, env, action_masking, robust_select,
                                   robust_k, robust_stat, robust_lam, robust_min_bars)
                      for _ in range(greedy_evals)]
-            fit = float(np.mean([e["fitness"] for e in evals]))
-            metric = float(np.mean([e["score"] for e in evals]))
+            fit = float(np.mean([e["fitness"] for e in evals]))            # 选择段（B1）
+            metric = float(np.mean([e["score"] for e in evals]))           # 选择口径
+            # 2026-10 nested：同一次 rollout 另外记两个**不参与选择**的数：
+            #   reward_fit = 奖励评估段（PPO 真正优化的那段；nested=训练段末段）
+            #   report_fit = B2 报告段（既不参与训练也不参与选择）
+            # 三者都进 meta/history，用于量化"选择乐观偏差 = 选择段分 − 报告段分"。
+            reward_fit = float(np.mean([e["reward_fitness"] for e in evals]))
+            _rep = [e["report_fitness"] for e in evals if e["report_fitness"] is not None]
+            report_fit = float(np.mean(_rep)) if _rep else None
+            _val = [e["val_fitness"] for e in evals if e["val_fitness"] is not None]
+            val_fit = float(np.mean(_val)) if _val else None       # 旧口径 val（对照量）
             if metric > best_metric:
                 best_metric = metric
                 best_episode = ep
                 # P2：JSON 往返改为 deepcopy（to_dict→from_dict 要序列化全部权重）
                 best_agent = copy.deepcopy(agent)
+                best_report_fitness = report_fit      # 胜出者的"选择外"分（只记录）
             if fit > best_fitness:
                 best_fitness = fit
             candidates.append({
                 "episode": int(ep),
                 "legacy_fitness": round(fit, 5),
                 "robust_score": round(metric, 6),
+                # 2026-10 nested：选择段(=legacy_fitness)/奖励段/报告段/旧 val 四值并存
+                "reward_fitness": round(reward_fit, 5),
+                "report_fitness": (None if report_fit is None else round(report_fit, 5)),
+                "val_fitness": (None if val_fit is None else round(val_fit, 5)),
+                "select_optimism": (None if report_fit is None
+                                    else round(fit - report_fit, 5)),
                 "applied": bool(all(e["applied"] for e in evals)),
                 "sub_scores": [round(float(x), 5) for x in evals[0]["sub_scores"]],
                 "sub_min": (None if evals[0]["sub_min"] is None
@@ -353,11 +443,17 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
                 "best_fitness": round(best_fitness, 5),
                 # 2026-10 稳健选择新增（附加键，旧调用方只读上面几个键）：
                 # 本轮候选的**选择口径**分与其子窗摘要（报告核对用）；
-                # best_fitness 仍是旧口径的逐轮最优（历史语义不变）。
+                # best_fitness 仍是选择段的逐轮最优（历史语义不变）。
                 "robust_score": round(metric, 6),
                 "robust_applied": bool(evals[0]["applied"]),
                 "sub_min": (None if evals[0]["sub_min"] is None
                             else round(float(evals[0]["sub_min"]), 5)),
+                # 2026-10 nested 新增（附加键）：**不参与选择**的两个口径
+                "fitness_reward": round(reward_fit, 5),
+                "fitness_report": (None if report_fit is None else round(report_fit, 5)),
+                "fitness_val_legacy": (None if val_fit is None else round(val_fit, 5)),
+                "select_optimism": (None if report_fit is None
+                                    else round(fit - report_fit, 5)),
                 "policy_loss": round(stats["policy_loss"], 6),
                 "value_loss": round(stats["value_loss"], 6),
                 "steps": int(np.mean([t["steps"] for t in trajs])),
@@ -425,6 +521,10 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
                     else float(best_fitness))
         history[-1]["best_fitness"] = round(_inc_fit, 5)
         history[-1]["robust_rejected"] = True
+        if incumbent_eval is not None and incumbent_eval["report_fitness"] is not None:
+            # 返回锚点配方时，"选择外"分也要跟着换成锚点的（否则报告段描述的是挑战者）
+            best_report_fitness = float(incumbent_eval["report_fitness"])
+            history[-1]["fitness_report"] = round(best_report_fitness, 5)
     decision = ("legacy" if not robust_select
                 else "incumbent_no_margin" if incumbent_kept
                 else "winner" if margin_passed
@@ -437,7 +537,10 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
     # env 此刻停在最终 greedy 决策（_t/_selected = 部署配方），其验证段中间量就是
     # 该配方的经济性诊断（gross/cost/turnover/net）；position_ratio 取隐含持仓序列。
     position_ratio = _implied_position_ratio(combo, n_val)
-    _val_parts = env.fitness_breakdown() or {}
+    # 2026-10 nested：val_* 诊断取**选择段**（B1；legacy 时即旧 val）——与 fitness/
+    # 曲线同段同口径；report_* 另取 B2（选择外，只报告）
+    _val_parts = env.segment_parts("select") or {}
+    _report_parts = env.segment_parts("report") or {}
 
     # ---- OOS 段安检（agent 从未见过，只报告） ----
     report: dict[str, Any] = {"enabled": False}
@@ -453,21 +556,21 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
         }
 
     def _val_num(key: str):
-        """验证段中间量（不存在/无定义的键返回 None——不写"看起来像真实数据"的 0.0）。
+        """选择段中间量（不存在/无定义的键返回 None——不写"看起来像真实数据"的 0.0）。
 
         ic 口径没有 gross/cost/net 三个量（它们只属于 net 口径），写成 0.0 会让
         "经济性为 0" 与 "本口径不适用" 无法区分。
         """
-        v = _val_parts.get(key)
-        return None if v is None else round(float(v), 10)
+        return _num_of(_val_parts, key)
 
     # ---- 2026-10 接线修复：轮次 decay（样本外衰减）不再写占位 0.0 ----
-    # 样本外衰减 = 验证段 rank IC（RL 优化所在段）− 样本外 rank IC（安检门所在段）。
-    # 两段切片用 env 的权威切分（env.n_train/env.n_val，与 prep 同式同值）；
+    # 样本外衰减 = **选择段** rank IC（挑配方所在段）− 样本外 rank IC（安检门所在段）。
+    # 两段切片用 env 的权威切分（env.n_train/env.n_sel/env.n_val，与 prep 同源同值）；
     # OOS 侧优先取安检门算出的 rank_ic —— 与 _oos_gate_passed 判的是同一个数，
     # 避免"曲线显示的衰减"和"门实际判的 IC"漂移（门没跑时才自己算）。
-    val_ic = _rank_ic_of(combo.iloc[env.n_train:env.n_val],
-                         close.iloc[env.n_train:env.n_val], h)
+    # legacy 模式下 n_sel == n_val ⇒ 与历史口径逐位一致。
+    val_ic = _rank_ic_of(combo.iloc[env.n_train:env.n_sel],
+                         close.iloc[env.n_train:env.n_sel], h)
     oos_ic = (report.get("rank_ic") if report.get("enabled")
               else _rank_ic_of(combo.iloc[env.n_val:], close.iloc[env.n_val:], h))
     decay, decay_reason = _factor_decay(val_ic, oos_ic)
@@ -491,6 +594,10 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
         "lr_anneal": lr_anneal,
         "train_bars": n_train, "val_bars": n_val - n_train,
         "oos_bars": n - n_val,
+        # 2026-10 nested：四段根数（select_bars/report_bars 之和 == val_bars；
+        # legacy 时 report_bars == 0 且 select_bars == val_bars）
+        "select_bars": int(n_sel - n_train),
+        "report_bars": int(n_val - n_sel),
         "elapsed_sec": round(time.time() - t0, 2),
         # 训练目标口径（回退/曲线诊断用：口径变了量纲就变了，供身份指纹与前端解释）
         "fitness_mode": fitness_mode, "net_clip": net_clip,
@@ -505,6 +612,10 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
         "oos_rank_ic": (None if oos_ic is None else round(float(oos_ic), 6)),
         "decay": round(decay, 4),
         "decay_basis": "rank_ic_drop",
+        # 2026-10 nested：decay 的 val 侧取自**选择段（B1）**（legacy 时 B1 == 旧 val，
+        # 与历史口径逐位一致）——与 fitness/曲线同段，避免"选择段口径的分"配
+        # "另一段口径的 IC"。
+        "decay_segment": "select",
         "decay_reason": decay_reason,
         # 样本外净收益（oos_ret 列）：口径 + 参照量 + 不可得原因
         "oos_ret": round(oos_ret, 6),
@@ -515,6 +626,30 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
         "oos_turnover": (None if oos_diag["turnover"] is None
                          else round(float(oos_diag["turnover"]), 6)),
         "position_ratio": round(position_ratio, 6),
+        # 2026-10 nested：段位分离明细（选择段 B1 / 报告段 B2 的对照 + 选择乐观偏差）
+        # —— "报告段分"是**从不参与选择**的那段数据上的分；"选择乐观偏差" =
+        # 选择段分 − 报告段分（同一批候选、同一配方），本字段是结构性修复的量化证据。
+        "nested_select": _nested_meta(
+            requested=bool(nested_select), bounds=bounds, env=env,
+            candidates=candidates, winner_episode=int(best_episode),
+            robust_pick=robust_pick, legacy_pick=legacy_pick,
+            best_report_fitness=best_report_fitness,
+            incumbent_kept=bool(incumbent_kept),
+            incumbent_eval=incumbent_eval,
+            ratios={"select": nested_select_ratio, "report": nested_report_ratio,
+                    "train_eval": nested_train_eval_ratio}),
+        # 部署配方在**报告段（B2）**上的分：既不参与训练也不参与选择 ⇒ 曲线/锚点
+        # 比较用的 best_fitness（选择段口径）与它是两个不同的数，后者才是"选择外"的。
+        "fitness_oos_select_free": (None if best_report_fitness is None
+                                    else round(float(best_report_fitness), 5)),
+        # 报告段（B2）经济性明细；legacy 模式下 B2 为空 ⇒ 全 None
+        "report_turnover": _num_of(_report_parts, "turnover"),
+        "report_gross": _num_of(_report_parts, "gross"),
+        "report_cost": _num_of(_report_parts, "cost"),
+        "report_net": _num_of(_report_parts, "net"),
+        "report_rank_ic": (None if not _report_parts
+                           else (None if _report_parts.get("rank_ic") is None
+                                 else round(float(_report_parts["rank_ic"]), 6))),
         # 2026-10 稳健选择：子窗评分明细 / 是否因稳健性被否决 / 与旧口径的对照
         # （只做诊断与复检核对，不参与除"选哪个配方"以外的任何判定）
         "robust_select": {
@@ -602,6 +737,21 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
              ("n/a" if _lpk is None else _lpk["episode"]),
              ("n/a" if _lpk is None else _lpk["robust_score"]),
              "" if _rs["enabled"] else "（稳健开关关闭：本行为旧口径回退）")
+    # 段位分离摘要（一行）：四段边界/根数 + 选择段分 vs 报告段分（选择乐观偏差）
+    _ns = meta["nested_select"]
+    _seg = _ns["segments"]
+    log.info("[factor_miner] 段位分离：%s（奖励段=%s）A=%d B1=%d B2=%d C=%d；"
+             "history.fitness=%s（选择段口径）；胜出 ep=%d B1=%s → B2(选择外)=%s"
+             "（乐观偏差=%s）；旧 val 口径胜出 ep=%s（B2=%s）；本轮部署 B2=%s%s",
+             ("已启用" if _ns["applied"] else
+              f"未启用（{_ns['reason'] or '开关关闭'}）"),
+             _ns["reward_segment"], _seg["train"]["bars"], _seg["select"]["bars"],
+             _seg["report"]["bars"], _seg["oos"]["bars"], _ns["fitness_basis"],
+             _ns["winner_episode"], _ns["winner_select_fitness"],
+             _ns["winner_report_fitness"], _ns["winner_select_optimism"],
+             _ns["legacy_val_winner_episode"], _ns["legacy_val_winner_report_fitness"],
+             meta["fitness_oos_select_free"],
+             "" if _ns["requested"] else "（nested 开关关闭：本行为旧切分回退）")
     return {
         "agent": final_agent,
         "history": history,
@@ -616,6 +766,10 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
         "position_ratio": round(position_ratio, 6),
         "decay": round(decay, 4),
         "oos_ret": round(oos_ret, 6),
+        # 2026-10 nested 新增：部署配方在**报告段（B2）**上的分 —— 这段数据既不参与
+        # 训练也不参与选择 ⇒ 它是"选择外"的诚实分（曲线/锚点比较仍用 best_fitness
+        # 的选择段口径，理由见模块常量块）。legacy 模式 B2 为空 ⇒ None。
+        "fitness_oos_select_free": meta["fitness_oos_select_free"],
     }
 
 
@@ -757,6 +911,104 @@ def _implied_position_ratio(combo: pd.Series, n_val: int) -> float:
     return float(np.mean(np.abs(pos) > 0.0))
 
 
+def _num_of(parts: Optional[dict], key: str):
+    """段位中间量取数：不存在/无定义 → None（不写"看起来像真实数据"的 0.0）。
+
+    ic 口径没有 gross/cost/net 三个量（它们只属于 net 口径），写成 0.0 会让
+    "经济性为 0" 与 "本口径不适用" 无法区分。
+    """
+    if not parts:
+        return None
+    v = parts.get(key)
+    return None if v is None else round(float(v), 10)
+
+
+def _nested_meta(requested: bool, bounds: dict, env: FactorMiningEnv,
+                 candidates: list, winner_episode: int,
+                 robust_pick: Optional[dict], legacy_pick: Optional[dict],
+                 best_report_fitness: Optional[float], incumbent_kept: bool,
+                 incumbent_eval: Optional[dict], ratios: dict) -> dict:
+    """nested（段位分离）的 meta 明细：段位边界/根数 + 逐轮选择乐观偏差 + 旧口径对照。
+
+    "选择乐观偏差"的两个测法（都只读候选明细，不参与任何判定）：
+      * per-candidate：同一配方的选择段（B1）分 − 报告段（B2）分；
+      * 赢家口径：胜出者的 B1 分 − B2 分（best-of-N 挑出来的那个配方，其 B1 分
+        含最大值上偏，B2 分是**独立段**上的估计 ⇒ 差值就是选择乐观的量级）。
+    对照量：旧机制（在旧 val = B1∪B2 上取最大）会挑哪一轮、那个配方的 B2 分是多少。
+    """
+    segs = {k: {"lo": int(v[0]), "hi": int(v[1]), "bars": int(v[1] - v[0])}
+            for k, v in env.segments.items()}
+    cands = []
+    for c in candidates:
+        cands.append({
+            "episode": c["episode"],
+            "select_fitness": c["legacy_fitness"],           # B1（选择段）
+            "report_fitness": c.get("report_fitness"),       # B2（选择外）
+            "val_fitness_legacy": c.get("val_fitness"),      # 旧 val = B1∪B2（对照）
+            "reward_fitness": c.get("reward_fitness"),       # 奖励评估段（PPO 真正优化）
+            "select_optimism": c.get("select_optimism"),
+            "selected": c.get("selected", []),
+        })
+    win = robust_pick or {}
+    diffs = [c["select_optimism"] for c in cands if c["select_optimism"] is not None]
+    sel_vals = [c["select_fitness"] for c in cands if c["select_fitness"] is not None]
+    rep_vals = [c["report_fitness"] for c in cands if c["report_fitness"] is not None]
+    # 旧机制（在**旧 val = B1∪B2** 上取最大）会挑哪一轮 —— 只作对照，不参与判定。
+    # 注意：不能用 legacy_pick（那是"选择段单窗"的 argmax，nested 下就是新机制的
+    # 单窗口径本身），必须用 val_fitness（B1∪B2 段口径）才是旧机制。
+    val_pick = max(candidates, key=lambda c: (-1e18 if c.get("val_fitness") is None
+                                              else c["val_fitness"])) if candidates else {}
+    return {
+        "requested": bool(requested),
+        "applied": bool(env.nested),
+        "reason": str(env.nested_reason or ""),
+        "ratios": {k: float(v) for k, v in ratios.items()},
+        "segments": segs,
+        "reward_segment": env.reward_segment,
+        # fitness 语义（取捨论证见模块常量块 + 交付报告）：
+        "fitness_basis": ("select_segment(B1)" if env.nested else "val(=选择段)"),
+        "history_basis": "selection_segment",   # history[*].fitness / best_fitness 的口径
+        "report_basis": "report_segment(B2，不参与训练也不参与选择)",
+        "reward_basis": ("train_eval(A 末段)" if env.nested else "val"),
+        "candidates": cands,
+        "winner_episode": int(winner_episode),
+        "winner_select_fitness": win.get("legacy_fitness"),
+        "winner_report_fitness": win.get("report_fitness"),
+        "winner_select_optimism": win.get("select_optimism"),
+        "winner_val_fitness_legacy": win.get("val_fitness"),
+        # 旧机制（在旧 val = B1∪B2 上取最大）会挑哪一轮、它的 B2 分（对照：旧机制
+        # 部署的配方在"选择外"段上的真实分数）
+        "legacy_val_winner_episode": val_pick.get("episode"),
+        "legacy_val_winner_val_fitness": val_pick.get("val_fitness"),
+        "legacy_val_winner_report_fitness": val_pick.get("report_fitness"),
+        "legacy_val_winner_select_optimism": val_pick.get("select_optimism"),
+        "nested_vs_legacy_val_same_episode": bool(
+            val_pick.get("episode") == win.get("episode")),
+        # 选择段单窗 argmax（= robust 关闭时的选择结果）与旧 val argmax 是否同一轮
+        "single_window_select_pick_episode": (
+            None if not legacy_pick else legacy_pick.get("episode")),
+        # 本轮选择乐观偏差的分布（逐轮候选）：中位/最小/最大
+        "optimism_median": (None if not diffs else round(float(np.median(diffs)), 5)),
+        "optimism_min": (None if not diffs else round(float(min(diffs)), 5)),
+        "optimism_max": (None if not diffs else round(float(max(diffs)), 5)),
+        # max(B1) 与 max(B2) 之差：经典的"最大值口径"乐观偏差（两个都在同一批候选上取最大）
+        "max_select_minus_max_report": (
+            None if not (sel_vals and rep_vals)
+            else round(float(max(sel_vals) - max(rep_vals)), 5)),
+        "field_select_median": (None if not sel_vals
+                                else round(float(np.median(sel_vals)), 5)),
+        "field_report_median": (None if not rep_vals
+                                else round(float(np.median(rep_vals)), 5)),
+        # 最终部署配方的"选择外"分（= 曲线/锚点比较用的 best_fitness 之外的那个数）
+        "deployed_report_fitness": (None if best_report_fitness is None
+                                    else round(float(best_report_fitness), 5)),
+        "deployed_is_incumbent": bool(incumbent_kept),
+        "incumbent_report_fitness": (
+            None if not incumbent_eval or incumbent_eval.get("report_fitness") is None
+            else round(float(incumbent_eval["report_fitness"]), 5)),
+    }
+
+
 def _robust_score(sub_fitness, stat: str = ROBUST_STAT,
                   lam: float = ROBUST_LAMBDA) -> float:
     """稳健评分：由 K 个子窗 fitness 合成一个标量（选择口径）。
@@ -828,10 +1080,18 @@ def _greedy_eval(agent: ACAgent, env: FactorMiningEnv, action_masking: bool = Fa
 
     返回 {"fitness", "score", "applied", "sub_scores", "sub_min", "sub_median",
           "selected", "k_used", "bars", "bars_per", "reason"}：
-      fitness = **旧口径**（整段验证窗 fitness，= env 的 final_fitness，与
-                history/锚点比较的口径一致）；
+      fitness = **选择段口径**（nested 时 = B1；legacy 时 = 旧 val = 奖励评估段，
+                两者同值）——history/锚点比较用的就是它（与旧锚点同量纲可比）；
+      reward_fitness = env 奖励评估段的最终 fitness（= info["final_fitness"]；
+                legacy 下 == fitness；nested 下是训练段末段，PPO 真正优化的那个数）；
+      report_fitness = **B2（报告段）** fitness：既不参与训练也不参与选择；
+                legacy 模式 B2 为空 ⇒ None；
+      val_fitness = 旧口径"验证段"（B1∪B2）fitness —— 只作**对照量**（旧机制就是在这段
+                上取最大值挑赢家），不参与任何判定；
       score   = **选择口径**：robust=True 且子窗可用（k_used ≥ 下限）时
-                = _robust_score(子窗分)，否则退回 fitness（applied=False + reason）。
+                = _robust_score(选择段子窗分)，否则退回 fitness（applied=False + reason）。
+    段边界标签口径：每段的前向收益都在**本段内**计算（factor_env.segment_parts），
+    B1/B2/OOS 之间零标签泄漏；子窗只在选择段内部切（见 env.subwindow_parts）。
     """
     state = env.reset()
     info: dict = {}
@@ -841,14 +1101,24 @@ def _greedy_eval(agent: ACAgent, env: FactorMiningEnv, action_masking: bool = Fa
         state, _r, done, info = env.step(action)
         if done:
             break
-    fit = float(info.get("final_fitness", 0.0))
+    reward_fit = float(info.get("final_fitness", 0.0))
+    # 选择段（B1）与报告段（B2）：legacy 下 select == reward 段（bit 同值）、report = None
+    sel_parts = env.segment_parts("select")
+    rep_parts = env.segment_parts("report")
+    val_parts = env.segment_parts("val")
+    fit = float(sel_parts["fitness"]) if sel_parts is not None else reward_fit
     out = {"fitness": fit, "score": fit, "applied": False, "sub_scores": [],
            "sub_min": None, "sub_median": None, "k_used": 0, "bars": 0,
-           "bars_per": [], "selected": list(info.get("selected") or []), "reason": ""}
+           "bars_per": [], "selected": list(info.get("selected") or []), "reason": "",
+           "reward_fitness": reward_fit,
+           "report_fitness": (None if rep_parts is None
+                              else float(rep_parts["fitness"])),
+           "val_fitness": (None if val_parts is None else float(val_parts["fitness"])),
+           "report_bars": (0 if rep_parts is None else int(rep_parts["hi"] - rep_parts["lo"]))}
     if not robust:
-        out["reason"] = "robust_select=False（旧口径：单窗 fitness 选模）"
+        out["reason"] = "robust_select=False（单窗选择段 fitness 选模）"
         return out
-    sw = env.subwindow_parts(k=k, min_bars=min_bars)
+    sw = env.subwindow_parts(k=k, min_bars=min_bars)      # 默认 segment="select"
     if sw is None:
         out["reason"] = "未选出因子（无子窗可评）"
         return out
@@ -858,23 +1128,24 @@ def _greedy_eval(agent: ACAgent, env: FactorMiningEnv, action_masking: bool = Fa
                bars=int(sw["bars"]), bars_per=[int(x) for x in sw["bars_per"]],
                reason=sw["reason"] or ("" if sw["k_used"] >= ROBUST_MIN_SUBWINDOWS
                                        else f"可用子窗 {sw['k_used']} < 下限 "
-                                            f"{ROBUST_MIN_SUBWINDOWS}，回退旧口径"))
+                                            f"{ROBUST_MIN_SUBWINDOWS}，回退单窗口径"))
     if sw["k_used"] >= ROBUST_MIN_SUBWINDOWS:
         sc = _robust_score(subs, stat, lam)
         if np.isfinite(sc):
             out["score"] = sc
             out["applied"] = True
         else:
-            out["reason"] = "子窗分非有限，回退旧口径"
+            out["reason"] = "子窗分非有限，回退单窗口径"
     return out
 
 
 def _greedy_fitness(agent: ACAgent, env: FactorMiningEnv,
                     action_masking: bool = False) -> float:
-    """确定性策略跑一个 episode 的最终组合 fitness（验证段评估，旧口径）。
+    """确定性策略跑一个 episode 的**选择段** fitness（单窗，不走稳健口径）。
 
-    保留为独立入口（语义与历史一致：整段验证窗 fitness）；稳健选择走
-    `_greedy_eval`（同一次 rollout 的 score 字段）。
+    legacy 模式：选择段 = 旧 val = 奖励评估段 ⇒ 与历史语义逐位一致（既有测试锁定
+    `== env._composite_fitness()`）；nested 模式：选择段 = B1（奖励评估段变成训练段
+    末段，故两者不再同值）。稳健选择走 `_greedy_eval`（同一次 rollout 的 score 字段）。
     """
     return float(_greedy_eval(agent, env, action_masking, robust=False)["fitness"])
 
@@ -893,13 +1164,20 @@ def _greedy_select(agent: ACAgent, env: FactorMiningEnv,
 
 
 def _fm_prepare_data(df: pd.DataFrame, mat, h: int, ic_window: int,
-                    train_ratio: float, val_ratio: float) -> dict:
+                     train_ratio: float, val_ratio: float,
+                     nested: bool = False, select_ratio: float = NESTED_SELECT_RATIO,
+                     report_ratio: float = NESTED_REPORT_RATIO,
+                     train_eval_ratio: float = NESTED_TRAIN_EVAL_RATIO) -> dict:
     """因子矩阵/时间切分/IC·ICIR·z 预计算——只算一次，全部 worker env 共享。
 
     拆分自 train_factor_miner()（原样搬移，含双重滞后修复契约注释）：
     预计算 IC 必须传「原始 _rolling_ic 输出」（env 自己会 shift(h).ffill() 对齐）；
     这里若再 shift 一次，状态特征/组合权重会比自建路径晚 1 根。返回 dict 含 n，
     调用方 meta 里 `oos_bars: n - n_val` 要用。
+
+    2026-10 nested：切分改走 `factor_env.split_bounds`（**单一事实源**，env 同源调用）
+    ⇒ n_train/n_sel/n_val 与 env 内部逐位一致，不会出现"两处公式漂移"。
+    旧口径（nested=False）分支与历史公式逐字一致；OOS 起点仍是 n_val。
     """
     from factors.engine import compute_factor_matrix
     # 因子矩阵（若未传入则从 OHLCV 计算全部内置因子）
@@ -907,11 +1185,11 @@ def _fm_prepare_data(df: pd.DataFrame, mat, h: int, ic_window: int,
         mat = compute_factor_matrix(df)
     close = df["close"]
 
-    # 时间切分（与 TradingEnv 的 train/val/OOS 同构）
+    # 时间切分（与 TradingEnv 的 train/val/OOS 同构；nested 时四段分离）
     n = len(df)
-    n_train = max(200, int(n * train_ratio))
-    n_val = max(n_train + 100, int(n * (train_ratio + val_ratio)))
-    n_val = min(n_val, n - 30)
+    bounds = factor_env.split_bounds(n, train_ratio, val_ratio, nested,
+                                     select_ratio, report_ratio, train_eval_ratio)
+    n_train, n_sel, n_val = bounds["n_train"], bounds["n_sel"], bounds["n_val"]
     oos_df = df.iloc[n_val:]
     oos_mat = mat.iloc[n_val:] if len(oos_df) >= 60 else None
 
@@ -939,9 +1217,21 @@ def _fm_prepare_data(df: pd.DataFrame, mat, h: int, ic_window: int,
     _z_exp = {c: ((mat[c] - mat[c].expanding().mean())
                   / (mat[c].expanding().std() + 1e-12)).fillna(0.0)
               for c in mat.columns}
+    # 2026-10 长历史效率：训练段因子相关矩阵也只依赖 (mat, n_train)，全部 env 共享
+    # （此前每个 worker env 各自 mat.iloc[:n_train].corr()；10 年 15m 规模下
+    #  210k×31 相关矩阵 0.53s × 8 轮 × 8 worker ≈ 34s/轮 纯浪费）。
+    # n_train 一致性由 env 端 precomputed_corr_n_train 守卫，口径漂移自动回退自算。
+    _corr_train = mat.iloc[:n_train].corr().to_numpy()
+    from factors.analysis import factor_turnover as _ft
+    # 2026-10 nested：nested 模式下换手率特征只在**训练段**上算（状态特征不得携带
+    # B1/B2/OOS 信息）；legacy 保持全量算，逐位不变。与 env 端自算路径同源同窗。
+    _turn_src = mat.iloc[:n_train] if bounds["nested"] else mat
+    _turnover_all = np.asarray([_ft(_turn_src[c]) for c in mat.columns])
     return {"mat": mat, "close": close, "n": n,
-            "n_train": n_train, "n_val": n_val, "oos_df": oos_df, "oos_mat": oos_mat,
-            "ics_raw": _ics_raw, "icir": _icir, "z_exp": _z_exp}
+            "n_train": n_train, "n_sel": n_sel, "n_val": n_val, "bounds": bounds,
+            "oos_df": oos_df, "oos_mat": oos_mat,
+            "ics_raw": _ics_raw, "icir": _icir, "z_exp": _z_exp,
+            "corr_train": _corr_train, "turnover": _turnover_all}
 
 
 def _fm_finalize(final_agent, env, action_masking: bool):

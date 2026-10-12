@@ -615,8 +615,13 @@ def test_rank_ic_of_distinguishes_insufficient_samples_from_zero():
 
 
 def test_factor_miner_decay_is_measured_not_placeholder_zero():
-    """集成：train_factor_miner 必须返回**实测** decay（= 验证段 IC − 样本外 IC），
-    且同一输入下手算逐位一致；多 seed 下不得恒为 0.0（回归：501/501 全 0）。"""
+    """集成：train_factor_miner 必须返回**实测** decay（= 选择段 IC − 样本外 IC），
+    且同一输入下手算逐位一致；多 seed 下不得恒为 0.0（回归：501/501 全 0）。
+
+    2026-10 nested：val 侧切片改由 meta 的**选择段（B1）**边界给出（nested 关闭时
+    B1 == 旧 val，与历史口径逐位一致）；断言强度不变（仍是同一 combo/close 上的
+    逐位复算 + 与 decay 列的算术自洽）。
+    """
     from drl.factor_miner import FACTOR_DECAY_NA, _rank_ic_of, train_factor_miner
     df, mat, _ics = _directional_fixture()
     cfg = {"episodes": 1, "n_episodes": 1, "ppo_epochs": 1, "mini_batch_size": 8,
@@ -629,11 +634,12 @@ def test_factor_miner_decay_is_measured_not_placeholder_zero():
         assert res["decay"] == m["decay"] and m["decay_basis"] == "rank_ic_drop"
         assert m["decay_reason"] == "", f"该行情下应可判定: {m['decay_reason']}"
         assert res["decay"] != FACTOR_DECAY_NA, res["decay"]
-        # 独立重算：用返回的 combo 与同一 close，按同一切分复算两个 IC
-        n_train = m["train_bars"]
-        n_val = n_train + m["val_bars"]
+        # 独立重算：用返回的 combo 与同一 close，按**选择段**边界复算两个 IC
+        seg = m["nested_select"]["segments"]["select"]
+        n_train, n_sel = seg["lo"], seg["hi"]
+        assert m["decay_segment"] == "select"
         combo = res["composite"]
-        val_ic = _rank_ic_of(combo.iloc[n_train:n_val], df["close"].iloc[n_train:n_val], 1)
+        val_ic = _rank_ic_of(combo.iloc[n_train:n_sel], df["close"].iloc[n_train:n_sel], 1)
         assert m["val_rank_ic"] == val_ic, (m["val_rank_ic"], val_ic)
         assert m["oos_rank_ic"] == res["report"]["rank_ic"], \
             "OOS 侧必须与安检门判的是同一个 rank_ic"

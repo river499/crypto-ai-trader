@@ -14,6 +14,11 @@
 3. **多样性内建奖励**：选择与已选集合高相关的因子得负奖励 → 学会选互补因子
 4. **OOS 只报告**：训练完成后用 OOS 段（agent 从未见过）做最终安检，与
    factor_quality_gate 门槛衔接
+5. **2026-10 nested 段位分离**（`nested=True`）：时间轴切成
+   train(A) / select(B1) / report(B2) / oos(C) 四段——奖励评估窗落在 A 内，
+   B1 只用于 best-of-N 挑配方、B2 既不参与训练也不参与选择（详见 split_bounds
+   与 drl/factor_miner.py 的 NESTED_* 常量块）。`nested=False` 时 B1=旧 val、
+   B2 为空、奖励评估窗=旧 val ⇒ 旧行为逐位不变。
 
 输出：选出因子组合 + IC 加权权重 → 合成组合因子，接入现有因子体系。
 """
@@ -42,6 +47,104 @@ NET_FITNESS_CLIP = False
 
 # 每因子状态特征维度：滚动IC, |滚动IC|, ICIR, 换手, 与已选最大相关, 是否已选
 _FEAT_PER_FACTOR = 6
+
+# ===================== 2026-10 nested：段位分离（train/select/report/oos） =====================
+# 把时间轴切成四段（互不重叠、并集=全窗口）：
+#   A  = train      [0, n_train)          —— 决策信息（滚动 IC/ICIR/z）与 PPO 奖励评估窗的来源
+#   B1 = select     [n_train, n_sel)      —— **只**用于 best-of-N 挑配方；不参与训练
+#   B2 = report     [n_sel, n_val)        —— 既不参与训练也不参与选择，只出"选择外"的报告分
+#   C  = oos        [n_val, n)            —— 仍只做 OOS 安检报告（纪律不变）
+# 旧口径（nested=False）等价于 n_sel == n_val：B1 = 旧 val、B2 为空、奖励评估窗 = 旧 val
+# ⇒ 旧行为逐位不变（split_bounds 的 legacy 分支与历史公式逐字一致）。
+#
+# 比例（占全长 n）与理由：
+#   * A 保持 train_ratio=0.6 **不变**：训练数据量与旧臂完全相同，A/B 的差异只来自
+#     "段位怎么用"，不会掺进"训练数据多少"这个混杂因子（父任务明确要求"别靠多给数据取胜"）。
+#   * B1=10%：选择段。旧 val 是 20%，砍一半给 B2/C；K=4 子窗下每窗仍有 n/40 根
+#     （4h/811 根 ≈ 20 根，4h/1658 根 ≈ 41 根；15m/5000 根 ≈ 125 根）——够算段内均值。
+#   * B2=5%：报告段。只需要"够算一个诚实的 per-bar 均值"（≥30 根 + ≥10 有效样本对）。
+#   * C≥25%：OOS 反而变长（旧 20%），安检门/长窗回放的样本更足（ICIR 判据对高周期
+#     老窗"结构不可达"的问题顺带缓解）。
+#   * A 内部奖励评估窗（train_eval）= 末 20%×n，**长度与旧 val 相同** ⇒ 奖励的样本量
+#     与信噪比与旧臂可比；代价是奖励变成"训练段内"信号（见 factor_miner 注释里的论证）。
+NESTED_SELECT_RATIO = 0.10
+NESTED_REPORT_RATIO = 0.05
+NESTED_TRAIN_EVAL_RATIO = 0.20
+# 四段的最小根数（不够就整体退回旧口径，绝不硬切出退化段）
+NESTED_MIN_SELECT_BARS = 40
+NESTED_MIN_REPORT_BARS = 30
+NESTED_MIN_OOS_BARS = 30
+NESTED_MIN_TRAIN_EVAL_BARS = 60
+
+
+def split_bounds(n: int, train_ratio: float = 0.6, val_ratio: float = 0.2,
+                 nested: bool = False,
+                 select_ratio: float = NESTED_SELECT_RATIO,
+                 report_ratio: float = NESTED_REPORT_RATIO,
+                 train_eval_ratio: float = NESTED_TRAIN_EVAL_RATIO,
+                 min_select_bars: int = NESTED_MIN_SELECT_BARS,
+                 min_report_bars: int = NESTED_MIN_REPORT_BARS,
+                 min_oos_bars: int = NESTED_MIN_OOS_BARS,
+                 min_train_eval_bars: int = NESTED_MIN_TRAIN_EVAL_BARS) -> dict:
+    """时间切分的**单一事实源**（env 与 factor_miner 共用同一公式，杜绝两处漂移）。
+
+    返回 ``{"n","n_train","n_sel","n_val","nested","reason","eval_lo","eval_hi",
+    "segments"}``（全部 0-based 半开区间）：
+
+    * legacy（nested=False，或 nested 但数据不足以切四段而回退）：
+      ``n_train = max(200, int(n*train_ratio))``、
+      ``n_val = min(n-30, max(n_train+100, int(n*(train_ratio+val_ratio))))``、
+      ``n_sel = n_val``、``eval_lo/eval_hi = n_train/n_val`` —— 与历史公式**逐字一致**；
+    * nested：在上面 n_train 的基础上
+      ``n_sel = n_train + max(min_select_bars, int(n*select_ratio))``、
+      ``n_val = n_sel + max(min_report_bars, int(n*report_ratio))``、
+      ``eval_lo/eval_hi = n_train - max(min_train_eval_bars, int(n*train_eval_ratio)), n_train``。
+
+    回退条件（任一不满足 ⇒ nested=False + reason，调用方照旧走 legacy）：
+    B1/B2 切不出最小根数、OOS 段 < min_oos_bars、训练段放不下奖励评估窗。
+    """
+    n = int(n)
+    n_train = max(200, int(n * train_ratio))
+    n_val_legacy = min(n - 30, max(n_train + 100, int(n * (train_ratio + val_ratio))))
+    out = {"n": n, "n_train": int(n_train), "n_sel": int(n_val_legacy),
+           "n_val": int(n_val_legacy), "nested": False, "reason": "",
+           "eval_lo": int(n_train), "eval_hi": int(n_val_legacy)}
+    out["segments"] = _segments_of(out)
+    if not nested:
+        return out
+
+    b1 = max(int(min_select_bars), int(n * select_ratio))
+    b2 = max(int(min_report_bars), int(n * report_ratio))
+    n_sel = n_train + b1
+    n_val = n_sel + b2
+    eval_bars = max(int(min_train_eval_bars), int(n * train_eval_ratio))
+    eval_lo = n_train - eval_bars
+    reason = ""
+    if n_val > n - int(min_oos_bars):
+        reason = (f"数据量不足：nested 四段需要 OOS ≥{int(min_oos_bars)} 根，"
+                  f"而 n={n} 时 B1+B2 后只剩 {n - n_val} 根")
+    elif eval_lo < 30:
+        reason = (f"数据量不足：训练段 {n_train} 根放不下 {eval_bars} 根的奖励评估窗")
+    if reason:
+        out["reason"] = reason
+        return out
+    out.update({"n_sel": int(n_sel), "n_val": int(n_val), "nested": True,
+                "eval_lo": int(eval_lo), "eval_hi": int(n_train)})
+    out["segments"] = _segments_of(out)
+    return out
+
+
+def _segments_of(b: dict) -> dict:
+    """由切分结果导出四段（+旧口径 val 段）的 0-based 半开区间。"""
+    return {
+        "train": (0, int(b["n_train"])),
+        "select": (int(b["n_train"]), int(b["n_sel"])),
+        "report": (int(b["n_sel"]), int(b["n_val"])),
+        "val": (int(b["n_train"]), int(b["n_val"])),      # B1∪B2：旧口径的"验证段"
+        "oos": (int(b["n_val"]), int(b["n"])),
+        "train_eval": (int(b["eval_lo"]), int(b["eval_hi"])),
+    }
+
 
 
 def net_pnl_parts(factor_values, fwd, turnover: float,
@@ -83,14 +186,21 @@ class FactorMiningEnv:
                  precomputed_ics: Optional[pd.DataFrame] = None,
                  precomputed_icir: Optional[pd.DataFrame] = None,
                  precomputed_z: Optional[dict[str, pd.Series]] = None,
+                 precomputed_corr: Optional[np.ndarray] = None,
+                 precomputed_corr_n_train: Optional[int] = None,
+                 precomputed_turnover: Optional[np.ndarray] = None,
                  use_action_mask: bool = False,
                  fitness_mode: str = "ic",
                  cost_per_turn: float = 0.0,
                  net_fitness_scale: float = 500.0,
                  net_clip: Optional[bool] = None,
-                 symbol: str = "") -> None:
+                 symbol: str = "",
+                 nested: bool = False,
+                 select_ratio: float = NESTED_SELECT_RATIO,
+                 report_ratio: float = NESTED_REPORT_RATIO,
+                 train_eval_ratio: float = NESTED_TRAIN_EVAL_RATIO) -> None:
         # 限本标挖掘：动作空间只保留本标列（预计算 IC/ICIR/z 随 mat 同步过滤）
-        mat, precomputed_ics, precomputed_icir, precomputed_z = _filter_symbol_cols(
+        mat, precomputed_ics, precomputed_icir, precomputed_z, _kept_pos = _filter_symbol_cols(
             mat, precomputed_ics, precomputed_icir, precomputed_z, symbol)
         self.mat = mat
         self.close = close
@@ -126,19 +236,61 @@ class FactorMiningEnv:
         self.cols = list(mat.columns)
         self.n_factors = len(self.cols)
         n = len(mat)
-        self.n_train = max(200, int(n * train_ratio))
-        self.n_val = min(n - 30, max(self.n_train + 100, int(n * (train_ratio + val_ratio))))
+        # 2026-10 nested：段位切分走**单一事实源** split_bounds（factor_miner 同源调用，
+        # 两处公式不可能漂移）。legacy 分支与历史公式逐字一致 ⇒ 旧行为逐位不变。
+        _b = split_bounds(n, train_ratio, val_ratio, nested,
+                          select_ratio, report_ratio, train_eval_ratio)
+        self.n_train = int(_b["n_train"])
+        self.n_sel = int(_b["n_sel"])          # B1 结束 = B2 开始（legacy 时 == n_val）
+        self.n_val = int(_b["n_val"])          # B2 结束 = OOS 开始
+        self.nested = bool(_b["nested"])       # 实际是否四段分离（数据不足会自动回退）
+        self.nested_reason = str(_b["reason"])
+        self.segments = dict(_b["segments"])
+        self.eval_lo, self.eval_hi = int(_b["eval_lo"]), int(_b["eval_hi"])
+        # 奖励/状态评估段（PPO 的 fitness）：legacy = 旧 val；nested = 训练段末段
+        # （B1/B2 一格不碰 —— "选择段不参与训练"的结构保证）
+        self.reward_segment = "train_eval" if self.nested else "val"
         if self.n_val >= n - 30:
             raise ValueError("数据量不足：验证段过短，请增加数据")
         self._rng = np.random.default_rng(seed)
 
         # ---- 无前视的因子表现特征（预计算） ----
         self._precompute_ics(mat, close, n, ic_window, precomputed_ics, precomputed_icir)
-        # 换手率（全量，静态）
-        from factors.analysis import factor_turnover
-        self._turnover = np.asarray([factor_turnover(mat[c]) for c in self.cols])
+        # 换手率（全量，静态）——同样只依赖 mat 列，调用方可预计算共享
+        # （10 年 15m 规模下 31 列 × 350k 行 ≈ 0.2s/env，全部 worker 重复）
+        _to_pre = precomputed_turnover
+        if _to_pre is not None:
+            _to_pre = np.asarray(_to_pre)
+            if _kept_pos is not None:
+                _to_pre = _to_pre[np.asarray(_kept_pos, dtype=int)]
+            if _to_pre.shape[0] != self.n_factors:
+                _to_pre = None        # 维度不符 ⇒ 回退自算（安全守卫）
+        if _to_pre is not None:
+            self._turnover = _to_pre
+        else:
+            from factors.analysis import factor_turnover
+            # 2026-10 nested：nested 模式下只在**训练段**上算（状态特征不得携带
+            # B1/B2/OOS 的任何信息——段位分离在状态侧的那一半；legacy 全量算，
+            # 逐位不变）。factor_miner 的 precomputed_turnover 同窗（同源守卫）。
+            _turn_src = mat.iloc[:self.n_train] if self.nested else mat
+            self._turnover = np.asarray([factor_turnover(_turn_src[c]) for c in self.cols])
         # 因子相关矩阵（训练段，冗余惩罚用）
-        self._corr = mat.iloc[:self.n_train].corr().to_numpy()
+        # 2026-10 长历史效率：corr 只依赖 (mat, n_train)，worker env 间完全相同——
+        # 调用方可预计算一次共享（与 ICS/ICIR/z 同款）；未提供时按原路径自算。
+        # nested 分段下 reward/eval 段不同，预计算值不保证同源 ⇒ 忽略并自算（安全守卫）。
+        _pc_ok = (precomputed_corr is not None
+                  and not self.nested
+                  and (precomputed_corr_n_train is None
+                       or int(precomputed_corr_n_train) == self.n_train))
+        if _pc_ok:
+            _pc = np.asarray(precomputed_corr)
+            if _kept_pos is not None:
+                _idx = np.asarray(_kept_pos, dtype=int)
+                self._corr = _pc[np.ix_(_idx, _idx)]
+            else:
+                self._corr = _pc
+        else:
+            self._corr = mat.iloc[:self.n_train].corr().to_numpy()
 
         self._precompute_z(mat, precomputed_z)
 
@@ -362,6 +514,10 @@ class FactorMiningEnv:
         2026-10 稳健选择重构：权重/合成 → `_combo_at_decision()`、单段评分 →
         `_score_slice()`，本方法只剩"取验证段切片 + 走同一条评分链"。
         数值路径与重构前逐位一致（同一批 numpy 运算、同一顺序、同一 round 位数）。
+
+        2026-10 nested：本方法改为"取**奖励评估段**（`self.reward_segment`）的切片"
+        ——legacy 模式该段就是旧 val（逐位不变）；nested 模式是训练段末段
+        （B1/B2 不参与训练的结构保证）。其余段位评分走 `segment_parts(name)`。
         """
         combo = self._combo_at_decision()
         if combo is None:
@@ -370,63 +526,93 @@ class FactorMiningEnv:
         cached = self._fitness_cache.get(key)
         if cached is not None:
             return cached
-        val_slice = combo.iloc[self.n_train:self.n_val]
-        val_close = self.close.iloc[self.n_train:self.n_val]
-        s = val_slice.to_numpy(dtype=float)
-        fwd = forward_returns(val_close, self.h).to_numpy(dtype=float)
-        parts = self._score_slice(s, fwd, factor_turnover(val_slice))
+        parts = self.segment_parts(self.reward_segment)
         self._fitness_cache[key] = parts
         return parts
 
-    def subwindow_parts(self, k: int = 4, min_bars: int = 20) -> Optional[dict]:
-        """验证段按 k 个**不重叠**子窗的 fitness 明细（稳健选择用；未选因子返回 None）。
+    def segment_bounds(self, name: str = "select") -> tuple[int, int]:
+        """段位索引区间（0-based 半开）：train / select(B1) / report(B2) / val(B1∪B2)
+        / oos(C) / train_eval（奖励评估段）。
+
+        legacy 模式下 select == val（B1=旧 val）、report 为空、train_eval == val。
+        """
+        if name not in self.segments:
+            raise ValueError(f"未知段位 {name!r}（可用：{sorted(self.segments)}）")
+        return tuple(self.segments[name])  # type: ignore[return-value]
+
+    def segment_parts(self, name: str = "select") -> Optional[dict]:
+        """指定段位的 fitness 与中间量（与训练奖励同一条评分链；未选因子/空段返回 None）。
+
+        段边界 h 根标签口径（显式说明，防跨段泄漏）：
+          前向收益在**本段内**算一次（`forward_returns(close[lo:hi], h)`）⇒ 段末 h 根
+          没有段内标签（NaN，net 记账按 0 计、ic 记账由 _spearman/掩码处理），
+          **绝不借用下一段（B2/OOS）的 close** ⇒ 段与段之间零标签泄漏。
+          子窗（subwindow_parts）之间允许共享段内标签（同一段内的相邻子窗），
+          但同样不越出本段。
+        """
+        combo = self._combo_at_decision()
+        lo, hi = self.segment_bounds(name)
+        if combo is None or hi - lo < 1:
+            return None
+        seg = combo.iloc[lo:hi]
+        s = seg.to_numpy(dtype=float)
+        fwd = forward_returns(self.close.iloc[lo:hi], self.h).to_numpy(dtype=float)
+        parts = self._score_slice(s, fwd, factor_turnover(seg))
+        parts["segment"] = name
+        parts["lo"] = int(lo)
+        parts["hi"] = int(hi)
+        return parts
+
+    def subwindow_parts(self, k: int = 4, min_bars: int = 20,
+                        segment: str = "select") -> Optional[dict]:
+        """把**指定段位**按 k 个不重叠子窗的 fitness 明细（稳健选择用；未选因子返回 None）。
 
         为什么放在 env：子窗评分必须与训练奖励的 fitness 共用同一条链
         （同一个 `_combo_at_decision()` 组合 + 同一个 `_score_slice()` 记账），
         否则"选择时看到的分"与"训练时优化的分"会漂移。
 
-        无前视 / 不越界（本方法只读验证段，OOS 段完全不参与）：
-          * 只读验证段 [self.n_train, self.n_val)——"OOS 只报告、不进选择"的既有
-            纪律不变；
-          * 前向收益在**整段验证窗**上算一次再按子窗切片（与整段评分逐位同源），
-            因此子窗末尾 h 根的标签落在**下一个子窗**内、仍在验证段内：不越出
-            验证段、不触碰 OOS；子窗切片互斥（不重叠）；
+        无前视 / 不越界（本方法只读 `segment` 段，OOS 段完全不参与）：
+          * 默认 `segment="select"`：legacy = 旧 val 段、nested = B1（选择段）——
+            稳键子窗评分永远只切"用来选配方的那一段"；
+          * 前向收益在**本段内**算一次再按子窗切片（与整段评分逐位同源），
+            因此子窗末尾 h 根的标签落在**下一个子窗**内、仍在同一段内：不越出
+            本段、不触碰 B2/OOS；子窗切片互斥（不重叠）；
           * 组合权重取自决策时点 t 的已实现滚动 IC（env 内部已 shift(h)），
-            不使用验证段的将来信息定权重。
+            不使用本段的将来信息定权重。
 
         参数：k = 期望子窗数；min_bars = 每子窗最少根数（不够就少切，k_used < k，
         调用方据此决定是否回退单窗口径）。返回
-        {"k_requested","k_used","bars","bars_per","sub":[{fitness,turnover,...}],
-        "full": {...}, "reason"}；其中 full 与 `_composite_parts()` 逐位一致
+        {"segment","k_requested","k_used","bars","bars_per","sub":[...],"full":{...},
+        "reason"}；其中 full 与 `segment_parts(segment)` 逐位一致
         （同一组合、同一整段切片、同一评分链）。
         """
         combo = self._combo_at_decision()
         if combo is None:
             return None
-        lo, hi = int(self.n_train), int(self.n_val)
+        lo, hi = self.segment_bounds(segment)
         bars = hi - lo
         k_used = int(max(1, min(int(k), bars // max(1, int(min_bars)))))
-        val_slice = combo.iloc[lo:hi]
-        s_all = val_slice.to_numpy(dtype=float)
-        # 前向收益在整段验证窗上算一次，子窗只做切片（与整段评分逐位同源）
+        seg_all = combo.iloc[lo:hi]
+        s_all = seg_all.to_numpy(dtype=float)
+        # 前向收益在本段内算一次，子窗只做切片（与整段评分逐位同源、不跨段）
         fwd_all = forward_returns(self.close.iloc[lo:hi], self.h).to_numpy(dtype=float)
         # 等分边界（floor 取整）：各子窗长度差 ≤1 根，最后一窗吸收余数
         edges = [lo + (bars * i) // k_used for i in range(k_used + 1)]
         sub: list[dict] = []
         for i in range(k_used):
             a, b = edges[i] - lo, edges[i + 1] - lo
-            seg = val_slice.iloc[a:b]
+            seg = seg_all.iloc[a:b]
             p = self._score_slice(s_all[a:b], fwd_all[a:b], factor_turnover(seg))
             p["bars"] = int(b - a)
             p["start"] = int(edges[i])
             sub.append(p)
-        full = self._score_slice(s_all, fwd_all, factor_turnover(val_slice))
+        full = self._score_slice(s_all, fwd_all, factor_turnover(seg_all))
         reason = "" if k_used == int(k) else (
-            f"验证段 {bars} 根，按每子窗 ≥{int(min_bars)} 根只能切 {k_used} 个"
+            f"{segment} 段 {bars} 根，按每子窗 ≥{int(min_bars)} 根只能切 {k_used} 个"
             f"（请求 {int(k)}）")
-        return {"k_requested": int(k), "k_used": k_used, "bars": int(bars),
-                "bars_per": [int(p["bars"]) for p in sub], "sub": sub,
-                "full": full, "reason": reason}
+        return {"segment": segment, "k_requested": int(k), "k_used": k_used,
+                "bars": int(bars), "bars_per": [int(p["bars"]) for p in sub],
+                "sub": sub, "full": full, "reason": reason}
 
     def valid_actions(self) -> np.ndarray:
         """未选因子索引（动作掩码）。use_action_mask=True 时每步强制选新因子，
@@ -506,7 +692,8 @@ def _filter_symbol_cols(mat, precomputed_ics, precomputed_icir, precomputed_z, s
     """限本标挖掘：symbol 非空时动作空间只保留 {symbol}/ 前缀列（剥前缀取裸因子名）。
 
     预计算 IC/ICIR/z 随 mat 同步过滤（未来函数审计修复②，否则列索引错位）。
-    返回过滤后的 (mat, ics, icir, z)。
+    返回过滤后的 (mat, ics, icir, z, kept_pos)：kept_pos 为保留列在**过滤前** mat 中的
+    位置下标（未过滤时为 None），供调用方对预计算相关矩阵做同样的子集切片。
     """
     # 2026-10 架构决策（限本标挖掘）：symbol 非空时动作空间只保留
     # {symbol}/ 前缀列（剥前缀取裸因子名）——配方 100% 可单标部署。
@@ -515,11 +702,13 @@ def _filter_symbol_cols(mat, precomputed_ics, precomputed_icir, precomputed_z, s
     # 多标矩阵仍用于训练（跨标正则化/rel 列），但选择空间限本标。
     # 2026-10 未来函数审计修复②同批：预计算 IC/ICIR/z 随 mat 同步过滤，
     # 否则列索引错位。
+    kept_pos: Optional[list[int]] = None
     if symbol:
         sym = str(symbol).strip().upper()
         pref = f"{sym}/"
         keep = [c for c in mat.columns if str(c).startswith(pref)]
         if keep:
+            kept_pos = [mat.columns.get_loc(c) for c in keep]
             rename = {c: str(c).split(pref, 1)[1] for c in keep}
             mat = mat[keep].rename(columns=rename)
             if precomputed_ics is not None:
@@ -529,4 +718,4 @@ def _filter_symbol_cols(mat, precomputed_ics, precomputed_icir, precomputed_z, s
             if precomputed_z is not None:
                 precomputed_z = {rename[c]: v for c, v in precomputed_z.items()
                                  if c in keep}
-    return mat, precomputed_ics, precomputed_icir, precomputed_z
+    return mat, precomputed_ics, precomputed_icir, precomputed_z, kept_pos
