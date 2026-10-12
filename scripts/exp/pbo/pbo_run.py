@@ -20,7 +20,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3]
 OUT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(OUT))
@@ -82,8 +82,8 @@ def load_rounds():
 def build_mat(symbol):
     import logging
     logging.basicConfig(level=logging.ERROR)
-    from backtest import kline_store
-    from factors.engine import compute_factor_matrix
+    from backtest import kline_store  # noqa: E402
+    from factors.engine import compute_factor_matrix  # noqa: E402
     tf, bars = "15m", 5000
     syms = ["BTC/USDT", "ETH/USDT", "SOL/USDT"]
     dfs = {}

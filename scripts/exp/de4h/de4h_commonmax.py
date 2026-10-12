@@ -3,7 +3,7 @@ import json
 import statistics as st
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3]
 B = json.loads((ROOT / ".optim" / "de4h_results.json").read_text(encoding="utf-8"))
 L = []
 

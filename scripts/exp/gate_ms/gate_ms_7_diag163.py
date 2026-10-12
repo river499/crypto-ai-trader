@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts" / "exp" / "pool"))
 
@@ -21,7 +21,6 @@ import factors.analysis as fa                                       # noqa: E402
 from factors.analysis import (_newey_west_std, _rank_std, _spearman,  # noqa: E402
                               forward_returns)
 from factors.engine import compute_factor_matrix                    # noqa: E402
-
 H = 24
 uri = "file:" + str(ROOT / "data" / "klines.db").replace("\\", "/") + "?mode=ro"
 kline_store._local.conn = sqlite3.connect(uri, uri=True)

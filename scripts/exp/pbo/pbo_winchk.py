@@ -4,12 +4,11 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 import logging  # noqa: E402
 logging.basicConfig(level=logging.ERROR)
 from backtest import kline_store  # noqa: E402
-
 print("DB 覆盖：")
 for s in ("BTC/USDT", "ETH/USDT", "SOL/USDT"):
     c = kline_store.coverage("binance", s, "15m")

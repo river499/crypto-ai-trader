@@ -7,11 +7,10 @@ from pathlib import Path
 
 import pandas as pd
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 
 from backtest import kline_store  # noqa: E402
-
 n4 = kline_store.load_df("binance", "BTC/USDT", "4h", 0)
 d = n4.index.to_series().diff().dropna()
 print(f"native 4h: bars={len(n4)} {n4.index[0]} -> {n4.index[-1]}")

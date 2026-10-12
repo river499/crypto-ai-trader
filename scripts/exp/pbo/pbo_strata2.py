@@ -5,7 +5,7 @@ import sqlite3
 from collections import Counter
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3]
 con = sqlite3.connect("file:%s?mode=ro" % (ROOT / "data/trader.db").as_posix(), uri=True)
 con.row_factory = sqlite3.Row
 rows = [dict(r) for r in con.execute(

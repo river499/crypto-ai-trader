@@ -39,7 +39,8 @@ async def test_fallback_poll_fills_hub_and_publishes(monkeypatch):
     bus = _FakeBus()
     hub.bus = bus
 
-    async def _fake_load(exchange, symbol, timeframe, limit=0, max_candles=0):
+    async def _fake_load(exchange, symbol, timeframe, limit=0, max_candles=0,
+                        include_unclosed=False):  # 生产新增逃生口（b061814）
         return _df(5)
     monkeypatch.setattr("backtest.data_loader.load_klines_cached", _fake_load)
 
@@ -58,7 +59,8 @@ async def test_fallback_poll_idempotent_no_duplicate(monkeypatch):
     bus = _FakeBus()
     hub.bus = bus
 
-    async def _fake_load(exchange, symbol, timeframe, limit=0, max_candles=0):
+    async def _fake_load(exchange, symbol, timeframe, limit=0, max_candles=0,
+                        include_unclosed=False):  # 生产新增逃生口（b061814）
         return _df(5)
     monkeypatch.setattr("backtest.data_loader.load_klines_cached", _fake_load)
 

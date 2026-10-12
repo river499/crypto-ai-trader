@@ -6,7 +6,7 @@ import json
 import statistics as st
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3]
 OUT = ROOT / ".optim" / "_de4h_tf_compare.txt"
 L = []
 

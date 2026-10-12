@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pandas as pd
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 DB = ROOT / "data" / "klines.db"
 OUT = ROOT / ".optim" / "_de4h_db_inventory.txt"

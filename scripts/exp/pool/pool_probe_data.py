@@ -10,7 +10,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 
 OUT = ROOT / ".optim" / "_pool_probe_data.txt"
@@ -40,7 +40,7 @@ def main() -> None:
         lines.append(f"klines group query failed: {e!r}")
     con.close()
 
-    from factors import library
+    from factors import library  # noqa: E402
     keys = library.factor_keys()
     lines.append("")
     lines.append(f"factor_keys = {len(keys)}")

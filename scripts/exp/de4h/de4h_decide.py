@@ -29,7 +29,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts" / "exp"))
 sys.path.insert(0, str(ROOT / ".optim"))
@@ -39,7 +39,6 @@ from ab_tf_cost import cfg_template                                  # noqa: E40
 from de4h_data import load_frames                            # noqa: E402
 from drl.factor_env import split_bounds                              # noqa: E402
 from factors.engine import compute_factor_matrix                     # noqa: E402
-
 OUT = ROOT / ".optim" / "de4h_results.json"
 TXT = ROOT / ".optim" / "de4h_summary.txt"
 LEDGER_DIR = ROOT / ".optim" / "_de4h_ledger"
@@ -85,8 +84,8 @@ def ensure_combo_weights_ok() -> dict:
         return w
 
     try:
-        from drl.factor_env import FactorMiningEnv
-        from factors.engine import compute_factor_matrix
+        from drl.factor_env import FactorMiningEnv  # noqa: E402
+        from factors.engine import compute_factor_matrix  # noqa: E402
         from tests.test_drl_optimizations import _directional_fixture
         df, _mat, _ics = _directional_fixture(n=600)          # n 必须够长（env 有下界守卫）
         mat = compute_factor_matrix(df)[["mom_5", "mom_10", "vol_10"]]
@@ -103,7 +102,7 @@ def ensure_combo_weights_ok() -> dict:
             info["patched"] = True
             info["reason"] = f"原函数抛 TypeError（{e}）⇒ 已安装实验侧修正版"
             fm_mod._combo_weights = _fixed
-        from factors.mining import composite_factor
+        from factors.mining import composite_factor  # noqa: E402
         w = fm_mod._combo_weights(env, names)
         info["keys_are_names"] = bool(set(w) == set(names))
         a = composite_factor(env.mat, w, method="ic", z_mode="expanding", z_map=env._z_exp)

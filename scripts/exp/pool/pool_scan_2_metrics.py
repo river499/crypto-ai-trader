@@ -28,7 +28,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 
 from drl.factor_env import net_pnl_parts                        # noqa: E402
@@ -203,7 +203,7 @@ def unit_metrics(f: np.ndarray, y: np.ndarray, ts_ms: np.ndarray) -> dict | None
 
 def _rank_std(a: np.ndarray) -> np.ndarray:
     """标准化秩（NaN 保持）：影响函数 a = z(rank(f))·z(rank(y))，mean(a) == spearman。"""
-    from factors.analysis import _numpy_rank
+    from factors.analysis import _numpy_rank  # noqa: E402
     r = _numpy_rank(a)
     fin = np.isfinite(r)
     out = np.full(r.size, np.nan)

@@ -21,7 +21,7 @@ import time
 from pathlib import Path
 
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts" / "exp"))
 sys.path.insert(0, str(ROOT / ".optim"))
@@ -31,7 +31,6 @@ from ab_tf_cost import cfg_template                                  # noqa: E40
 from de4h_data import load_frames                                    # noqa: E402
 from de4h_decide import code_fingerprint, ensure_combo_weights_ok, windows_for  # noqa: E402
 from factors.engine import compute_factor_matrix                     # noqa: E402
-
 OUT = ROOT / ".optim" / "de4h_chain_results.json"
 TXT = ROOT / ".optim" / "de4h_chain_summary.txt"
 LEDGER_DIR = ROOT / ".optim" / "_de4h_ledger"

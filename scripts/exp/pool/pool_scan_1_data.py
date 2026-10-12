@@ -27,13 +27,13 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 
 from backtest import kline_store                      # noqa: E402
 from factors.engine import compute_factor_matrix      # noqa: E402
 from factors.library import factor_keys               # noqa: E402
-
+from exchange.symbols import parse_symbol  # 红线 B8：统一符号解析  # noqa: E402
 CACHE = ROOT / ".optim" / "pool_cache.npz"
 PROOF = ROOT / ".optim" / "pool_data_proof.json"
 
@@ -234,7 +234,7 @@ def main() -> None:
     add("15m_BTC", base15, None, "15m", None, "BTC/USDT", "native")
 
     for sym in ("ETH/USDT", "SOL/USDT", "XRP/USDT", "DOGE/USDT"):
-        tag = sym.split("/")[0]
+        tag = parse_symbol(sym)[0]
         b, s = load_15m(sym)
         proof["sources_15m"][sym] = s
         r4 = resample_ohlcv(b, "4h")
@@ -245,7 +245,7 @@ def main() -> None:
 
     # ETH/SOL 原生 1h（对照 + 重采样交叉验证）
     for sym in ("ETH/USDT", "SOL/USDT"):
-        tag = sym.split("/")[0]
+        tag = parse_symbol(sym)[0]
         h1 = kline_store.load_df(EXCH, sym, "1h", 0)
         add(f"1h_native_{tag}", h1, None, "1h", None, sym, "native")
         r1 = resample_ohlcv(align_15m(kline_store.load_df(EXCH, sym, "15m", 0)), "1h")

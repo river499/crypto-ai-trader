@@ -9,13 +9,12 @@ import asyncio
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts" / "exp"))
 
 from backtest import kline_store                              # noqa: E402
 from backtest.data_loader import _fetch_binance_public        # noqa: E402
-
 OUT = ROOT / ".optim" / "_de4h_data_probe.txt"
 L = []
 

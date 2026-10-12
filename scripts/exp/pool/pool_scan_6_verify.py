@@ -16,12 +16,11 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 
 from drl.factor_env import net_pnl_parts                      # noqa: E402
 from factors.analysis import factor_ic, factor_turnover        # noqa: E402
-
 SCAN = ROOT / ".optim" / "pool_scan_results.json"
 CACHE = ROOT / ".optim" / "pool_cache.npz"
 COST = 0.002

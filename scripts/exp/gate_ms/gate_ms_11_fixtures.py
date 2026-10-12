@@ -7,13 +7,11 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 
 import factors.analysis as fa                                       # noqa: E402
 from factors.analysis import factor_quality_gate                    # noqa: E402
-
-
 def fixture(neg: bool = False, n: int = 400, roll: int = 5,
             vol: float = 0.0002, seed: int = 11):
     """与 tests/test_gate_publish_single_source.py::_fixture 逐位一致。"""
@@ -41,7 +39,6 @@ for neg in (False, True):
 # 其他会用到门的既有测试夹具
 from backtest.data_loader import generate_demo                      # noqa: E402
 from factors.engine import compute_factor_matrix                    # noqa: E402
-
 df = generate_demo(n=2000, seed=5)
 mat = compute_factor_matrix(df)
 fa.MULTISCALE_IC_GATE = True

@@ -30,13 +30,12 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts" / "exp"))
 
 from ab_tf_cost import resample                       # noqa: E402
 from backtest import kline_store                      # noqa: E402
-
 SYMBOL = "BTC/USDT"
 PROOF_JSON = ROOT / ".optim" / "de4h_data_proof.json"
 # 规范系列的末桶（原生 4h 的 2026-10-12 00:00 桶在 15m 侧只有 4 根 ⇒ 未完成，截掉）

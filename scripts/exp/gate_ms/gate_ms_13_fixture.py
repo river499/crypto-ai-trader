@@ -7,11 +7,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 from factors.analysis import factor_ic, factor_scale_ic              # noqa: E402
-
-
 def build(n, seed, block=6, noise=1.5, amp=3.0):
     rng = np.random.default_rng(seed)
     lvl = np.zeros(n)

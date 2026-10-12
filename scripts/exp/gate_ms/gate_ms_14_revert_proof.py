@@ -1,27 +1,30 @@
-"""一行回退的**逐位**证明：HEAD 版 factors/analysis.py vs 新代码（MULTISCALE_IC_GATE=False）。
+"""一行回退的**逐位**证明：改动前实现 vs 新代码（MULTISCALE_IC_GATE=False）。
 
-做法：`git show HEAD:factors/analysis.py` 取出改动前实现（只依赖 numpy/pandas，可独立导入），
-在同一批输入上逐键比对 factor_quality_gate / factor_ic 的输出（生产标签路径 = 默认 fwd）。
+做法：`git show <改动前的提交>:factors/analysis.py` 取出旧实现（只依赖 numpy/pandas，可独立
+导入；提交号显式钉住 = d154fe7「docs+exp: 因子池能力扫描…ICIR 窗长口径问题」，
+即本次度量修复的父提交），在同一批输入上逐键比对 factor_quality_gate / factor_ic 的输出
+（生产标签路径 = 默认 fwd）。**钉住提交号而非 HEAD**，才能在修复被提交后重复复跑。
 """
 from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sqlite3
 import sys
 from pathlib import Path
 
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts" / "exp" / "pool"))
 
 from backtest import kline_store                                    # noqa: E402
 import factors.analysis as new                                      # noqa: E402
 from factors.engine import compute_factor_matrix                    # noqa: E402
-
-SRC = subprocess.run(["git", "show", "HEAD:factors/analysis.py"], cwd=ROOT,
+BASE_COMMIT = os.environ.get("GATE_MS_BASE_COMMIT", "d154fe7")
+SRC = subprocess.run(["git", "show", f"{BASE_COMMIT}:factors/analysis.py"], cwd=ROOT,
                      capture_output=True, text=True, encoding="utf-8",
                      check=True).stdout
 LEG = ROOT / ".optim" / "_legacy_analysis_head.py"
