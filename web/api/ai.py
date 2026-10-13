@@ -1,6 +1,7 @@
 """AI 设置 / 测试 / 即时解读 / 策略工坊（设计+全自动优化）。Key 加密存储，绝不明文返回。"""
 import asyncio
 import json
+import time
 import logging
 import threading
 from typing import Optional
@@ -22,6 +23,17 @@ _AI_TASKS_LOCK = threading.Lock()
 
 # P2-3：AI 类后台任务（自动优化/策略迭代共用）并发上限，超限 429
 _AI_SEM = threading.Semaphore(2)
+
+# ---- 2026-10 行情解读延迟治理 ----
+# 实测链路耗时：数据抓取 0.3~1.2s（隧道抖动时可到 10s+）、持仓上下文冷缓存会请求交易所
+# （隧道超时可到 20s+）、LLM 单次调用 5.7s（agnes-2.5-flash）。无护栏时最坏可累积到分钟级。
+_ANALYZE_SNAPSHOT_TIMEOUT = 6.0      # 快照抓取上限（超时降级/报错，不无限等待）
+_ANALYZE_FETCH_TIMEOUT = 8.0         # 指定品种/周期时的K线抓取上限
+_ANALYZE_CONTEXT_TIMEOUT = 2.5       # 持仓/近期交易上下文上限（超时降级为无持仓）
+_ANALYZE_LLM_TIMEOUT = 45.0          # 单次 LLM 解读上限
+_ANALYZE_CACHE_TTL = 90.0            # 同一根K线内的解读结果复用时长（重复点击秒回）
+_ANALYZE_CACHE: dict[tuple, tuple[float, dict]] = {}   # key → (ts, result)
+_ANALYZE_CACHE_LOCK = threading.Lock()
 
 
 def _ai_next_task_id() -> int:
@@ -221,6 +233,289 @@ def _math_analysis(snap: dict) -> dict:
     return math_analysis(snap)
 
 
+# ============ 多模型档案（provider/端点/密钥/模型 组合） ============
+# 见 ai/profile.py：档案表 KV `ai_models` + 每档案密钥 `ai_key_<id>`（加密）+
+# 当前档案 `ai_active_model` + 回退顺序 `ai_fallback_models` + 按功能路由 `ai_model_map`。
+# 旧扁平配置 = 内置档案 `default`：未建任何档案时行为与改造前完全一致。
+
+class AIProfileIn(BaseModel):
+    id: str = ""
+    name: str = ""
+    provider: str = "openai"
+    base_url: str = ""
+    model: str = ""
+    api_key: str = ""          # 空串 = 不修改已存密钥（新建时表示回落全局 Key）
+    enabled: bool = True
+    note: str = ""
+
+
+class AIFallbackIn(BaseModel):
+    ids: list[str] = []
+
+
+class AIRoutingIn(BaseModel):
+    map: dict[str, str] = {}
+
+
+class AICompareIn(BaseModel):
+    prompt: str = ""
+    feature: str = ""
+    profile_ids: list[str] = []
+
+
+def _ai_features() -> list[str]:
+    """可路由的 AI 功能清单（AI_FEATURE_PARAMS 为准）。"""
+    from ai.client import AI_FEATURE_PARAMS
+    return list(AI_FEATURE_PARAMS)
+
+
+async def _profiles_payload(db: Database, engine) -> dict:
+    """注册表视图：档案（掩码密钥）+ 当前/回退/路由 + 功能清单 + 调用统计。"""
+    from ai import profile as P
+    flat = {
+        "provider": await db.kv_get("ai_provider") or "openai",
+        "base_url": await db.kv_get("ai_base_url") or "",
+        "model": await db.kv_get("ai_model") or "",
+    }
+    reg = await P.load_registry(db, flat)
+    routing = await db.kv_json_get("ai_model_map", {})
+    if not isinstance(routing, dict):
+        routing = {}
+    stats = engine.ai_client.stats() if engine is not None and engine.ai_client else {}
+    out = []
+    for p in reg["profiles"]:
+        has_key = False
+        if p["id"] == P.DEFAULT_ID:
+            has_key = bool(await db.kv_get_secret("ai_api_key"))
+        else:
+            has_key = bool(await db.kv_get_secret(P.key_name(p["id"])))
+        item = P.redact(p, has_key)
+        item["effective_base_url"] = p.get("base_url") or (
+            flat.get("base_url") if p["id"] == P.DEFAULT_ID else "")
+        item["stats"] = stats.get(p["id"], {})
+        item["fallback_index"] = (reg["fallbacks"].index(p["id"]) + 1
+                                  if p["id"] in reg["fallbacks"] else 0)
+        out.append(item)
+    return {
+        "profiles": out,
+        "active": reg["active"],
+        "fallbacks": reg["fallbacks"],
+        "routing": routing,
+        "features": _ai_features(),
+        "providers": ["openai", "deepseek", "custom"],
+        "global_key_masked": mask(await db.kv_get_secret("ai_api_key") or ""),
+    }
+
+
+@router.get("/profiles")
+async def list_ai_profiles(db: Database = Depends(get_db), engine=Depends(get_engine)):
+    """列出全部模型档案（密钥只回存在性，绝不回明文）。"""
+    return await _profiles_payload(db, engine)
+
+
+@router.post("/profiles")
+async def upsert_ai_profile(body: AIProfileIn, db: Database = Depends(get_db),
+                            engine=Depends(get_engine)):
+    """新增/更新模型档案；`api_key` 非空才覆盖已存密钥（空串=保持不变）。"""
+    from ai import profile as P
+    try:
+        prof = await P.upsert(db, body.model_dump())
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if (body.api_key or "").strip():
+        await P.set_key(db, prof["id"], body.api_key)
+    engine.ai_client.invalidate_cache()
+    return {"ok": True, "profile": P.redact(prof, bool((body.api_key or "").strip())),
+            "message": f"档案「{prof['name']}」已保存"}
+
+
+@router.delete("/profiles/{pid}")
+async def delete_ai_profile(pid: str, db: Database = Depends(get_db),
+                            engine=Depends(get_engine)):
+    """删除档案（连带密钥、回退顺序、指向它的按功能路由）。内置 default 不可删。"""
+    from ai import profile as P
+    try:
+        ok = await P.delete(db, str(pid or "").strip().lower())
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if not ok:
+        raise HTTPException(status_code=404, detail="档案不存在")
+    engine.ai_client.invalidate_cache()
+    return {"ok": True, "message": "档案已删除（密钥与相关路由一并清理）"}
+
+
+@router.post("/profiles/{pid}/activate")
+async def activate_ai_profile(pid: str, db: Database = Depends(get_db),
+                              engine=Depends(get_engine)):
+    """把某档案设为**当前档案**（其 provider/端点/密钥/模型生效）。"""
+    from ai import profile as P
+    flat = {"provider": await db.kv_get("ai_provider") or "openai",
+            "base_url": await db.kv_get("ai_base_url") or "",
+            "model": await db.kv_get("ai_model") or ""}
+    reg = await P.load_registry(db, flat)
+    pid = str(pid or "").strip().lower()
+    if pid not in reg["by_id"]:
+        raise HTTPException(status_code=404, detail="档案不存在")
+    await P.set_active(db, pid)
+    engine.ai_client.invalidate_cache()
+    return {"ok": True, "active": pid,
+            "message": f"当前模型档案已切换为「{reg['by_id'][pid]['name']}」"}
+
+
+@router.post("/profiles/{pid}/test")
+async def test_ai_profile(pid: str, engine=Depends(get_engine)):
+    """用指定档案测试连接（不发正式请求、不落库）。"""
+    try:
+        reply = await engine.ai_client.test_profile(str(pid or "").strip().lower())
+        return {"ok": True, "message": f"连接成功，模型回复: {reply[:100]}"}
+    except AINotConfigured as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except AICallError as e:
+        raise HTTPException(status_code=502, detail=str(e))
+
+
+@router.post("/profiles/{pid}/models")
+async def fetch_ai_profile_models(pid: str, engine=Depends(get_engine)):
+    """用该档案的端点+密钥拉取可用模型列表。"""
+    try:
+        models = await engine.ai_client.models_for_profile(str(pid or "").strip().lower())
+        return {"ok": True, "models": models}
+    except AINotConfigured as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except AICallError as e:
+        raise HTTPException(status_code=502, detail=str(e))
+
+
+@router.put("/fallbacks")
+async def set_ai_fallbacks(body: AIFallbackIn, db: Database = Depends(get_db),
+                           engine=Depends(get_engine)):
+    """设置**回退顺序**：主档案失败（无密钥/4xx/5xx/网络）时按序自动切换。"""
+    from ai import profile as P
+    flat = {"provider": await db.kv_get("ai_provider") or "openai",
+            "base_url": await db.kv_get("ai_base_url") or "",
+            "model": await db.kv_get("ai_model") or ""}
+    reg = await P.load_registry(db, flat)
+    ids = await P.set_fallbacks(db, body.ids, reg)
+    engine.ai_client.invalidate_cache()
+    return {"ok": True, "fallbacks": ids,
+            "message": f"回退顺序已保存（{len(ids)} 个备用档案）" if ids else "已关闭自动回退"}
+
+
+@router.put("/routing")
+async def set_ai_routing(body: AIRoutingIn, db: Database = Depends(get_db),
+                         engine=Depends(get_engine)):
+    """按功能路由模型：值可为 `<档案id>`、`<档案id>:<模型名>` 或纯 `<模型名>`（旧行为）。"""
+    from ai import profile as P
+    flat = {"provider": await db.kv_get("ai_provider") or "openai",
+            "base_url": await db.kv_get("ai_base_url") or "",
+            "model": await db.kv_get("ai_model") or ""}
+    reg = await P.load_registry(db, flat)
+    clean = P.sanitize_routing(body.map, set(_ai_features()), set(reg["by_id"]))
+    # 纯模型名路由继续保留（兼容旧 ai_model_map 语义）
+    await db.kv_json_set("ai_model_map", clean)
+    engine.ai_client.invalidate_cache()
+    return {"ok": True, "routing": clean,
+            "message": f"已保存 {len(clean)} 条功能路由" if clean else "已清空功能路由（全部跟随当前档案）"}
+
+
+@router.post("/compare")
+async def compare_ai_profiles(body: AICompareIn, engine=Depends(get_engine)):
+    """**同题多模型对比**：多个档案并发回答同一提示词，返回延迟与输出。
+
+    用于选择"哪个模型适合干这件事"（因子挖掘/策略设计/复盘…）；
+    不传 profile_ids 时对比「当前档案 + 回退档案」。
+    """
+    prompt = (body.prompt or "").strip()
+    if not prompt:
+        raise HTTPException(status_code=400, detail="请输入对比用的提示词")
+    if len(prompt) > 4000:
+        raise HTTPException(status_code=400, detail="提示词过长（上限 4000 字）")
+    feature = (body.feature or "").strip() or None
+    if feature and feature not in _ai_features():
+        raise HTTPException(status_code=400, detail=f"未知功能：{feature}")
+    results = await engine.ai_client.compare(
+        [{"role": "user", "content": prompt}], body.profile_ids, feature=feature)
+    ok = [r for r in results if r.get("ok")]
+    return {"ok": True, "results": results,
+            "n_ok": len(ok), "n_total": len(results),
+            "fastest": (min(ok, key=lambda r: r["ms"])["profile_name"] if ok else ""),
+            "message": (f"{len(ok)}/{len(results)} 个档案返回成功"
+                        + (f"，最快：{min(ok, key=lambda r: r['ms'])['profile_name']}" if ok else ""))}
+
+
+def _analyze_cache_key(snap: dict) -> tuple:
+    """缓存键：品种 + 周期 + 最后一根K线的开盘时间（K线未变则解读依据相同）。"""
+    candles = snap.get("candles") or []
+    last_open = int(candles[-1][0]) if candles else 0
+    return (str(snap.get("symbol")), str(snap.get("timeframe")), last_open)
+
+
+def _cache_get(key: tuple) -> Optional[dict]:
+    with _ANALYZE_CACHE_LOCK:
+        item = _ANALYZE_CACHE.get(key)
+    if not item:
+        return None
+    ts, result = item
+    age = time.time() - ts
+    if age > _ANALYZE_CACHE_TTL:
+        return None
+    out = json.loads(json.dumps(result, ensure_ascii=False, default=str))   # 深拷贝，防外部改缓存
+    perf = dict(out.get("_perf") or {})
+    perf.update({"cached": True, "cache_age_sec": round(age, 1)})
+    out["_perf"] = perf
+    return out
+
+
+def _cache_put(key: tuple, result: dict) -> None:
+    with _ANALYZE_CACHE_LOCK:
+        _ANALYZE_CACHE[key] = (time.time(), json.loads(json.dumps(result, ensure_ascii=False, default=str)))
+        if len(_ANALYZE_CACHE) > 32:      # 简单容量控制：丢最旧的
+            oldest = min(_ANALYZE_CACHE, key=lambda k: _ANALYZE_CACHE[k][0])
+            _ANALYZE_CACHE.pop(oldest, None)
+
+
+# 周期 → 秒（用于判定"快照是否陈旧"）
+_TF_SECONDS = {"1m": 60, "3m": 180, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600,
+               "2h": 7200, "4h": 14400, "6h": 21600, "12h": 43200, "1d": 86400, "1w": 604800}
+
+
+async def _refresh_if_stale(engine, snap: dict, age_sec: Optional[float]) -> tuple[dict, bool]:
+    """快照陈旧（滞后超过 ~2.5 根K线）时拉取最新K线再解读。
+
+    实测动因：引擎快照优先取 WebSocket hub，若 WS 断开/未启动，解读会基于**过期K线**
+    给出结论（用户感知为"AI 解读滞后"）。此处按周期自适应阈值自动刷新，失败则沿用原快照。
+    """
+    tf = str(snap.get("timeframe") or "")
+    limit = max(300.0, 2.5 * float(_TF_SECONDS.get(tf, 3600)))
+    if age_sec is None or age_sec <= limit:
+        return snap, False
+    try:
+        ohlcv = await _with_timeout(
+            engine._fetch_vision_ohlcv(limit=150, symbol=snap.get("symbol"), timeframe=tf),
+            _ANALYZE_FETCH_TIMEOUT, "陈旧快照刷新")
+    except Exception as e:  # noqa: BLE001
+        log.warning("[ai] 陈旧快照刷新失败(%s)，沿用原快照（age=%.0fs）", type(e).__name__, age_sec)
+        return snap, False
+    if not ohlcv:
+        return snap, False
+    from indicators.technical import compute_latest
+    ohlcv = [list(c) for c in ohlcv]
+    fresh = dict(snap)
+    fresh["candles"] = ohlcv
+    fresh["closes"] = [c[4] for c in ohlcv]
+    fresh["indicators"] = compute_latest(ohlcv)
+    return fresh, True
+
+
+async def _with_timeout(coro, timeout: float, what: str):
+    """带超时执行；超时抛 asyncio.TimeoutError（由调用方决定降级/报错）。"""
+    try:
+        return await asyncio.wait_for(coro, timeout=timeout)
+    except asyncio.TimeoutError:
+        log.warning("[ai] %s 超时（>%.1fs）", what, timeout)
+        raise
+
+
 @router.post("/analyze")
 async def analyze_now(payload: dict = {}, engine=Depends(get_engine)):
     """AI 行情解读：可选指定品种/周期，默认引擎当前品种/周期。
@@ -228,30 +523,99 @@ async def analyze_now(payload: dict = {}, engine=Depends(get_engine)):
     payload 可选:
     - symbol: 解读品种（如 BTC/USDT），默认引擎当前品种
     - timeframe: 解读周期（如 1h），默认引擎当前周期
+
+    延迟治理（2026-10）：分段超时 + 同K线结果缓存 + `_perf` 耗时明细 + 上下文超时降级。
     """
-    symbol = (payload or {}).get("symbol") or ""
-    timeframe = (payload or {}).get("timeframe") or ""
-    snap = await engine._current_snapshot()
+    import time as _time
+    t0 = _time.perf_counter()
+    payload = payload or {}
+    symbol = payload.get("symbol") or ""
+    timeframe = payload.get("timeframe") or ""
+
+    t_snap = _time.perf_counter()
+    try:
+        snap = await _with_timeout(engine._current_snapshot(), _ANALYZE_SNAPSHOT_TIMEOUT, "快照抓取")
+    except asyncio.TimeoutError:
+        raise HTTPException(status_code=504,
+                            detail=f"行情快照超时（>{_ANALYZE_SNAPSHOT_TIMEOUT:.0f}s）：检查网络/交易所连通性")
     if not snap:
         raise HTTPException(status_code=400, detail="暂无行情数据，请先启动引擎")
+    snapshot_ms = (_time.perf_counter() - t_snap) * 1000.0
+
     # 指定了品种或周期且与引擎当前不一致时，拉取对应K线构造快照（与 design_strategy 同口径）
     if (symbol or timeframe) and (symbol != engine.symbol or timeframe != engine.timeframe):
         use_symbol = symbol or engine.symbol
         use_tf = timeframe or engine.timeframe
-        ohlcv = await engine._fetch_vision_ohlcv(limit=150, symbol=use_symbol, timeframe=use_tf)
+        try:
+            ohlcv = await _with_timeout(
+                engine._fetch_vision_ohlcv(limit=150, symbol=use_symbol, timeframe=use_tf),
+                _ANALYZE_FETCH_TIMEOUT, "行情抓取")
+        except (asyncio.TimeoutError, Exception) as e:  # noqa: BLE001
+            ohlcv = None
+            log.warning("[ai] 指定品种 %s/%s 拉取失败(%s)，回退引擎当前快照",
+                        use_symbol, use_tf, type(e).__name__)
         if ohlcv:
             from indicators.technical import compute_latest
             ohlcv = [list(c) for c in ohlcv]
             snap = {"symbol": use_symbol, "timeframe": use_tf, "candles": ohlcv,
                     "closes": [c[4] for c in ohlcv], "indicators": compute_latest(ohlcv)}
-        else:
-            log.warning("[ai] 指定品种 %s/%s 拉取失败，回退引擎当前快照", use_symbol, use_tf)
+
+    # 数据新鲜度（供 UI/排查：解读依据的最后一根K线开盘时间与滞后秒数）
+    candles = snap.get("candles") or []
+    data_time = int(candles[-1][0]) if candles else 0
+    data_age_sec = round(max(0.0, _time.time() - data_time / 1000.0), 1) if data_time else None
+
+    # 陈旧自动刷新（用户感知的"解读滞后"根因之一：hub 快照可能是旧K线）
+    snap, refreshed = await _refresh_if_stale(engine, snap, data_age_sec)
+    if refreshed:
+        candles = snap.get("candles") or []
+        data_time = int(candles[-1][0]) if candles else 0
+        data_age_sec = round(max(0.0, _time.time() - data_time / 1000.0), 1) if data_time else None
+
+    key = _analyze_cache_key(snap)
+    cached = _cache_get(key)
+    if cached:
+        cached.setdefault("_perf", {}).update(
+            {"elapsed_ms": round((_time.perf_counter() - t0) * 1000.0, 1),
+             "snapshot_ms": round(snapshot_ms, 1), "data_time": data_time,
+             "data_age_sec": data_age_sec, "refreshed": refreshed})
+        log.info("[ai] 解读命中缓存（%s %s）", key[0], key[1])
+        return {"ok": True, "result": cached}
+
+    # 上下文（持仓/近期交易）：短超时 + 失败降级，绝不因交易所抖动拖死解读
+    t_ctx = _time.perf_counter()
     try:
-        # 注入真实持仓与近期交易（曾恒传 0/空）
-        pos, recent = await engine._analysis_context(snap)
-        result = await engine.analyst.analyze(snap, position=pos, recent_trades=recent)
+        pos, recent = await _with_timeout(engine._analysis_context(snap),
+                                          _ANALYZE_CONTEXT_TIMEOUT, "持仓上下文")
+    except (asyncio.TimeoutError, Exception) as e:  # noqa: BLE001
+        log.warning("[ai] 持仓上下文不可用(%s)，按无持仓解读", type(e).__name__)
+        pos, recent = 0.0, []
+    context_ms = (_time.perf_counter() - t_ctx) * 1000.0
+
+    try:
+        t_llm = _time.perf_counter()
+        try:
+            result = await asyncio.wait_for(
+                engine.analyst.analyze(snap, position=pos, recent_trades=recent),
+                timeout=_ANALYZE_LLM_TIMEOUT)
+        except asyncio.TimeoutError:
+            raise HTTPException(
+                status_code=504,
+                detail=f"AI 解读超时（>{_ANALYZE_LLM_TIMEOUT:.0f}s）：模型服务响应过慢，可稍后重试或更换模型")
+        llm_ms = (_time.perf_counter() - t_llm) * 1000.0
         # 附加程序化数学结论：趋势判定 + 支撑/阻力 + 入场建议 + 期望/胜率（不依赖 AI 猜测）
         result["_math"] = _math_analysis(snap)
+        result["_perf"] = {
+            "elapsed_ms": round((_time.perf_counter() - t0) * 1000.0, 1),
+            "snapshot_ms": round(snapshot_ms, 1),
+            "context_ms": round(context_ms, 1),
+            "llm_ms": round(llm_ms, 1),
+            "data_time": data_time,
+            "data_age_sec": data_age_sec,
+            "refreshed": refreshed,
+            "cached": False,
+        }
+        _cache_put(key, result)
         return {"ok": True, "result": result}
     except AINotConfigured as e:
         raise HTTPException(status_code=400, detail=str(e))
