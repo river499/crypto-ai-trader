@@ -10,7 +10,7 @@ ai_review_interval: 604800
 ai_optimize_validate: true
 ai_optimize_validation_bars: 800
 paper_slippage: 0.0005
-trade_on_open: false
+trade_on_open: true   # 2026-10-21 与回测口径对齐（次根开盘成交）
 protective_stop_enabled: true
 protective_stop_default_pct: 0.07
 protective_stop_buffer_pct: 0.02
@@ -24,16 +24,10 @@ factor_fitness_mode: net
 factor_cost_per_turn: 0.002
 factor_net_fitness_scale: 500.0
 strategy_episodes: 128
-# 2026-10 架构决策：放弃策略DRL、保留因子DRL→因子信号直通（combo 路径）。
-# false = 策略DRL 训练循环/观测/门链不触发（代码保留，改回 true 即恢复）。
 strategy_enabled: false
 strategy_reward_mode: excess
 strategy_decision_interval: 3
 strategy_risk_coef: 0.5
-# 2026-10 regime 覆盖：history 10000→20000（104→208 天）——exp_hist_regime
-# 12 组配对实证：decay=1.0（训练分布外 regime 灾难）8/12→3/12、OOS>0 2/12→4/12；
-# 段4 解剖证明失效源于"训练窗只见低波震荡、遇顺畅上涨集体亏"→ 更长训练窗=
-# 更大 regime 覆盖。episode_window 保持 1000（单 episode 语义不变）。
 strategy_history_bars: 20000
 strategy_episode_window: 1000
 strategy_deploy_requires_benchmark: true
@@ -77,8 +71,8 @@ strategy_replay_mix_ratio: 0.3
 engine_rollback_threshold: 0.95
 engine_max_versions: 10
 engine_symbols:
-- BTC/USDT
-- ETH/USDT
+  - BTC/USDT
+  - ETH/USDT
 engine_timeframe: 15m
 signal_math_ev_gate: true
 signal_math_ev_min: 0.0

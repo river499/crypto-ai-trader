@@ -182,8 +182,11 @@ class Settings(BaseSettings):
     # 仅对市价单生效，限价单按限价成交不叠加滑点）
     paper_slippage: float = 0.0005
     # 成交时点：True = 信号在下一根K线开盘成交（与回测一致，杜绝前视、更保守）；
-    # False = 当前K线收盘即时成交（默认，向后兼容）。
-    trade_on_open: bool = False
+    # False = 当前K线收盘即时成交（旧默认）。
+    # 2026-10-21 口径对齐（用户批准·全部完成）：默认改为 True —— 回测内核恒为
+    # "第 i 根收盘出信号、第 i+1 根开盘成交"，实盘若按当根收盘成交，等于用了回测
+    # 拿不到的价格，所有"回测通过"的结论都会被系统性高估。需旧行为可显式设 False。
+    trade_on_open: bool = True
     # 实盘服务端兜底止损（仅 live 模式生效）：成交后在交易所挂触发式市价卖单，
     # 进程崩溃/断网/机器休眠时交易所侧仍有一道防线
     protective_stop_enabled: bool = True
@@ -432,6 +435,18 @@ class Settings(BaseSettings):
     # 2026-10 全局做空+杠杆（实盘/纸面引擎开关；默认关=现货语义，与回测 BacktestConfig 口径一致）
     strategy_short_enabled: bool = False
     contract_leverage: float = 1.0
+    # 2026-10-19 全局做空 / 合约交易（单一真源见 core/contract.py）：
+    # contract_short=True 表示**合约账户允许做空**（与 strategy_short_enabled 任一为真即开放，
+    # 后者保留兼容）；真正下单还需具体策略允许（use_short/short_enabled，缺省允许）。
+    # 2026-10-20 互联修复（P0）：**总开关**。False 时 resolve_spec 恒返回 1x 现货口径，
+    # 无论 contract_leverage/contract_short 写成什么——此前 enabled 只是"存了个值"，
+    # 关闭合约后引擎仍按永续 10x 下单、仍可开空。
+    contract_enabled: bool = False
+    contract_short: bool = False
+    # 保证金模式：cross=全仓 / isolated=逐仓（OKX tdMode）
+    contract_margin_mode: str = "cross"
+    # 维持保证金率（强平线：OKX USDT 本位永续低杠杆档约 0.5%）
+    contract_maint_margin_rate: float = 0.005
     # ============ 2026-10 训练种子与多 seed 选模（解决"单轮判据像抽奖"）============
     # 实测（docs/DRL做空支持-评估与落地.md §4，生产配置 3 个 seed）：
     # 验证段超额 13.1%/6.4%/16.0%、OOS 超额 +2.4%/−1.5%/−5.3%——单次训练成败接近抛硬币。
