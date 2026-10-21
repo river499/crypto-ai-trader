@@ -33,6 +33,32 @@ from .risk import RiskManager
 log = logging.getLogger(__name__)
 
 
+def _merge_candle_ohlc(indicators: dict, candles: list) -> dict:
+    """把本根已收K线的 OHLCV **补进** indicators（只补缺失键）。
+
+    2026-10-21（BACKLOG B-11，P1）：实时与分析用的指标方言。
+    actor_signal/meta/
+l_adaptive 读 ind.get("open", price) 这类兜底，
+    而实时 compute_latest 产出的 indicators **没有** open/high/low ⇒ 兜底全部取 price，
+    等价于"全平价K线"（open=high=low=close）：突破类/区间类/ATR 类因子在该取到真值
+    却拿到常数，信号被系统性稀释且**没有任何报错**。
+    回测方言（precompute_indicator_series）已有这些键，故只补缺失键、绝不覆盖。
+    """
+    if not isinstance(indicators, dict) or not candles:
+        return indicators
+    try:
+        last = candles[-1]
+    except Exception:  # noqa: BLE001
+        return indicators
+    for key, idx in (("open", 1), ("high", 2), ("low", 3), ("close", 4), ("volume", 5)):
+        try:
+            if indicators.get(key) is None and len(last) > idx and last[idx] is not None:
+                indicators[key] = float(last[idx])
+        except (TypeError, ValueError):
+            continue
+    return indicators
+
+
 class TradingEngine:
     def __init__(self, db: Database, bus: EventBus) -> None:
         self.db = db
@@ -749,6 +775,13 @@ class TradingEngine:
         # ---- 当前K线收盘：生成信号 ----
         position, cash_now, pos_value, entry_price = await self._current_state(symbol, price)
         # GAP-06 多标的：用该 symbol 自己的策略实例生成信号
+        # 2026-10-21（B-11）：补齐 OHLCV（见 _merge_candle_ohlc 说明）。
+        # 注意 candles 只在部分分支绑定，这里取"局部变量或快照"，两条路径都覆盖且不抛。
+        _local_candles = locals().get("candles")
+        _snap = locals().get("snap")
+        if not _local_candles and isinstance(_snap, dict):
+            _local_candles = _snap.get("candles")
+        indicators = _merge_candle_ohlc(indicators, _local_candles or [])
         ctx = {
             "symbol": symbol, "price": price, "position": position,
             "cash": cash_now,
