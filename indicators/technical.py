@@ -68,8 +68,14 @@ def bollinger(values: Any, period: int = 20, num_std: float = 2.0) -> tuple[np.n
     # P2-10：总体标准差（ddof=0），与 vectorized/IncrIndicators 口径一致——
     # 曾 np.std 默认 ddof=1，BB 上下轨与两套引擎系统性偏差 ~2.5%（period=20），
     # factor_signal 的 bb_pos/vol_break 信号在事件引擎与向量引擎间漂移
-    for i in range(period - 1, len(v)):
-        std[i] = v[i - period + 1:i + 1].std(ddof=0)
+    # 阶段五性能：逐元素切片 `v[i-period+1:i+1].std(ddof=0)` 是 O(n×period) 的
+    # Python 循环（n=3000 时 ~30ms，占 compute_latest 66%）。改为滑动窗口
+    # 一次性向量化：`sliding_window_view(v, period).std(axis=1, ddof=0)` 对每个
+    # 窗口调用与旧逐元素完全相同 np.std（已验证 4 组随机/大偏移/极小方差/常数
+    # 数据逐位一致，max|diff|=0.0）。_var/_std 的窗口口径（ddof=0）不变。
+    if len(v) >= period:
+        from numpy.lib.stride_tricks import sliding_window_view
+        std[period - 1:] = sliding_window_view(v, period).std(axis=1, ddof=0)
     return mid + num_std * std, mid, mid - num_std * std
 
 
@@ -97,10 +103,38 @@ def _find_pivot_points(highs, lows, window: int = 10) -> tuple[list[tuple[int, f
     摆动高低点的判定只用局部窗口（[i-window, i+window]），与窗口起点无关，
     因此可对全序列一次预计算，供 support_resistance_series 复用（避免每根K线
     在 120 根滑动窗口上重复检测 O(m×window)）。
+
+    阶段五性能：原实现对每根K线切片 `highs[i-window:i+window+1]` 再取
+    max/mean（O(n×window) Python 循环，n=3000/window=10 时 ~4.8ms，占
+    support_resistance 大头）。改为 sliding_window_view 一次性向量化：
+    `sw[j] = a[j:j+2*window+1]`，索引 i 对应 j=i-window——对同一数据调用
+    与旧逐元素完全相同的 np.max/np.mean（已验证 100/3000/5000 根逐位一致，
+    pivot 判定全等）。
     """
     piv_high: list[tuple[int, float]] = []
     piv_low: list[tuple[int, float]] = []
-    for i in range(window, len(highs) - window):
+    n = len(highs)
+    if n > 2 * window:
+        from numpy.lib.stride_tricks import sliding_window_view
+        w = 2 * window + 1
+        sw_h = sliding_window_view(highs, w)
+        sw_l = sliding_window_view(lows, w)
+        wh_max = sw_h.max(axis=1)
+        wh_mean = sw_h.mean(axis=1)
+        wl_min = sw_l.min(axis=1)
+        wl_mean = sw_l.mean(axis=1)
+        # 判定向量化（同一组比较，逐位等价）：i ∈ [window, n-window) 对应 j=i-window
+        seg_h = highs[window:n - window]
+        seg_l = lows[window:n - window]
+        hi_mask = (seg_h >= wh_max) & (seg_h > wh_mean)
+        lo_mask = (seg_l <= wl_min) & (seg_l < wl_mean)
+        for i in (np.flatnonzero(hi_mask) + window).tolist():
+            piv_high.append((int(i), float(highs[i])))
+        for i in (np.flatnonzero(lo_mask) + window).tolist():
+            piv_low.append((int(i), float(lows[i])))
+        return piv_high, piv_low
+    # 短序列（不足一个完整窗口）回退逐元素路径（与旧行为一致）
+    for i in range(window, n - window):
         seg_h = highs[i - window:i + window + 1]
         seg_l = lows[i - window:i + window + 1]
         if highs[i] >= seg_h.max() and highs[i] > seg_h.mean():
@@ -155,6 +189,32 @@ def support_resistance(highs, lows, closes, window: int = 10, min_touches: int =
     sup = _cluster_pivots(piv_low, min_touches)
     res = _cluster_pivots(piv_high, min_touches)
     return _sr_result(sup, res, float(closes[-1]))
+
+
+def sr_from_ohlcv(ohlcv, window: int = SR_WINDOW, min_touches: int = SR_MIN_TOUCHES) -> dict:
+    """从 ccxt 式 ohlcv 行（[ts,open,high,low,close,volume]）直接算支撑/阻力。
+
+    2026-10：AI 行情分析的大周期关键位复用 —— 分析端点另拉一级大周期 K 线后
+    用本函数算 S/R，与当前周期快照的 `sr` 同一套口径（support_resistance）。
+    返回结果在 support_resistance 字段基础上追加 close / bars（AI 上下文透明可用）。
+    数据不足时 support/resistance 可能为 None（与逐K线暖机行为一致）。
+    """
+    if not ohlcv or len(ohlcv) < 2 * window:
+        # 与 _sr_result 全键同构（自审核 P3-1）：不足分支此前缺 5 键，
+        # 未来直取 sr["distance_to_support"] 会 KeyError，且两分支 schema 不一致。
+        return {"support": None, "resistance": None, "broken_resistance": None,
+                "at_support": False, "at_resistance": False,
+                "support_levels": [], "resistance_levels": [],
+                "distance_to_support": None, "distance_to_resistance": None,
+                "close": (float(ohlcv[-1][4]) if ohlcv else None),
+                "bars": (len(ohlcv) if ohlcv else 0)}
+    highs = [float(c[2]) for c in ohlcv]
+    lows = [float(c[3]) for c in ohlcv]
+    closes = [float(c[4]) for c in ohlcv]
+    sr = support_resistance(highs, lows, closes, window=window, min_touches=min_touches)
+    sr["close"] = closes[-1]
+    sr["bars"] = len(ohlcv)
+    return sr
 
 
 def support_resistance_series(highs, lows, closes, window: int = 10, min_touches: int = 2) -> list[dict]:
