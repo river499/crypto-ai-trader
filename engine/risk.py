@@ -93,7 +93,15 @@ class RiskManager:
     _cooldown_until: float = 0.0     # 冷却截止时间戳
     # 闪崩保护状态
     _flash_cooldown_until: float = 0.0
-    _price_history: list[tuple[float, float]] = field(default_factory=list)  # 保留 48h，有序升序，bisect 定位窗口
+    # 价格样本**按标的隔离**（B-13）：曾用一条全局序列，多标的（engine_symbols
+    # [BTC/USDT, ETH/USDT]）的价位交替入样（60000 与 3000 混在一条序列里），
+    # 5min 涨跌幅/24h 跌幅/已实现波动全部被污染 → 误判"闪崩"并锁 30 分钟。
+    # 每个标的一条序列：保留 48h、5s 节流、按 ts 升序（bisect 定位窗口），
+    # 与修复前的单序列口径逐项一致（只是按标的分桶）。
+    _price_history_by_symbol: dict[str, list[tuple[float, float]]] = field(default_factory=dict)
+    # 未携带标的的样本单独一条**未标注序列**（engine._on_ticker 只传 price、
+    # 无 symbol 的旧调用/旧实例）。绝不与任何具体标的桶混用——混用正是本缺陷。
+    _price_history: list[tuple[float, float]] = field(default_factory=list)
     # 每日盈亏持久化
     _daily_pnl: float = 0.0
     _daily_pnl_date: str = ""
@@ -120,6 +128,8 @@ class RiskManager:
             self._recent_pnls = []
         if self._price_history is None:
             self._price_history = []
+        if self._price_history_by_symbol is None:
+            self._price_history_by_symbol = {}
         # 合约闸门阈值防呆：NaN/Inf/越界一律回落安全默认。
         # （NaN 参与比较恒为 False ⇒ 闸门会静默失效，与"配置错误必须拒单"相反）
         try:
@@ -405,35 +415,73 @@ class RiskManager:
         self._armed_streak = 0
         log.info("[risk] 冷却已人工解除（连亏计数已重置）")
 
-    def _add_price_sample(self, price: float) -> None:
-        """记录价格样本，用于闪崩/24h 跌幅检测。
+    def _price_series(self, symbol: Optional[str] = None) -> list[tuple[float, float]]:
+        """取（必要时创建）某标的的价格序列；symbol 为空 → 未标注标的的序列。
+
+        B-13 单一真源：闪崩/24h 跌幅/已实现波动**只读本函数返回的序列**，
+        绝不跨标的读取（共用一条序列会让 BTC 60000 与 ETH 3000 互相污染）。
+        """
+        if self._price_history is None:  # 外部显式传 None 的兜底
+            self._price_history = []
+        by_symbol = getattr(self, "_price_history_by_symbol", None)
+        if by_symbol is None:
+            # 旧实例（object.__new__ 绕过 __init__/反序列化）没有分桶容器：
+            # 回落到旧口径的单序列，行为与改造前一致，不抛异常。
+            return self._price_history
+        if not symbol:
+            return self._price_history
+        series = by_symbol.get(symbol)
+        if series is None:
+            # 内存护栏：标的名可能来自动态配置/策略，桶数不设上限会被无界撑大。
+            # 新建桶前清掉空桶与已过 48h 保留期的陈旧桶（活跃标的绝不被清）。
+            if len(by_symbol) >= 64:
+                now = time.time()
+                for stale_key in [k for k, s in by_symbol.items()
+                                  if not s or now - s[-1][0] > 172800]:
+                    del by_symbol[stale_key]
+            series = []
+            by_symbol[symbol] = series
+        return series
+
+    def _peek_price_series(self, symbol: Optional[str] = None) -> list[tuple[float, float]]:
+        """只读取序列（不存在则返回空列表，不建桶）——热路径读用。"""
+        by_symbol = getattr(self, "_price_history_by_symbol", None)
+        if by_symbol is None or not symbol:
+            return self._price_history or []
+        return by_symbol.get(symbol) or []
+
+    def _add_price_sample(self, price: float, symbol: Optional[str] = None) -> None:
+        """记录价格样本，用于闪崩/24h 跌幅检测（按标的隔离，B-13）。
 
         - 节流：至少间隔 5 秒采一个点（ticker 事件约每秒一次，避免列表无限膨胀）
         - 保留 48 小时：支撑 24h 窗口检测（此前只留 2h，1h 周期下样本永远凑不满）
         - list 按 ts 升序：bisect 定位过期边界一次切片修剪（O(log n) 定位 + 头切）
+        - symbol 为空 → 未标注序列（旧调用方 engine._on_ticker(price) 的兼容路径）
         """
         now = time.time()
-        if self._price_history and now - self._price_history[-1][0] < 5.0:
+        series = self._price_series(symbol)
+        if series and now - series[-1][0] < 5.0:
             return
-        self._price_history.append((now, price))
+        series.append((now, price))
         cutoff = now - 172800
-        idx = bisect.bisect_left(self._price_history, cutoff, key=lambda x: x[0])
+        idx = bisect.bisect_left(series, cutoff, key=lambda x: x[0])
         if idx > 0:
-            del self._price_history[:idx]
+            del series[:idx]
 
-    def _check_flash_crash(self, rules: dict) -> Optional[str]:
-        """检测闪崩/暴涨，返回原因字符串（异常则返回），正常返回 None。"""
-        if len(self._price_history) < 5:
+    def _check_flash_crash(self, rules: dict, symbol: Optional[str] = None) -> Optional[str]:
+        """检测**该标的**的闪崩/暴涨，返回原因字符串（异常则返回），正常返回 None。"""
+        series = self._peek_price_series(symbol)
+        if len(series) < 5:
             return None
         now = time.time()
-        # 5分钟前的价格：bisect 定位 5min 切点（_price_history 按 ts 升序），
+        # 5分钟前的价格：bisect 定位 5min 切点（序列按 ts 升序），
         # 避免全量列表推导（样本量 ~34.5k 时每次信号 O(n) 拖慢热路径）
         cutoff_5m = now - 300
-        idx = bisect.bisect_right(self._price_history, cutoff_5m, key=lambda x: x[0])
-        if idx == 0 or idx == len(self._price_history):
+        idx = bisect.bisect_right(series, cutoff_5m, key=lambda x: x[0])
+        if idx == 0 or idx == len(series):
             return None
-        old_price = self._price_history[idx - 1][1]
-        new_price = self._price_history[-1][1]
+        old_price = series[idx - 1][1]
+        new_price = series[-1][1]
         if old_price <= 0:
             return None
         drop_pct = (old_price - new_price) / old_price
@@ -483,19 +531,21 @@ class RiskManager:
             return False, f"风控检查异常（拦截下单）: {e}"
 
 
-    def _realized_vol_annualized(self, lookback_hours: float) -> Optional[float]:
-        """已实现年化波动率：价格历史对数收益 std × 年化系数。
+    def _realized_vol_annualized(self, lookback_hours: float,
+                                 symbol: Optional[str] = None) -> Optional[float]:
+        """已实现年化波动率：**该标的**价格历史对数收益 std × 年化系数。
 
         采样自 ticker（5s 节流），样本充足；不足 30 个样本或跨度 < 15 分钟
         时返回 None（不缩仓，避免用噪声估计）。纯 Python 实现（样本 ≤ 1.7 万，
         仅在信号时调用，不引 numpy 依赖）。
         """
-        if len(self._price_history) < 30:
+        series = self._peek_price_series(symbol)
+        if len(series) < 30:
             return None
         cutoff = time.time() - lookback_hours * 3600.0
         # bisect 定位 lookback 起点，避免全量遍历（样本 ~34.5k 时 O(n) 拖慢热路径）
-        idx = bisect.bisect_left(self._price_history, cutoff, key=lambda x: x[0])
-        pts = [(t, p) for t, p in self._price_history[idx:] if p > 0]
+        idx = bisect.bisect_left(series, cutoff, key=lambda x: x[0])
+        pts = [(t, p) for t, p in series[idx:] if p > 0]
         if len(pts) < 30 or pts[-1][0] - pts[0][0] < 900:
             return None
         rets = []
@@ -527,7 +577,8 @@ class RiskManager:
         target = float(rules.get("vol_target_annual_pct", 0.40))
         if target <= 0:
             return
-        rv = self._realized_vol_annualized(lookback)
+        rv = self._realized_vol_annualized(
+            lookback, getattr(signal, "symbol", None) or None)
         if rv is None or rv <= 0:
             return
         scale = min(1.0, target / rv)
@@ -627,10 +678,11 @@ class RiskManager:
         closing = (signal.side == "sell" and position_value > 0) or \
                   (signal.side == "buy" and position_value < 0)
 
-        # 0) 更新价格历史（用于闪崩检测）
-        self._add_price_sample(price)
+        # 0) 更新价格历史（用于闪崩检测）——按标的隔离（B-13）
+        symbol = getattr(signal, "symbol", None) or None
+        self._add_price_sample(price, symbol)
 
-        flash_reason = await self._flash_guard(closing, rules)
+        flash_reason = await self._flash_guard(closing, rules, symbol)
         if flash_reason:
             return False, flash_reason
 
@@ -713,20 +765,25 @@ class RiskManager:
             log.warning("[risk] 合约闸门拦截 %s: %s", signal.side, contract_reason)
             return False, contract_reason
 
-        drop24_reason = await self._check_24h_drop_guard(closing, rules)
+        drop24_reason = await self._check_24h_drop_guard(closing, rules, symbol)
         if drop24_reason:
             return False, drop24_reason
 
         return True, ""
 
 
-    async def _flash_guard(self, closing: bool, rules: dict) -> Optional[str]:
-        """闪崩/暴涨保护：冷却中拦截 + 触发时武装冷却并通知（拆分自 _check）。"""
+    async def _flash_guard(self, closing: bool, rules: dict,
+                           symbol: Optional[str] = None) -> Optional[str]:
+        """闪崩/暴涨保护：冷却中拦截 + 触发时武装冷却并通知（拆分自 _check）。
+
+        检测按标的隔离（B-13）；冷却锁仍为**全局**单闸（=_flash_cooldown_until，
+        时长语义与 KV 恢复口径都不变），一次闪崩仍暂停全部新开仓。
+        """
         # 0.1) 闪崩/暴涨保护
         if self._flash_cooldown_until > time.time() and not closing:
             remaining = int(self._flash_cooldown_until - time.time())
             return f"闪崩冷却中，剩余 {remaining}s"
-        flash_reason = self._check_flash_crash(rules)
+        flash_reason = self._check_flash_crash(rules, symbol)
         if flash_reason and not closing:
             # P1-BUGFIX：曾用 int() 截断冷却时长——0.5 分钟被截成 0，冷却区间为
             # 空（风控静默失效），而日志仍打印"触发 0.5 分钟冷却"。
@@ -776,24 +833,27 @@ class RiskManager:
         return None
 
 
-    async def _check_24h_drop_guard(self, closing: bool, rules: dict) -> Optional[str]:
-        """24 小时跌幅检测（仅限新开仓）：跨度校验 + 触发冷却并通知。"""
+    async def _check_24h_drop_guard(self, closing: bool, rules: dict,
+                                    symbol: Optional[str] = None) -> Optional[str]:
+        """24 小时跌幅检测（仅限新开仓，**按标的隔离**）：跨度校验 + 触发冷却并通知。"""
         # 7) 24小时跌幅检测（仅限新开仓）
         now = time.time()
         cutoff_24h = now - 86400
+        series = self._peek_price_series(symbol)
         # bisect 定位 24h 窗口起点，避免全量遍历（样本 ~34.5k 时 O(n) 拖慢热路径）
-        idx24 = bisect.bisect_left(self._price_history, cutoff_24h, key=lambda x: x[0])
-        prices_24h = [p for _t, p in self._price_history[idx24:]]
+        idx24 = bisect.bisect_left(series, cutoff_24h, key=lambda x: x[0])
+        prices_24h = [p for _t, p in series[idx24:]]
         # 最小时间跨度约束：曾只数样本数（5s 节流 50 秒就凑够 10 个），
         # 刚启动的新实例会把"2 分钟跌 25%"误判为 24 小时跌幅触发冷却
-        # 时间跨度取自 _price_history 元组首尾 ts（_price_history 保留 48h）——
+        # 时间跨度取自序列元组首尾 ts（序列保留 48h）——
         # 曾对 float 元素做 prices_24h[-1][0] 下标 → TypeError 风控静默失效
         # 2026-10 修复（跨度口径）：必须取 **24h 窗口自身**的首尾 ts，不能取全历史
-        # 首尾（_price_history[0]~[-1] 覆盖 48h）——断流 23h 后恢复时窗口内只有 1-2h
+        # 首尾（序列[0]~[-1] 覆盖 48h）——断流 23h 后恢复时窗口内只有 1-2h
         # 数据，而全历史跨度仍 ≥2h ⇒ 短窗口暴跌被误判成"24h 跌幅"触发冷却
         # （与 5min 闪崩检测的"窗口内定位"口径对齐）。
-        span_ok = (len(prices_24h) >= 10
-                   and (self._price_history[-1][0] - self._price_history[idx24][0]) >= 2 * 3600)
+        span_ok = bool(prices_24h) and (
+            len(prices_24h) >= 10
+            and (series[-1][0] - series[idx24][0]) >= 2 * 3600)
         if span_ok and not closing:
             drop_24h = (prices_24h[0] - prices_24h[-1]) / prices_24h[0]
             threshold_24h = rules.get("flash_crash_24h_drop_pct", 0.25)

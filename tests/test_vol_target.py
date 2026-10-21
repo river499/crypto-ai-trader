@@ -35,19 +35,22 @@ def make_rm() -> RiskManager:
     return RiskManager(FakeDB())
 
 
-def _feed_prices(rm: RiskManager, n: int, dt: float, annual_vol: float, seed: int = 7) -> float:
+def _feed_prices(rm: RiskManager, n: int, dt: float, annual_vol: float, seed: int = 7,
+                 symbol: str = "BTC/USDT") -> float:
     """向价格历史注入 n 个样本（间隔 dt 秒），构造已知年化波动的几何随机游走。
 
+    B-13：价格样本按标的隔离，历史写入该标的自己的序列（`_price_series`）。
     返回期末价格。
     """
     rng = random.Random(seed)
     period_sd = annual_vol / math.sqrt(31536000.0 / dt)
     now = 1_800_000_000.0
     price = 100.0
+    series = rm._price_series(symbol)
     for i in range(n):
         t = now - (n - i) * dt
         price *= math.exp(rng.gauss(0.0, period_sd))
-        rm._price_history.append((t, price))
+        series.append((t, price))
     return price
 
 
@@ -56,20 +59,20 @@ class TestRealizedVol:
         """构造 100% 年化波动 → 估计值应在 ±30% 内"""
         rm = make_rm()
         _feed_prices(rm, n=2000, dt=5.0, annual_vol=1.0)
-        rv = rm._realized_vol_annualized(24.0)
+        rv = rm._realized_vol_annualized(24.0, "BTC/USDT")
         assert rv is not None
         assert 0.7 < rv < 1.3, f"rv={rv}"
 
     def test_insufficient_samples_none(self):
         rm = make_rm()
         _feed_prices(rm, n=10, dt=5.0, annual_vol=1.0)
-        assert rm._realized_vol_annualized(24.0) is None
+        assert rm._realized_vol_annualized(24.0, "BTC/USDT") is None
 
     def test_short_span_none(self):
         """样本够多但时间跨度不足 15 分钟 → None"""
         rm = make_rm()
         _feed_prices(rm, n=50, dt=2.0, annual_vol=1.0)
-        assert rm._realized_vol_annualized(24.0) is None
+        assert rm._realized_vol_annualized(24.0, "BTC/USDT") is None
 
 
 class TestVolTargetScaling:

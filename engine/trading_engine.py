@@ -637,7 +637,9 @@ class TradingEngine:
         ticker = event.payload.get("ticker") or {}
         price = float(ticker.get("last") or 0.0)
         if price > 0:
-            self.risk._add_price_sample(price)
+            # 2026-10-21（B-13 配套）：价格历史已按标的隔离，ticker 采样必须带上标的，
+            # 否则样本落进"无标的"序列而检测只读标的桶 ⇒ 5min 闪崩检测在高周期上失效。
+            self.risk._add_price_sample(price, self.symbol)
 
     async def _live_balance_cached(self) -> dict:
         """实盘余额缓存（30 秒刷新），避免每根K线都打 REST。

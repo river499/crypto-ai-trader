@@ -41,14 +41,20 @@ def make_rm() -> RiskManager:
     return RiskManager(FakeDB())
 
 
-def _seed_history(rm: RiskManager, n: int, span_sec: float, start_price: float, end_price: float):
-    """构造均匀下跌的价格历史：n 个样本，时间跨度 span_sec，价格从 start 到 end。"""
-    rm._price_history = []
+def _seed_history(rm: RiskManager, n: int, span_sec: float, start_price: float, end_price: float,
+                  symbol: str = "BTC/USDT"):
+    """构造均匀下跌的价格历史：n 个样本，时间跨度 span_sec，价格从 start 到 end。
+
+    B-13：价格样本按标的隔离，历史须写入该标的自己的序列（`_price_series`）；
+    四个用例的信号标的都是 BTC/USDT。
+    """
+    series = rm._price_series(symbol)
+    series.clear()
     now = time.time()
     for i in range(n):
         t = now - span_sec + span_sec * i / max(n - 1, 1)
         p = start_price + (end_price - start_price) * i / max(n - 1, 1)
-        rm._price_history.append((t, p))
+        series.append((t, p))
 
 
 def test_empty_history_allowed():
