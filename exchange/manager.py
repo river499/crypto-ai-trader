@@ -144,6 +144,54 @@ class ExchangeManager:
         p.setdefault("tdMode", "isolated")
         return await self._require_private().set_leverage(leverage, swap_sym, p)
 
+    async def contract_size(self, symbol: str) -> float:
+        """每张合约对应的**基础币数量**（OKX BTC-USDT-SWAP=0.01，Binance=1）。
+
+        2026-10-20 互联修复（P0 量纲）：ccxt 的 swap 下单 mount 单位是"张"，
+        而本程序内部（账本/风控/保证金/强平价）一律按**基础币数量**。
+        不换算会让 OKX 实际名义额只有本地的 1/contractSize（BTC 差 100 倍），
+        且账本记成"张"后持仓/保证金/强平价全部失真。
+        """
+        swap_sym = self.to_swap_symbol(symbol)
+        cache = getattr(self, "_contract_size_cache", None)
+        if cache is None:
+            cache = {}
+            self._contract_size_cache = cache
+        if swap_sym in cache:
+            return cache[swap_sym]
+        cs = 1.0
+        mkt = None
+        try:
+            ex = self._require_private()
+            markets = getattr(ex, "markets", None) or {}
+            mkt = markets.get(swap_sym)
+            if not mkt:
+                try:
+                    await ex.load_markets()
+                    mkt = (getattr(ex, "markets", None) or {}).get(swap_sym)
+                except Exception as e:  # noqa: BLE001
+                    log.warning("[exchange] %s load_markets 失败（按 1 张=1 币处理）: %s", swap_sym, e)
+            raw = (mkt or {}).get("contractSize")
+            if isinstance(raw, (int, float)) and float(raw) > 0:
+                cs = float(raw)
+            else:
+                log.warning("[exchange] %s 缺少 contractSize 元数据，按 1 处理（需人工核对）", swap_sym)
+        except Exception as e:  # noqa: BLE001
+            log.warning("[exchange] 读取 %s contractSize 失败（按 1）: %s", swap_sym, e)
+        cache[swap_sym] = cs
+        return cs
+
+    async def base_to_contracts(self, symbol: str, amount_base: float) -> float:
+        """基础币数量 → 张数（交易所精度对齐；不足最小单位返回 0）。"""
+        cs = await self.contract_size(symbol)
+        contracts = float(amount_base) / cs if cs > 0 else float(amount_base)
+        swap_sym = self.to_swap_symbol(symbol)
+        try:
+            contracts = float(self._require_private().amount_to_precision(swap_sym, contracts))
+        except Exception:  # noqa: BLE001
+            contracts = round(contracts, 8)
+        return max(contracts, 0.0)
+
     async def create_contract_order(self, symbol: str, otype: str, side: str,
                                     amount: float, price: Optional[float] = None,
                                     reduce_only: bool = False,
@@ -159,8 +207,18 @@ class ExchangeManager:
         p.setdefault("tdMode", "isolated")
         if reduce_only:
             p.setdefault("reduceOnly", True)
-        return await self._require_private().create_order(
-            swap_sym, otype, side, amount, price, p)
+        # 2026-10-20 量纲修复：内部单位=基础币，交易所单位=张
+        contracts = await self.base_to_contracts(symbol, amount)
+        if contracts <= 0:
+            log.error("[exchange] 合约下单张数不足最小单位，已拒绝：%s base=%s", symbol, amount)
+            return {}
+        ex = self._require_private()
+        order = await ex.create_order(swap_sym, otype, side, contracts, price, p)
+        # 回写为基础币数量，保证调用方账本/风控口径不变（否则 _live_signed 记成张）
+        if isinstance(order, dict):
+            order.setdefault("amount_contracts", contracts)
+            order["amount"] = float(amount)
+        return order
 
     async def fetch_contract_balance(self, params: Optional[dict] = None) -> dict:
         """合约账户余额（OKX 需 instType=SWAP 区分现货/合约权益）。"""
@@ -190,7 +248,9 @@ class ExchangeManager:
                 r = await self._private.private_get_trade_orders_algo_pending(
                     {"instType": "SPOT", "ordType": ot})
             except Exception as e:  # noqa: BLE001  # 单个 ordType 不支持不影响其它
-                log.debug("[%s] algo 挂单查询失败 ordType=%s: %s", self.exchange_id, ot, e)
+                # 2026-10-19 P1 修复：升为 warning —— 静默失败会让收养/对账误判
+                # "无存量止损" → 重启后重复挂单（双重卖出）。
+                log.warning("[%s] algo 挂单查询失败 ordType=%s: %s", self.exchange_id, ot, e)
                 continue
             for it in (r or {}).get("data") or []:
                 inst = str(it.get("instId") or "")

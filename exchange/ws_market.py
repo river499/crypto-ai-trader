@@ -20,6 +20,41 @@ from indicators.vectorized import IncrIndicators
 log = logging.getLogger(__name__)
 
 
+def _compute_atr_pct(candles: list, period: int = 14) -> float:
+    """由 K 线窗口计算 atr_pct（ATR/close %），口径与 `indicators/technical.py::compute_latest` 一致。
+
+    R3-11 修复背景：实盘策略的 `ctx["indicators"]` 来自增量指标 `IncrIndicators.snapshot()`，
+    而它**不含 ATR**（`update()` 只吃 close/volume，没有 high/low）⇒ `dual_ma._stop_dist_pct`
+    里 `ctx["indicators"].get("atr_pct", 0.0)` 恒取到 0 ⇒ `atr_stop_mult > 0` 时**永远**退回
+    `stop_loss_pct`，而回测用真实 ATR（实测止损距离 0.030000 vs 0.019287）。
+    同一份参数在实盘与回测得到不同的止损距离（还连带影响按风险预算反推的仓位），
+    属 A4「实盘/回测同一口径」红线，也就是"验证过的风控 ≠ 跑着的风控"。
+
+    这里用与 `compute_latest` **完全相同**的 `technical.atr(..., 14)`，但**不做 3 位舍入**：
+    `compute_latest` 的 `round(...,3)` 是面向 AI 快照的展示口径，而本值直接决定实盘**止损距离
+    与仓位**，必须与回测 `snapshot_at` 的 `atr/close*100` **逐位一致**（A4）。实测两者
+    逐位相同（1.0551884087456183），而舍入版会让止损距离差 0.018%（0.021100 vs 0.021104）。
+    窗口用 Hub 的全缓冲（受 `max_candles` 上限约束），与回测的全序列最接近；
+    Wilder 平滑会收敛，故与 `compute_latest(buf[-120:])` 的差异可忽略。
+    脏数据兜底：异常/数据不足返回 0.0（消费方据此退回 stop_loss_pct，不阻断行情循环）。
+    """
+    if not candles or len(candles) < period + 1:
+        return 0.0
+    try:
+        import numpy as np
+        from indicators.technical import _nan, atr
+        highs = np.asarray([c[2] for c in candles], dtype=float)
+        lows = np.asarray([c[3] for c in candles], dtype=float)
+        closes = np.asarray([c[4] for c in candles], dtype=float)
+        arr = atr(highs, lows, closes, period)
+        now = _nan(arr[len(closes) - 1])
+        last_close = float(closes[-1])
+        return (now / last_close * 100) if now > 0 and last_close > 0 else 0.0
+    except Exception as e:  # noqa: BLE001
+        log.warning("[hub] 计算 atr_pct 失败（本次置 0，策略将退回 stop_loss_pct）: %s", e)
+        return 0.0
+
+
 def _compute_sr_pa(candles: list) -> tuple[dict, dict]:
     """由 K 线窗口计算关键位(sr) + 价格行为(pa)（snapshot 补算用，纯函数便于测试）。
 
@@ -85,6 +120,9 @@ class MarketDataHub:
         # sr/pa 补算结果缓存：snapshot 每次返回新建 ind dict，sr/pa 必须
         # 恒在——"同 ts 不重算"仅指跳过重算，结果仍要缓存后每次放入
         self._sr_pa_cache: dict[tuple[str, str], tuple[dict, dict]] = {}
+        # R3-11：已补算 atr_pct 的最后一根K线 ts + 结果缓存（与 sr/pa 同一模式）
+        self._atr_ts: dict[tuple[str, str], int] = {}
+        self._atr_cache: dict[tuple[str, str], float] = {}
         # 每 (symbol, timeframe) 最后一根新K线的到达时间（断链检测用，T4）
         self.last_klines_ts: dict[tuple[str, str], float] = {}
         self.max_stale_seconds = settings.max_stale_seconds  # 0=禁用
@@ -127,6 +165,13 @@ class MarketDataHub:
         sr, pa = self._sr_pa_cache.get(key, ({}, {}))
         ind["sr"] = sr
         ind["pa"] = pa
+        # R3-11：补 atr_pct。增量指标不含 ATR（见 _compute_atr_pct），若不补，
+        # `dual_ma.atr_stop_mult` 这类 ATR 风控在实盘会被静默忽略、退回固定百分比止损。
+        # 与 sr/pa 同一模式：随最后一根K线 ts 缓存，同 ts 重复读取不重算。
+        if self._atr_ts.get(key) != last_ts:
+            self._atr_cache[key] = _compute_atr_pct(buf)
+            self._atr_ts[key] = last_ts
+        ind["atr_pct"] = self._atr_cache.get(key, 0.0)
         return {"symbol": symbol, "timeframe": timeframe, "candles": buf[-120:], "closes": closes, "indicators": ind}
 
     def _refresh_indicators(self, symbol: str, timeframe: str, buf: list) -> dict:
