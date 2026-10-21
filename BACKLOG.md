@@ -31,7 +31,7 @@
 | B-09 | 纸面 `mark_price/settle_funding` 无人调用（永不强平/不收资金费） | B#25 | P1 | **已修** | `_paper_mark_and_funding`；`tests/test_paper_liquidation_funding.py`(4) | — |
 | B-10 | `trade_on_open=False` 与回测口径不一致（回测结论被高估） | B#24 | P1 | **已修** | `settings.py:189` + `config.yaml:13` 改 True；preflight 新增检查项 | — |
 | A-05 | `GET /contract` 的 enabled 取 KV、leverage 取 settings（重启后"已开启但 1x"） | A#2 | P1 | **已修** | `web/api/trading.py` GET 以 settings 为权威 | — |
-| B-11 | 实时 ctx 的 `indicators` 缺 `open/high/low/atr`（hub 用 IncrIndicators）→ factor_signal/rl_adaptive/meta 在"全平价K线"上算因子 | B#5 | P1 | **待核实** | 仅 `ai_trading._ind_vals` 做了归一化；其余策略未复核 | 3-5h |
+| B-11 | 实时 ctx 的 `indicators` 缺 `open/high/low/atr`（hub 用 IncrIndicators）→ factor_signal/rl_adaptive/meta 在"全平价K线"上算因子 | B#5 | P1 | **已修** | 实时 ctx 用 `_merge_candle_ohlc()` 补齐 open/high/low/close/volume（只补缺失键，回测方言已有值不覆盖）；`tests/test_indicator_dialect_ohlc.py`(4) | — |
 | B-12 | 纸面 `position_value`=全组合市值、实盘=单标的 → 多标的误判 closing（风控全豁免） | B#risks | P1 | **已修** | 纸面 `pos_value = position*price`（与实盘同口径，不再传全组合市值） | — |
 | B-13 | 闪崩价格序列是全局单序列 → 多标的价位交替误判"闪崩"并锁 30 分钟 | B#risks | P1 | **已修** | `_price_history_by_symbol` 分桶 + `_price_series(symbol)` + ticker 采样带标的；`tests/test_risk_crash_per_symbol.py`(8) | — |
 | B-14 | live `/api/portfolio/summary` 绕开引擎 → 空头消失、unrealized_pnl 恒 0、equity 三套公式 | B#risks | P1 | **已修** | summary 以引擎带符号账本为事实源；follow-up 同修：空头成本用 `avg_entry`/`_position_book`、实盘 `unrealized_pnl` 取真值、空头行补出；`tests/test_portfolio_short_truth.py`(4) | — |
