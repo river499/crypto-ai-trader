@@ -9,8 +9,8 @@
 
 配合 ai/client.py 的按功能参数预设（温度/token）与 chat_json_validated 校验重试机制。
 """
-from datetime import datetime
-from typing import Optional
+from datetime import datetime, timezone
+from typing import Any, Optional
 
 # ============ 输出纪律（所有任务共用） ============
 _OUTPUT_RULE = (
@@ -31,28 +31,139 @@ _NO_HALLUCINATION = (
 )
 
 # ============ 数据块 ============
+def _val(v: Any, suffix: str = "") -> str:
+    """指标值渲染：缺失/非有限数 → `未知`，而不是 Python 的字面量 `None`。
+
+    R3：实盘增量指标（`IncrIndicators.snapshot()`）里没有 `bb_position`/`bb_width`/`ma_slope`，
+    于是提示词恒有 2 行打印成 `- %B位置: None  带宽: None%` ——
+    把"没测量到"当成一个值喂给模型（B5：不许把缺失静默当成内容），
+    模型还可能据此编造解读。改为显式写"未知"，与标的/周期缺失时的既有写法一致。
+    """
+    if v is None:
+        return "未知"
+    if isinstance(v, bool):
+        return str(v)
+    if isinstance(v, (int, float)):
+        try:
+            if v != v or v in (float("inf"), float("-inf")):
+                return "未知"
+        except (TypeError, ValueError):
+            return "未知"
+        return f"{v}{suffix}"
+    return f"{v}{suffix}"
+
+
+def _validation_rules_note(schemas: list, *, with_executor: bool = False,
+                           extra: str = "") -> str:
+    """按 schema **动态**声明"会被自动校验"的规则 —— 不承诺 schema 里根本没有的键。
+
+    R3：此前设计/优化提示词都无条件写着"止盈>止损、超买>超卖"，而 grid 的 schema
+    只有 `grid_pct/qty_per_grid/max_positions`（既没有 stop_loss_pct/take_profit_pct，
+    也没有 rsi_ob/rsi_os）⇒ AI 照这句话把止损止盈写进 params，反被
+    `_validate_params` 以"参数 stop_loss_pct 不在策略 schema 中"**硬拒** ——
+    提示词与校验器互相矛盾，钉死 grid 时**每一次设计都必然白烧一轮重试**。
+    （`_validate_strategy` 里的止盈/止损一致性检查本身是"两键都在才查"，
+    所以矛盾完全来自提示词单方面的承诺。）
+
+    多执行器场景下用**条件措辞**：只有部分执行器含该键时写成
+    "止盈>止损（仅当所选执行器含 stop_loss_pct/take_profit_pct）"，
+    而不是让 AI 以为无论选哪个都必须给这两个参数。
+    """
+    schemas = [s or {} for s in (schemas or [])]
+    rules = ["参数必须落在 schema 内", "名称合法"]
+    if with_executor:
+        rules.insert(0, "executor 必须在目录内")
+    total = len(schemas) or 1
+    checks = ((("stop_loss_pct", "take_profit_pct"), "止盈>止损"),
+              (("rsi_ob", "rsi_os"), "超买>超卖"))
+    for keys, label in checks:
+        have = sum(1 for s in schemas if set(keys) <= set(s))
+        if have == 0:
+            continue
+        rules.append(label if have == total
+                     else f"{label}（仅当所选执行器含 {'/'.join(keys)}）")
+    return "你的输出会被自动校验：" + "、".join(rules) + "。" + extra
+
+
+def _iteration_acceptance_block() -> str:
+    """迭代的**验收标准**：把门的判据如实告诉 AI（不泄漏留出段的具体数值）。
+
+    R3：此前迭代提示词只说"提出改进点、说明为什么能提升表现"，**从不提门在量什么** ——
+    AI 只能朝"收益更高"这一个方向努力，而门的有效约束其实是**风险调整后**的指标：
+    实测 93 个候选里 88% 挂在留出段夏普上，而 69% 的候选**其实提高了留存段收益**仍被拒
+    （见 .optim/bughunt/round3/REPORT.md §1quaterdecies）。把判据讲清楚，方向才对得上。
+    判据是**规则**（不是留出段的结果），照实写不违反"留出段数值绝不进 prompt"的约定。
+
+    ⚠️ 阈值一律从 `ai/iteration.py` 的常量插值，**禁止手写** —— 这类"提示词与真门不同步"
+    在本仓库已经踩过一次（密度门 5 vs 15，见 `design_strategy_messages` 的注释）。
+    """
+    from .iteration import (_ITER_DD_TOLERANCE, _ITER_IS_FRACTION,   # 延迟导入：iteration 反向依赖本模块
+                            _ITER_MIN_GAIN, _ITER_MIN_TRADES,
+                            _ITER_OOS_TOLERANCE, _ITER_SHARPE_TOLERANCE)
+    return (
+        "【验收标准】你的改动会被两段数据评判：**选优段**（前 "
+        f"{_ITER_IS_FRACTION:.0%}，你能看到）与**留出段**（你看不到，用于裁决）。\n"
+        "**绑定判据（只这两条决定通过与拒绝）**：\n"
+        f"1. 选优段收益必须比锚点基准多赚 ≥ {_ITER_MIN_GAIN:.1%}；\n"
+        f"2. 留出段成交数 ≥ {_ITER_MIN_TRADES} 笔（证据是否足够的下限）。\n"
+        "另有**三条风险标记：不会拒绝你，但你会被它们评判记录在案**——\n"
+        f"· 留出段夏普相对锚点/上一代的下降不超过 {_ITER_SHARPE_TOLERANCE:g}；\n"
+        f"· 留出段收益相对锚点/上一代的退化不超过 {_ITER_OOS_TOLERANCE:.1%}；\n"
+        f"· 留出段回撤不超过其 {_ITER_DD_TOLERANCE:g} 倍。\n"
+        "⚠️ 虽不拒绝，**别把它们当耳旁风**：只靠放大仓位博收益、把夏普/回撤做坏的改动"
+        "会被标记为风险产物（人工会看到）。请优先找**收益与风险调整后表现同时不退化**的改法"
+        "（例如降频/加过滤/收紧风控，而不是放大仓位）。\n\n"
+    )
+
+
 def _snapshot_block(snap: dict) -> str:
+    """行情快照 → 提示词文本块。缺失指标显式写『未知』（见 `_val`）。
+
+    2026-10 阶段四：K 线行也做**显式清洗**——原始行缺失/非数值/NaN 时既不
+    打印 `None`/`nan`（B5：不许把缺失静默当成内容），也不让 `float()` 抛异常
+    拖垮整次解读（此前 `closes=[float(c[4]) for c in recent]` 遇到 None 会
+    TypeError → analyze 直接 500）。清洗后数据不足时明确告知"K线数据不可用"。
+    """
     ind = snap.get("indicators", {})
     candles = snap.get("candles", [])[-30:]
     tf = snap.get("timeframe", "")
+    tf_label = tf or "未知"   # 周期缺省时两处口径一致（此前"每根K线="会印空）
     lines = [
-        f"- 周期: {tf or '未知'}（每根K线={tf}，时间窗口 {len(candles)} 根）",
-        f"- 最新收盘价: {ind.get('close')}",
-        f"- MA10/MA30: {ind.get('ma_fast')} / {ind.get('ma_slow')}",
-        f"- MACD(DIF/DEA/HIST): {ind.get('macd')} / {ind.get('macd_signal')} / {ind.get('macd_hist')}",
-        f"- RSI(14): {ind.get('rsi')}",
-        f"- 布林带 上/中/下: {ind.get('bb_upper')} / {ind.get('bb_mid')} / {ind.get('bb_lower')}",
-        f"- %B位置: {ind.get('bb_position')}  带宽: {ind.get('bb_width')}%",
-        f"- 波动率 ATR%: {ind.get('atr_pct')}  均线斜率(MA10/ATR): {ind.get('ma_slope')}",
-        f"- 最新一根成交量: {ind.get('volume')}  量比: {ind.get('vol_ratio')}",
+        # R3 修复（F2）：**标的必须进上下文**。此前只打印"周期"，AI 根本不知道自己在为
+        # 哪个币设计（实测提示词含 'ETH/USDT'=False、含 '周期: 5m'=True）——
+        # 于是产出的是与标的无关的通用逻辑（"策略逻辑明显不合理"的一条来源）。
+        f"- 标的: {snap.get('symbol') or '未知'}  周期: {tf_label}"
+        f"（每根K线={tf_label}，时间窗口 {len(candles)} 根）",
+        f"- 最新收盘价: {_val(ind.get('close'))}",
+        f"- MA10/MA30: {_val(ind.get('ma_fast'))} / {_val(ind.get('ma_slow'))}",
+        f"- MACD(DIF/DEA/HIST): {_val(ind.get('macd'))} / {_val(ind.get('macd_signal'))} / "
+        f"{_val(ind.get('macd_hist'))}",
+        f"- RSI(14): {_val(ind.get('rsi'))}",
+        f"- 布林带 上/中/下: {_val(ind.get('bb_upper'))} / {_val(ind.get('bb_mid'))} / "
+        f"{_val(ind.get('bb_lower'))}",
+        f"- %B位置: {_val(ind.get('bb_position'))}  带宽: {_val(ind.get('bb_width'), '%')}",
+        f"- 波动率 ATR%: {_val(ind.get('atr_pct'))}  "
+        f"均线斜率(MA10/ATR): {_val(ind.get('ma_slope'))}",
+        f"- 最新一根成交量: {_val(ind.get('volume'))}  量比: {_val(ind.get('vol_ratio'))}",
     ]
-    # 最近10根K线：压缩为单行摘要（趋势/高低点/量能），减少 token 同时保留价格行为关键信息
-    if candles:
-        recent = candles[-10:]
-        closes = [float(c[4]) for c in recent]
-        highs = [float(c[2]) for c in recent]
-        lows = [float(c[3]) for c in recent]
-        vols = [float(c[5]) for c in recent]
+    # 最近K线：先做清洗——仅保留 o/h/l/c/v 全为有限数值的行（原始行可能来自
+    # 交易所坏数据/占位行）。清洗结果不可用时显式标注，而不是崩溃或印 NaN。
+    good: list = []
+    for c in candles:
+        try:
+            if not isinstance(c, (list, tuple)) or len(c) < 6:
+                continue
+            row = [float(c[0]), float(c[1]), float(c[2]), float(c[3]), float(c[4]), float(c[5])]
+            if all(v == v and v not in (float("inf"), float("-inf")) for v in row):
+                good.append(row)
+        except (TypeError, ValueError):
+            continue
+    if good:
+        recent = good[-10:]
+        closes = [c[4] for c in recent]
+        highs = [c[2] for c in recent]
+        lows = [c[3] for c in recent]
+        vols = [c[5] for c in recent]
         # 趋势摘要：最近5根收盘方向
         if len(closes) >= 5:
             changes = [closes[i] - closes[i-1] for i in range(1, len(closes))]
@@ -60,16 +171,24 @@ def _snapshot_block(snap: dict) -> str:
             trend_desc = "上涨" if up_n >= 4 else ("下跌" if up_n <= 1 else "震荡")
         else:
             trend_desc = "数据不足"
+        # 最新收盘价已在指标块给出，摘要不再重复（阶段四：去掉"最新="的冗余）
         lines.append(f"- 最近{len(recent)}根摘要: {trend_desc} | 高={max(highs):.2f} 低={min(lows):.2f} "
-                     f"最新={closes[-1]:.2f} 均量={sum(vols)/len(vols):.0f}")
+                     f"均量={sum(vols)/len(vols):.0f}")
         lines.append("- 最近K线(时间 O/C H/L V):")
         # 单根压缩格式：MM-DD O=.. H=.. L=.. C=.. V=..
-        for c in recent[-6:]:
+        for c in good[-6:]:
             try:
-                ts = datetime.fromtimestamp(c[0] / 1000).strftime("%m-%d %H:%M")
+                # R3-22 修复：必须用 **UTC** —— `datetime.fromtimestamp(ms/1000)` 取的是
+                # 本机时区（实测与全系统差 8 小时：提示词印 10-13 11:00，而回测/验证里
+                # 同一根K线是 03:00 UTC）。AI 据此判断"时段/日界"会整体偏移，
+                # 而系统其余部分（回测切片、日志、DB）全部按 UTC。
+                ts = datetime.fromtimestamp(c[0] / 1000, tz=timezone.utc).strftime("%m-%d %H:%M UTC")
             except Exception:  # noqa: BLE001
                 ts = str(c[0])
             lines.append(f"  {ts} O={c[1]} H={c[2]} L={c[3]} C={c[4]} V={c[5]}")
+    else:
+        lines.append("- 最近K线数据不可用（原始K线缺失/非数值，无法渲染）；"
+                     "请仅基于上述指标与关键位判断，禁止编造K线细节")
     return "\n".join(lines)
 
 
@@ -84,13 +203,43 @@ def _sr_pa_block(snap: dict) -> str:
                 "  并在结论中说明识别依据；禁止引用输入中不存在的关键位数值。")
     sr = sr or {}
     pa = pa or {}
-    return (f"- 支撑位: {sr.get('support')}  阻力位: {sr.get('resistance')}\n"
+    # 2026-10（自审核 P3-2）：标注"当前周期"与【大周期关键位】块对称，
+    # 避免两处 S/R 数值接近时模型错位归因。
+    _tf = str(snap.get("timeframe") or "")
+    return (f"- 当前周期({_tf}) 支撑位: {sr.get('support')}  阻力位: {sr.get('resistance')}\n"
             f"- 距支撑: {sr.get('distance_to_support')}  距阻力: {sr.get('distance_to_resistance')}\n"
             f"- 近期支撑带: {sr.get('support_levels')}  近期阻力带: {sr.get('resistance_levels')}\n"
             f"- 最新K线: {pa.get('last_candle')}, 实体比{pa.get('body_ratio')}, "
             f"上影{pa.get('upper_wick')}, 下影{pa.get('lower_wick')}\n"
             f"- 量能比: {pa.get('volume_ratio')}x, 连续方向: {pa.get('streak')}, "
             f"突破新高: {pa.get('breakout_high')}, 突破新低: {pa.get('breakout_low')}, 波幅: {pa.get('range_pct')}%")
+
+
+def _htf_sr_block(snap: dict) -> str:
+    """大一级周期的支撑/阻力（2026-10：AI 行情分析需看大周期关键位）。
+
+    snap["htf"] = {timeframe, bars, sr:{support/resistance/...}}（由 /ai/analyze
+    另拉一级大周期 K 线算出，同样式的 support_resistance）。数据不可用时明确
+    告知并禁止编造（与 _sr_pa_block 的反幻觉规则一致）。
+    """
+    htf = snap.get("htf") or {}
+    if not htf:
+        return ""
+    d = htf.get("sr") or {}
+    tf_ = str(htf.get("timeframe") or "")
+    bars = int(htf.get("bars") or 0)
+    sr_bars = int(htf.get("sr_bars") or bars)
+    # 阶段四：口径标注——S/R 用的是最近 `sr_bars` 根（与当前周期 SR_LOOKBACK 同源），
+    # 与"拉取根数 bars"可能不同；不写清楚模型会以为关键位来自全部 bars 根。
+    window_txt = (f"，S/R窗口={sr_bars}根" if sr_bars and sr_bars != bars else "")
+    if not d.get("support") and not d.get("resistance"):
+        close = d.get("close")
+        return (f"- 大周期({tf_}，{bars}根{window_txt})关键位：最近 {sr_bars or bars} 根未识别出明确支撑/阻力"
+                f"（最新价 {close if close is not None else '未知'}）。"
+                "请结合该周期结构自行判断，禁止引用输入中不存在的关键位数值。")
+    return (f"- 大周期({tf_}，{bars}根{window_txt}) 支撑位: {d.get('support')}  阻力位: {d.get('resistance')}\n"
+            f"- 距大周期支撑: {d.get('distance_to_support')}  距大周期阻力: {d.get('distance_to_resistance')}\n"
+            f"- 大周期支撑带: {d.get('support_levels')}  大周期阻力带: {d.get('resistance_levels')}")
 
 
 def _trades_block(recent_trades: list, limit: int = 20) -> str:
@@ -176,7 +325,8 @@ def market_analysis_messages(snap: dict, position: float, recent_trades: list[di
         "你是资深加密货币量化分析师，精通价格行为（Price Action）趋势/震荡/拐点识别，擅长多空证据权衡。\n"
         "你的输出会被自动校验：方向与置信度必须匹配、信号与方向必须一致、结论必须可追溯到输入。\n\n"
         "【思考框架（内部推理，不必输出）】\n"
-        "1. 观察：价格 vs 均线、MACD 柱/金叉死叉、RSI 区间、布林带收口/张口、量能、支撑阻力距离\n"
+        "1. 观察：价格 vs 均线、MACD 柱/金叉死叉、RSI 区间、布林带收口/张口、量能、"
+        "支撑阻力距离（当前周期与大周期都要看；大周期关键位决定空间）\n"
         "2. 归类：用价格行为判断当前是趋势/震荡/拐点（HH/HL、趋势线突破、高潮、关键位测试）\n"
         "3. 推演：给出 2-3 种情景与触发条件（突破/跌破/盘整），每种都给具体价位\n"
         "4. 校准：置信度必须匹配证据强度；证据不足给 0.3-0.5 并明确说不确定\n\n"
@@ -212,6 +362,9 @@ def market_analysis_messages(snap: dict, position: float, recent_trades: list[di
     sys = add_price_action_knowledge(sys, compact=True)
     blocks = [f"【市场快照】\n{_snapshot_block(snap)}",
               f"【关键位与价格行为】\n{_sr_pa_block(snap)}"]
+    _htf_block = _htf_sr_block(snap)
+    if _htf_block:
+        blocks.append(f"【大周期关键位】\n{_htf_block}")
     pblock = _program_direction_block(program)
     if pblock:
         blocks.append(pblock)
@@ -230,15 +383,17 @@ def price_action_optimize_messages(strategy, performance: dict, snap: dict, focu
     from .price_action_kb import add_price_action_knowledge
     sys = (
         "你是量化策略参数优化器，专精价格行为学与关键位(S/R)分析。\n"
-        "你的输出会被自动校验：参数必须落在 schema 内、止盈必须大于止损、超买必须大于超卖。\n\n"
-        "【思考框架（内部推理）】\n"
+        + _validation_rules_note([getattr(strategy, "param_schema", None) or {}]) + "\n\n"
+        + "【思考框架（内部推理）】\n"
         "1. 评估当前价格行为：突破还是回调、量能是否确认、假突破风险、上下影线含义\n"
         "2. 诊断错配：哪个参数最影响近期表现（关键位识别/突破确认/RSI过滤/止损止盈）\n"
         "3. 假设验证：调整方向、幅度、与 S/R 距离的关系\n"
         "4. 风险优先：止损止盈必须与关键位距离匹配，先控风险再谈收益\n\n"
         "【输出 schema】\n"
         '{"params": {参数名: 新值}, "reason": "中文理由(150字内，含证据链)", "focus": "优化重点中文说明"}\n'
-        f"参数 schema: {strategy.param_schema}\n"
+        # R3：改用统一渲染（含类型/范围/默认值/`applies_when` 条件标注），
+        # 此前是原始 dict repr —— 条件信息虽在，但不可读，AI 照样会调当前模式下无效的旋钮。
+        f"参数清单: {_schema_param_block(strategy.param_schema, strategy.params)}\n"
         "【量化规则】\n"
         "- 只改 schema 内的参数，新值必须在范围内；params 不能为空\n"
         "- take_profit_pct 必须 > stop_loss_pct；rsi_ob 必须 > rsi_os（若 schema 含这些键）\n"
@@ -260,19 +415,31 @@ def price_action_optimize_messages(strategy, performance: dict, snap: dict, focu
 
 # ============ 4. AI 策略设计（温度 0.7 / token 8192） ============
 _STRATEGY_TYPE_GUIDE = {
-    "trend": "趋势跟踪：顺势做多做空，用均线/趋势线/动量过滤，捕捉大趋势。",
-    "breakout": "突破交易：识别关键位（S/R/通道/布林带），放量突破后顺势入场。",
-    "mean_reversion": "均值回归：超买超卖后回归（RSI/乖离/布林带位置），逆势接飞刀需严格风控。",
+    # R3：指南**不得承诺该类型钉死的执行器表达不了的机制**。此前 trend 提到"趋势线/动量过滤"、
+    # breakout 提到"通道/布林带"、mean_reversion 提到"乖离"，而 dual_ma 只有均线、
+    # price_action 只有百分比突破+量能确认+RSI 超买过滤、factor_signal 无 bias 因子
+    # ⇒ AI 照指南写出一套"说得到、做不到"的 logic/Pine，用户读到的策略逻辑与引擎行为脱节
+    # （与第 15/18 批同源）。以下文案逐词对应执行器真实能力（探针 probe_type_guide_alignment 锁定）。
+    "trend": "趋势跟踪：顺势入场，用双均线（快线/慢线交叉）判断趋势方向，"
+             "可配 ATR 止损与单笔风险预算，可显式开启做空。",
+    "breakout": "突破交易：识别关键位（S/R），价格突破关键位且量能确认后顺势入场，"
+                "可用 RSI 超买过滤。",
+    "mean_reversion": "均值回归：超买超卖后回归（可选 RSI 振荡 / 布林带位置 / 动量反转等因子），"
+                      "逆势接飞刀需严格风控。",
     "grid": "网格震荡：区间低吸高抛，适合横盘。",
     "custom": "自定义要求：严格按用户给出的具体要求设计。",
 }
 
 
-def _schema_param_block(param_schema: dict) -> str:
-    """param_schema → prompt 参数清单（键名/类型/范围/可选值）。
+def _schema_param_block(param_schema: dict, defaults: Optional[dict] = None) -> str:
+    """param_schema → prompt 参数清单（键名/类型/范围/默认值/可选值）。
 
     键名不写死：曾因 prompt 里挂着执行器不读的死参数，AI 反复调一个不影响回测的旋钮。
+    R3：补上**默认值**（来自执行器实例的出厂 params）。此前只给范围，AI 不知道基线，
+    只能从区间里瞎猜——猜出远离设计意图的组合后通常直接被密度门/验证门拒掉，
+    白烧一次完整设计（还占 AI 额度）。
     """
+    defaults = defaults or {}
     parts = []
     for key, spec in param_schema.items():
         t = spec.get("type", "float")
@@ -285,7 +452,14 @@ def _schema_param_block(param_schema: dict) -> str:
         else:
             rng = f"({t} {lo}~{hi})"
         label = spec.get("label")
-        parts.append(f"{key}{rng}" + (f"「{label}」" if label else ""))
+        dflt = f" 默认{defaults[key]}" if key in defaults else ""
+        # R3：**条件参数**（仅在某模式/某取值下生效）必须在提示词里标明。
+        # 此前只有少数标签把条件写进 `label` 文字里，其余（如 price_action 的
+        # breakout_pct/rsi_ob 在 pullback 模式完全不读）AI 无从得知 ⇒ 会把死旋钮当风控填，
+        # 用户看到"参数调了完全没反应"。现统一由 schema 的 `applies_when` 声明、此处渲染。
+        cond = spec.get("applies_when")
+        note = f"（仅 {cond} 时生效）" if cond else ""
+        parts.append(f"{key}{rng}{dflt}" + (f"「{label}」" if label else "") + note)
     return ", ".join(parts)
 
 
@@ -307,20 +481,33 @@ def _executor_block(catalog: dict) -> str:
     for name in names:
         info = catalog[name]
         lines.append(f"- {name}：{info.get('description', '')}\n"
-                     f"  可用参数：{_schema_param_block(info.get('param_schema') or {})}")
+                     f"  可用参数：{_schema_param_block(info.get('param_schema') or {}, info.get('defaults'))}")
     return "\n".join(lines) + "\n\n"
 
 
 # 只有 price_action 存在与本地执行器逐参数同源的 Pine 模板，可以要求变量名照抄。
+# ⚠️ R3 修复（F4 根因）：模板此前写的是**字面默认值**（0.001/1.2/72/0.02/0.04/true）
+# 且只声明"变量名必须照抄" —— AI 会把整段（含默认值）原样抄回来，而本通道**以 Pine
+# 回读值为准**（图表代码即执行真相，见 strategies/__init__.py 的 needs_sr 同级契约与
+# tests/test_ai_design_executor.py::test_price_action_still_reads_params_back_from_pine），
+# 于是 AI 刚调好的参数被模板基线整体覆盖：**每个 price_action 设计的最终参数都退化成
+# 同一套 0.001/1.2/72**，用户看到的 logic 与真正生效的参数完全脱节。
+# 实测：.optim/bughunt/round3/prompt/out_probe_pine_readback.txt（JSON 的
+# mode=pullback/breakout_pct=0.0001/volume_confirm=0.5/rsi_ob=90 → 注册 breakout/0.001/1.2/72）。
+# 现改为占位符 + 明确"取你自己选定的值"，与 strategies/pine_utils.py:197 的导出实现同口径。
 _PRICE_ACTION_PINE_TEMPLATE = (
-    "【Pine 参数模板（变量名必须照抄）】\n"
-    'mode        = input.string("breakout", "入场模式")\n'
-    'breakoutPct = input.float(0.001, "突破幅度")\n'
-    'volConfirm  = input.float(1.2, "放量倍数")\n'
-    'rsiOB       = input.float(72, "RSI超买")\n'
-    'slPct       = input.float(0.02, "止损")\n'
-    'tpPct       = input.float(0.04, "止盈")\n'
-    'useSRStop   = input.bool(true, "止损参考关键位")\n'
+    "【Pine 参数模板（**变量名**照抄；**取值必须填你在 params 里选定的值**）】\n"
+    "保留下列变量名/类型/标签，把默认值替换成你 params 中的对应取值：\n"
+    'mode        = input.string("<你的 params.mode>", "入场模式")\n'
+    'breakoutPct = input.float(<你的 params.breakout_pct>, "突破幅度")\n'
+    'volConfirm  = input.float(<你的 params.volume_confirm>, "放量倍数")\n'
+    'rsiOB       = input.float(<你的 params.rsi_ob>, "RSI超买")\n'
+    'slPct       = input.float(<你的 params.stop_loss_pct>, "止损")\n'
+    'tpPct       = input.float(<你的 params.take_profit_pct>, "止盈")\n'
+    'useSRStop   = input.bool(<你的 params.use_sr_stop>, "止损参考关键位")\n'
+    "【取值必须一致】本通道**以 Pine 里的 input 取值为准**（图表代码就是执行真相，"
+    "系统会回读它注册参数）。input 默认值与你 params 不一致时，注册的是 Pine 的值，"
+    "你写的 logic/description 就会与真正生效的参数脱节 —— 因此两边必须写成同一个值。\n"
     "【Pine 不得写成 input 的口径】关键位摆动窗口与最少触碰次数在本地回测/实盘由引擎常量"
     "固定（窗口 10、触碰 2），改成 input 只会让图表可调而实盘忽略、两端结果分叉。"
     "需要它们时请直接写常量值（如 ta.pivothigh(high, 10, 10)）。\n")
@@ -342,20 +529,36 @@ def _pine_param_block(catalog: dict) -> str:
     return _NO_PINE_TEMPLATE_RULE
 
 
+# 用户自定义设计要求的最大注入长度（字符）。
+# 提示词基线约 6.2k 字符；给自由文本留 2k 上限，既不挤掉行情快照/参数/规则，
+# 也够写清楚一段设计意图。超出部分**截断并在提示词里说明**（见 design_strategy_messages）。
+_CUSTOM_REQ_MAX = 2000
+
+
 def design_strategy_messages(snap: dict, recent_trades: list[dict],
                              backtests: Optional[list] = None,
                              strategy_type: str = "",
                              custom_requirement: str = "",
                              executor_catalog: Optional[dict] = None,
-                             feedback: str = "") -> list[dict]:
+                             feedback: str = "",
+                             density_min_per_1000: Optional[float] = None) -> list[dict]:
     from .price_action_kb import add_price_action_knowledge
+    # 密度门门槛由常量插值，**禁止手写**：L2（2026-09-12）把门从"绝对 5 笔"改成
+    # "≥15 笔/1000 根"时只同步了回炉反馈，首次系统提示词这里一直写着 5 ——
+    # AI 按 5 笔设计、真门按 15 笔拒，每次"AI 设计策略"都白烧 3 轮 max_tokens=12000
+    # 的调用（实测 .optim/bughunt/round3/prompt/out_probe_prompt_gate_mismatch.txt：
+    # 提示词=5、真实=15、倍差 3.0x）。
+    from .strategy_designer import (  # 延迟导入：strategy_designer 反向依赖本模块
+        _DENSITY_CANDLES, _DENSITY_MIN_TRADES_PER_1000, _min_trades_for,
+    )
+    density_min = _min_trades_for(_DENSITY_CANDLES)
     catalog = executor_catalog or _default_executor_catalog()
     sys = (
         "你是顶级量化策略架构师。你设计的策略最终运行在系统既有执行器之上（不能自创执行器），"
         "参数必须可执行、风控必须完整。\n"
-        "你的输出会被自动校验：executor 必须在目录内、参数必须落在该执行器 schema 内、"
-        "止盈>止损、超买>超卖、名称合法。\n\n"
-        "【思考框架（内部推理）】\n"
+        + _validation_rules_note([info.get("param_schema") or {} for info in catalog.values()],
+                                 with_executor=True) + "\n\n"
+        + "【思考框架（内部推理）】\n"
         "1. 市场判定：当前是突破市/回调市/震荡市？最适合哪种入场模式\n"
         "2. 执行器选择：这个想法该由哪个执行器承载（关键位突破→price_action、"
         "均线趋势→dual_ma、因子/超买超卖→factor_signal、区间网格→grid）\n"
@@ -364,7 +567,9 @@ def design_strategy_messages(snap: dict, recent_trades: list[dict],
         "5. 只在执行器边界内设计：logic 描述的必须是你所选 executor 真正会做的事，"
         "不要给它它不会做的条件\n"
         "6. 信号密度是硬约束：注册前系统会在最近 1000 根K线上回测你的设计，"
-        "成交笔数 < 5 直接拒绝（策略不出信号等于没有策略）。条件层层 AND 叠加是最常见的死因，"
+        f"成交笔数 < {density_min if density_min_per_1000 is None else round(density_min_per_1000 * _DENSITY_CANDLES / 1000)} 直接拒绝"
+        f"（即要求 ≥{density_min_per_1000 if density_min_per_1000 is not None else _DENSITY_MIN_TRADES_PER_1000:g} 笔/1000 根；"
+        "策略不出信号等于没有策略）。条件层层 AND 叠加是最常见的死因，"
         "能用一层过滤解决就不要加第二层\n"
         "7. 用户指定了策略类型或自定义要求时，必须优先满足用户要求\n\n"
         "【输出 schema】\n"
@@ -400,7 +605,17 @@ def design_strategy_messages(snap: dict, recent_trades: list[dict],
     if strategy_type and strategy_type in _STRATEGY_TYPE_GUIDE:
         req_lines.append(f"【用户指定策略类型】{_STRATEGY_TYPE_GUIDE[strategy_type]}")
     if custom_requirement and custom_requirement.strip():
-        req_lines.append(f"【用户自定义要求（必须严格执行）】{custom_requirement.strip()}")
+        req = custom_requirement.strip()
+        # R3：**必须限长**。此前 1:1 原样塞进提示词（实测 10 万字输入 → 10.6 万字提示词，
+        # 基线只有 6.2k），而它头上挂着"必须严格执行" ⇒ 一段粘贴长文会盖过行情快照/参数/规则，
+        # 设计质量直接崩（用户感受就是"AI 设计的策略明显不合理"）；也白烧 token。
+        # 同文件对 Pine 代码本就有 `code[:4000]` 的处置，这里是遗漏。
+        # 截断**明说**（不静默丢用户输入）：告诉模型"这是节选"，避免它对残缺要求"严格执行"。
+        note = ""
+        if len(req) > _CUSTOM_REQ_MAX:
+            note = f"（原文 {len(req)} 字，以下为前 {_CUSTOM_REQ_MAX} 字节选；如需补充请改短后重发）"
+            req = req[:_CUSTOM_REQ_MAX]
+        req_lines.append(f"【用户自定义要求（必须严格执行）】{note}{req}")
     req_block = "\n".join(req_lines) + "\n\n" if req_lines else ""
 
     feedback_block = ""
@@ -472,8 +687,10 @@ def iteration_messages(strategy, performance: dict, snap: dict,
     from .price_action_kb import add_price_action_knowledge
     sys = (
         "你是顶级量化策略评审与迭代专家，对现有策略做批判性深度反思并给出改进版。\n"
-        "你的输出会被自动校验：参数必须落在给定 schema 内、止盈>止损、超买>超卖、改进必须引用真实表现。\n\n"
-        "【思考框架（内部推理）】\n"
+        + _validation_rules_note([getattr(strategy, "param_schema", None) or {}],
+                                 extra="改进必须引用真实表现。") + "\n\n"
+        + _iteration_acceptance_block()
+        + "【思考框架（内部推理）】\n"
         "1. 复述：先复述原策略核心逻辑，确认理解正确\n"
         "2. 批判：基于近期表现与回测数据，找出最可能的失效点（入场模糊/止损不合理/过滤不足/与市场不匹配）\n"
         "3. 假设：提出 1-2 个最有价值的改进点，说明为什么能提升表现（证据驱动）\n"

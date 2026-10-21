@@ -39,6 +39,65 @@ def _is_number(v: Any) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 
+# ============ 幻觉检测（市场解读专用） ============
+
+# 提示词允许 evidence.name 引用的指标名（与 ai/prompts.market_analysis_messages
+# 的 schema 白名单同源）。**白名单内**的指标名若在快照中缺失/为未知，引用它即
+# 无从核对 → 按疑似编造处理（模型在提示词里看到的是"未知"，不该引用出数值）。
+# 白名单之外的名称（如推导出的支撑/阻力位）不拦截：它们可能是从 K 线结构推导的。
+_EVIDENCE_KNOWN_NAMES = frozenset({
+    "close", "ma_fast", "ma_slow", "macd", "macd_signal", "macd_hist",
+    "rsi", "bb_upper", "bb_mid", "bb_lower", "volume", "vol_ratio",
+    "atr_pct", "ma_slope", "bb_position", "bb_width",
+})
+
+# summary 中可识别的指标提及 → 对应快照键组。命中即视为"引用了该指标"；
+# 若整组在快照中都缺失/非有限，说明模型断言了输入里不存在的数据（反幻觉缺口）。
+# 不确定性措辞（"RSI数据不足/未知/缺失…"）不拦截——那是诚实的降级表述。
+_SUMMARY_INDICATOR_ALIASES = (
+    ("rsi", ("rsi",)),
+    ("macd", ("macd", "macd_signal", "macd_hist")),
+    ("atr", ("atr_pct",)),
+    ("布林", ("bb_upper", "bb_mid", "bb_lower")),
+    ("boll", ("bb_upper", "bb_mid", "bb_lower")),
+    ("%b", ("bb_position",)),
+    ("带宽", ("bb_width",)),
+    ("bandwidth", ("bb_width",)),
+    ("量比", ("vol_ratio",)),
+    ("成交量", ("volume",)),
+    ("均线", ("ma_fast", "ma_slow")),
+    ("ma10", ("ma_fast",)),
+    ("ma30", ("ma_slow",)),
+    ("斜率", ("ma_slope",)),
+)
+_SUMMARY_UNCERTAINTY_PHRASES = ("不足", "缺失", "未知", "不可用", "无数据",
+                                "未提供", "未能", "无法", "不明", "不清")
+
+
+def _snap_has_finite(ind: dict, key: str) -> bool:
+    v = ind.get(key)
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _summary_cites_missing_indicator(summary: str, ind: dict) -> Optional[str]:
+    """summary 引用了快照中缺失/未知的指标 → 返回被引用名，否则 None。"""
+    if not summary or not isinstance(summary, str):
+        return None
+    low = summary.lower()
+    for token, keys in _SUMMARY_INDICATOR_ALIASES:
+        tlow = token.lower()
+        if tlow not in low:
+            continue
+        # 诚实的不确定性措辞跳过（如"RSI数据不足"不是断言，不构成编造）
+        idx = low.find(tlow)
+        tail = low[idx + len(tlow): idx + len(tlow) + 8]
+        if any(p in tail for p in _SUMMARY_UNCERTAINTY_PHRASES):
+            continue
+        if not any(_snap_has_finite(ind, k) for k in keys):
+            return token
+    return None
+
+
 def _require(data: dict, field: str, types: tuple, reason: str) -> list[dict]:
     if field not in data:
         return [{"field": field, "reason": f"缺少必填字段 {field}"}]
@@ -95,12 +154,14 @@ def _validate_market_analysis(data: dict, snap: dict, ctx: dict = {}) -> list[di
         return errors
 
     regime, bias = data["regime"], data["bias"]
+    ind_snap = snap.get("indicators") or {}
     # 量化规则
     if regime not in ("趋势", "震荡", "拐点", "未知"):
         errors.append({"field": "regime", "reason": f"regime 非法: {regime}"})
     if bias not in ("long", "short", "neutral"):
         errors.append({"field": "bias", "reason": f"bias 非法: {bias}"})
     conf_raw = data["confidence"]
+    conf: Optional[float] = None
     if not _is_number(conf_raw):
         # bool 是 int 子类且 float(True)=1.0，_is_number 一并拦截（NaN/Inf/布尔）
         errors.append({"field": "confidence", "reason": "confidence 必须为有限数值（NaN/Infinity/布尔无效）"})
@@ -112,6 +173,11 @@ def _validate_market_analysis(data: dict, snap: dict, ctx: dict = {}) -> list[di
             errors.append({"field": "confidence", "reason": "bias=long 要求 confidence>=0.6（趋势确立门槛）"})
         elif bias == "short" and conf < 0.6:
             errors.append({"field": "confidence", "reason": "bias=short 要求 confidence>=0.6"})
+    if conf is None:
+        # 审计 B2：confidence 非法时后续"短时反手置信度上限"分支（conf>cap）会引用
+        # 未定义变量抛 NameError、被外层 except 吞掉 ⇒ 该防线静默失效。此处直接
+        # 短路返回：confidence 非法本身已产生错误，本轮输出必被拒，无需再叠判据。
+        return errors
 
     # ---- 方向一致性：程序复算方向（强确认时）与 AI bias 矛盾 → 打回 ----
     program_dir = snap.get("program_direction")
@@ -124,6 +190,18 @@ def _validate_market_analysis(data: dict, snap: dict, ctx: dict = {}) -> list[di
                 "reason": f"程序从K线结构复算方向为 {program_dir}（评分 {program_score:+d}），"
                           f"你的 bias={bias} 与之矛盾。请修正 bias，或在 summary 中明确给出结构反转证据后重试。",
             })
+
+    # ---- summary 引用快照中不存在的指标 → 疑似编造（2026-10 阶段四补缺口） ----
+    # 此前只校验 evidence 数组，summary 是自由文本、可随口引用"RSI=72/MACD金叉"，
+    # 而快照里该指标其实是"未知"（增量指标缺 bb_position/bb_width/ma_slope 等）。
+    # 这里把"summary 必须可追溯到输入"从提示词承诺变成可校验规则。
+    _sum_missing = _summary_cites_missing_indicator(data.get("summary") or "", ind_snap)
+    if _sum_missing:
+        errors.append({
+            "field": "summary",
+            "reason": f"summary 引用了快照中不存在/未知的指标「{_sum_missing}」"
+                      f"（提示词中该指标显示为「未知」），疑似编造；请删除该引用或明确写数据不足",
+        })
 
     # ---- 决策连续性：上一轮结论短时反手 → 强制降置信度上限 ----
     prev = ctx.get("continuity") or {}
@@ -166,7 +244,7 @@ def _validate_market_analysis(data: dict, snap: dict, ctx: dict = {}) -> list[di
                 errors.append({"field": f"signals[{i}]", "reason": f"bias=short 但信号建议做多: {s[:30]}"})
 
     # 幻觉检测：signals 中出现的价格数字必须与快照价格同一量级（防编造离谱价位）
-    ind = snap.get("indicators") or {}
+    ind = ind_snap
     ref_price = None
     for k in ("close", "ma_fast", "ma_slow"):
         v = ind.get(k)
@@ -199,12 +277,24 @@ def _validate_market_analysis(data: dict, snap: dict, ctx: dict = {}) -> list[di
         ref = ctx.get("trade_plan_ref_price") or ref_price
         for msg in validate_trade_plan(trade_plan, bias, ref):
             errors.append({"field": "trade_plan", "reason": msg})
+        # 2026-10 阶段四补缺口：bias=neutral 时 validate_trade_plan 不做 side-vs-bias
+        # 一致性判定（它只在 bias 为 long/short 时比较）⇒ "中性判断 + 方向性三价方案"
+        # 这种自相矛盾的输出此前可一路通过（历史样本 #71 实证）。中性判断不应携带
+        # 方向性方案：要么改 bias，要么省略 trade_plan。
+        if (bias == "neutral" and isinstance(trade_plan, dict)
+                and trade_plan.get("side") in ("long", "short")):
+            errors.append({
+                "field": "trade_plan",
+                "reason": f"bias=neutral 却给出方向性方案（side={trade_plan.get('side')}）："
+                          f"中性判断不应携带具体入场方案；请把 bias 改为 {trade_plan.get('side')}，"
+                          f"或省略 trade_plan",
+            })
 
     # ---- 证据结构化（可选，P2）：引用的指标值必须与快照一致 ----
     # 把"反幻觉"从自由文本启发式升级为可验证：AI 给出 evidence 数组时，
     # 对引用快照指标名的条目核对数值（2% 相对容差）。缺失证据项不拒绝
     # （兼容旧模型），引用未知名称不拦截（可能为推导位）。
-    ind = snap.get("indicators") or {}
+    ind = ind_snap
     evidence = data.get("evidence")
     if evidence is not None:
         if not isinstance(evidence, list):
@@ -222,6 +312,16 @@ def _validate_market_analysis(data: dict, snap: dict, ctx: dict = {}) -> list[di
                 if not _is_number(val):
                     errors.append({"field": f"evidence[{i}].value",
                                    "reason": "evidence 的 value 必须为有限数值（NaN/Infinity/布尔无效）"})
+                    continue
+                # 2026-10 阶段四补缺口：白名单内的指标名若快照里缺失/为未知，则
+                # "value 与快照一致"根本无从核对（模型看到的是"未知"）⇒ 引用即疑似编造。
+                # 白名单外名称（推导位）保持放行，与既有兼容语义一致。
+                if name in _EVIDENCE_KNOWN_NAMES and not _snap_has_finite(ind, name):
+                    errors.append({
+                        "field": f"evidence[{i}]",
+                        "reason": f"证据引用了指标 {name}，但快照中该指标为未知/缺失"
+                                  f"（无法核对其数值），疑似编造；请改用快照中真实给出的指标",
+                    })
                     continue
                 # 仅当引用的是快照中真实存在的指标名时核对数值一致
                 if isinstance(ind.get(name), (int, float)) and not isinstance(ind.get(name), bool):
@@ -282,6 +382,39 @@ def _validate_strategy(data: dict, param_schema: dict, feature: str,
             param_schema = schemas.get(executor) or param_schema
     if errors:
         return errors
+    # R3：ctx 缺 `param_schema` 时**不能**继续往下走 —— `_validate_params` 对着空 schema 会把
+    # 每个参数都判成"不在策略 schema 中"，把调用方漏传 ctx 伪装成 AI 的参数名错误
+    # （AI 会去改参数名，永远改不好；B5：错误必须指向真实原因）。
+    if not param_schema:
+        return [{"field": "_ctx",
+                 "reason": "缺少 param_schema 上下文：无法校验参数（通常是调用方漏传，"
+                           "不是 AI 输出格式问题）"}]
+    # R3 修复：`params` 是 dict 但**空**也算不合格。实测 `{"params": {}}` 此前能一路通过校验
+    # ⇒ AI 可以交一个"零参数策略"（全部走执行器出厂默认）。设计通道的意义正是让它对参数
+    # 做出明确选择；空参数到密度门通常直接被拒，等于白烧一次完整设计（还占额度）。
+    # ⚠️ 位置在**执行器校验之后**：执行器决定用哪套 param_schema，若执行器本身就非法，
+    # 该先报执行器（否则"未知执行器 + 空参数"会报成 params，掩盖真正的病因；
+    # 见 tests/test_ai_design_executor.py::test_unknown_executor_is_rejected_before_registration）。
+    if not data.get("params"):
+        return [{"field": "params",
+                 "reason": "params 不能为空：请为所选执行器显式给出各参数取值"
+                           "（可参考提示词里每个参数的默认值作为基线，再按行情调整）"}]
+    # R3 修复：文本字段必须**有实质内容**。`_require` 只检查"键在、且是 str"，
+    # 于是 `logic=""`（甚至 `"   "`）会静默通过 —— 而 `logic` 是**唯一向用户说明
+    # "这个策略到底在做什么"**的字段：空着注册成功后，用户在策略详情里看到的就是
+    # 一个没有逻辑说明的策略（与 `params: {}` 同形：键在、值为空）。
+    # 设计提示词第 485 行本就要求"logic 描述的必须是你所选 executor 真正会做的事"、
+    # 第 515 行要求"logic 必须引用输入中的真实特征，禁止凭空编造" —— 而校验器此前
+    # 对此**零兜底**（§1undecies 那个"提示词承诺 vs 校验器"问题的镜像）。
+    for _field, _label in (("logic", "策略逻辑"), ("title", "标题"),
+                           ("description", "描述")):
+        _v = data.get(_field)
+        if not isinstance(_v, str) or not _v.strip():
+            errors.append({"field": _field,
+                           "reason": f"{_label}不能为空或纯空白（实际 {_v!r}）："
+                                     f"请写清该策略真正会执行的内容"})
+    if errors:
+        return errors
     # 参数范围
     errors += _validate_params(data.get("params"), param_schema)
     # 风控逻辑一致性
@@ -293,10 +426,13 @@ def _validate_strategy(data: dict, param_schema: dict, feature: str,
     rsi_ob, rsi_os = p.get("rsi_ob"), p.get("rsi_os")
     if rsi_ob is not None and rsi_os is not None and rsi_ob <= rsi_os:
         errors.append({"field": "params.rsi_ob", "reason": "RSI 超买阈值必须大于超卖阈值"})
-    # 名称规范性（括号明确优先级：空名 或 非"字母/数字/下划线组合"即报错）
+    # 名称规范性（括号明确优先级：空名 或 非"小写字母/数字/下划线"即报错）
+    # 审计 B2：`c.isalnum()` 对大写字母与 CJK 均返回 True（"StrategyA"/"趋势策略"
+    # 都能通过），与文案"必须为小写字母/数字/下划线"矛盾，且与下游 sanitize_name
+    # 的小写化规则漂移（同名不同写）。改为与 sanitize_name 同口径：仅小写/数字/下划线。
     name = data.get("name", "")
-    if not name or not all(c.isalnum() or c == "_" for c in name):
-        errors.append({"field": "name", "reason": "策略名必须为小写字母/数字/下划线"})
+    if not name or not all(c.islower() or c.isdigit() or c == "_" for c in name):
+        errors.append({"field": "name", "reason": "策略名必须为小写字母/数字/下划线（英文小写）"})
     return errors
 
 
@@ -341,11 +477,46 @@ def _validate_factor_mine(data: dict) -> list[dict]:
 _VALIDATORS: dict[str, Callable] = {
     "market_analysis": lambda d, ctx: _validate_market_analysis(d, (ctx or {}).get("snap", {}), ctx or {}),
     "param_optimize": lambda d, ctx: _validate_strategy_params_optimize(d, ctx),
-    "strategy_design": lambda d, ctx: _validate_strategy(d, ctx["param_schema"], "strategy_design", ctx),
-    "strategy_iterate": lambda d, ctx: _validate_strategy(d, ctx["param_schema"], "strategy_iterate"),
+    # `.get` 而非 `ctx[...]`：调用方漏传 `param_schema` 时应当得到
+    # "缺少 param_schema 上下文"这条**指向真因**的报错，而不是一个裸 KeyError
+    # （实测裸 KeyError 会冒到端点层，现场只剩与病因无关的堆栈）。
+    "strategy_design": lambda d, ctx: _validate_strategy(
+        d, (ctx or {}).get("param_schema") or {}, "strategy_design", ctx or {}),
+    "strategy_iterate": lambda d, ctx: _validate_strategy(
+        d, (ctx or {}).get("param_schema") or {}, "strategy_iterate"),
     "trade_review": lambda d, ctx: _validate_review(d, ctx.get("summary", {})),
     "factor_mine": lambda d, ctx: _validate_factor_mine(d),
+    # R3：Pine 导入的 AI 审查（此前错用 market_analysis，必然失败 —— 见该函数注释）
+    "pine_review": lambda d, ctx: _validate_pine_review(d),
 }
+
+
+def _validate_pine_review(data: dict) -> list[dict]:
+    """Pine 导入前的 AI 审查输出契约（配 `ai/prompts.validate_pine_messages`）。
+
+    R3：这条调用此前传的是 `feature="market_analysis"` —— 那个校验器要求
+    regime/bias/confidence/summary，而本提示词的输出 schema 是 `{"ok", "warnings"}`：
+    **按构造必然校验失败**，于是 `import_pine(ai_check=True)` 永远只能回一句
+    "AI 校验未完成（不影响导入）…"，AI 的真实警告一次也没露过面。
+    这里给它一个匹配的契约（非阻塞：只要求结构合法，不判断内容对错）。
+    """
+    errors: list[dict] = []
+    warnings = data.get("warnings")
+    if warnings is None:
+        errors.append({"field": "warnings",
+                       "reason": "缺少 warnings 字段（无问题也要给空数组 []）"})
+    elif not isinstance(warnings, list):
+        errors.append({"field": "warnings",
+                       "reason": f"warnings 必须是数组，实际 {type(warnings).__name__}"})
+    else:
+        for i, w in enumerate(warnings[:20]):
+            if not isinstance(w, str) or not w.strip():
+                errors.append({"field": f"warnings[{i}]", "reason": "警告必须是非空文本"})
+    ok_flag = data.get("ok")
+    if ok_flag is not None and not isinstance(ok_flag, bool):
+        errors.append({"field": "ok",
+                       "reason": f"ok 必须是布尔值，实际 {type(ok_flag).__name__}"})
+    return errors
 
 
 def _validate_strategy_params_optimize(data: dict, ctx: dict) -> list[dict]:
@@ -355,12 +526,33 @@ def _validate_strategy_params_optimize(data: dict, ctx: dict) -> list[dict]:
     if not isinstance(params, dict):
         return [{"field": "params", "reason": "缺少参数对象"}]
     param_schema = ctx.get("param_schema", {})
+    # R3：ctx 缺 param_schema 时**必须**先报"无法校验"，否则 `_validate_params` 会对着空
+    # schema 把每个参数都判成"不在策略 schema 中" —— 那是**误导性错误**：真因在调用方
+    # （漏传 ctx），而 AI 会以为是参数名写错，去改参数名（B5：错误必须指向真实原因）。
+    if not param_schema:
+        return [{"field": "_ctx",
+                 "reason": "缺少 param_schema 上下文：无法校验参数（通常是调用方漏传，"
+                           "不是 AI 输出格式问题）"}]
     errors += _validate_params(params, param_schema)
-    if not data.get("reason"):
-        errors.append({"field": "reason", "reason": "缺少修改理由"})
+    # R3：`reason` 必须是**非空白字符串**。此前用 `not data.get("reason")` 判空 ⇒
+    # `"   "`/`"\t\n"`/`123`/`["x"]` 全都能过：用户会看到一条空白或非文本的"修改理由"。
+    reason = data.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        errors.append({"field": "reason",
+                       "reason": "缺少修改理由：请用一句话说明为什么这样改"
+                                 f"（必须是非空文本，实际 {reason!r}）"})
     # 参数不能为空
     if not params:
         errors.append({"field": "params", "reason": "参数为空（无把握时可以给出最小调整或明确不改）"})
+    # R4-A（子代理扫描 → 主代理复证）：跨字段风险检查与 design/iterate 对齐。
+    # 提示词承诺「tp 必须 > sl；rsi_ob 必须 > rsi_os」，此前本通道不查 ⇒ 倒置参数
+    # 经 /auto-optimize 直接进实盘热更新（design 通道同参数会被拒，两通道不对称）。
+    tp, sl = params.get("take_profit_pct"), params.get("stop_loss_pct")
+    if isinstance(tp, (int, float)) and isinstance(sl, (int, float)) and tp <= sl:
+        errors.append({"field": "params", "reason": "止盈必须大于止损（否则无法形成正盈亏比）"})
+    ob, os_ = params.get("rsi_ob"), params.get("rsi_os")
+    if isinstance(ob, (int, float)) and isinstance(os_, (int, float)) and ob <= os_:
+        errors.append({"field": "params", "reason": "RSI 超买必须大于超卖（否则信号区间为空）"})
     return errors
 
 

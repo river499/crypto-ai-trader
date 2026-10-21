@@ -186,7 +186,12 @@ def compute_direction(candles: list, lookback: int = 80) -> dict[str, Any]:
     n = len(closes_w)
     if n >= 12:
         half = max(6, n // 2)
-        weights = np.array([_WEIGHT_DECAY ** i for i in range(half)])
+        # ⚠️ 审计 H3 修复：weights=[decay^i] 是**衰减序**（首元素最大），而 near_c/
+        # far_c 是**时间序**（最旧在前、最新在后）。原实现 `near_c * weights` 让
+        # 最新收盘拿到最小权重、最旧拿到最大 ⇒ "近端权重线性递减（近端最重）"
+        # 的意图恰好相反，转势行情下 S2 信号滞后/反号。必须倒序对齐：最新收盘
+        # 乘最大权重（decay^0=1.0）。
+        weights = np.array([_WEIGHT_DECAY ** i for i in range(half)])[::-1]
         near_c = closes_w[-half:]
         far_c = closes_w[-2 * half:-half] if len(closes_w) >= 2 * half else closes_w[:half]
         if len(far_c) >= half:

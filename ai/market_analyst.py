@@ -133,6 +133,15 @@ class MarketAnalyst:
         # 关键：补程序时间戳——"短时反手"判定依赖上一轮分析的 ts 字段，
         # AI 输出 schema 不含 ts，此前依赖 AI 自愿输出导致防线永远失效
         result["ts"] = datetime.now(timezone.utc).isoformat()
+        # 2026-10：把程序化数学结论（含**大一级周期关键位** _math.htf）随行落库。
+        # 历史解读列表与"查看完整"弹窗依赖 _math/_math.htf 展示支撑/阻力；
+        # 此前 _math 只由 web 层在**持久化之后**附加 ⇒ 历史记录永远没有 S/R 数据。
+        try:
+            from ai.math_analysis import math_analysis
+            result["_math"] = math_analysis(snap)
+        except Exception as _e:  # noqa: BLE001  数学结论是增强，失败不影响解读落库
+            result["_math"] = {}
+            log.debug("[ai] 解读落库前数学结论计算失败（忽略）: %s", _e)
         content = json.dumps(result, ensure_ascii=False)
 
         async def _persist_analysis() -> None:

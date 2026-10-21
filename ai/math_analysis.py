@@ -76,9 +76,19 @@ def math_analysis(snap: dict) -> dict:
         # ---- 期望收益%（按 1 单位价格计算，含盈亏比）----
         ev_pct = None
         if direction in ("long", "short") and entry and stop and tp:
-            ev_pct = round(
-                win_rate * (tp - entry) / entry
-                - (1 - win_rate) * (entry - stop) / entry, 5)
+            # 2026-10-19 P1 修复：做空 EV 符号恒反——原公式对 short 恒取反
+            # （short 止盈在下方：tp<entry<stop，正确 EV 应为
+            #  win*(entry-tp)/entry − (1−win)*(stop−entry)/entry）。
+            if direction == "long":
+                ev_pct = round(
+                    win_rate * (tp - entry) / entry
+                    - (1 - win_rate) * (entry - stop) / entry, 5)
+            else:  # short
+                ev_pct = round(
+                    win_rate * (entry - tp) / entry
+                    - (1 - win_rate) * (stop - entry) / entry, 5)
+        _htf = (snap.get("htf") or {})
+        _hs = _htf.get("sr") or {}
         return {
             "direction": direction,
             "trend_label": trend_label,
@@ -88,6 +98,20 @@ def math_analysis(snap: dict) -> dict:
             "atr": round(atr, 6),
             "support": support, "resistance": resistance,
             "support_levels": support_levels, "resistance_levels": resistance_levels,
+            # 2026-10：大一级周期关键位（用户需求：行情分析看大周期支撑压力）
+            # snap["htf"] 由 ai/market_sr.attach_htf_sr 附加；缺失时 htf=None，前端不渲染。
+            # 阶段四：htf 段补充 last_ts/bars/source —— 数据新鲜度/数据源可观测
+            # （前端只读 support/resistance 等既有键，新增键向后兼容）。
+            "htf": ({"timeframe": _htf.get("timeframe"),
+                     "support": _hs.get("support"),
+                     "resistance": _hs.get("resistance"),
+                     "support_levels": _hs.get("support_levels") or [],
+                     "resistance_levels": _hs.get("resistance_levels") or [],
+                     "last_ts": _htf.get("last_ts"),
+                     "bars": _htf.get("bars"),
+                     "sr_bars": _htf.get("sr_bars"),
+                     "source": _htf.get("source")}
+                    if _htf else None),
             "entry": round(entry, 6) if entry else None,
             "stop_loss": round(stop, 6) if stop else None,
             "take_profit": round(tp, 6) if tp else None,

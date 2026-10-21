@@ -40,15 +40,24 @@ MATH_EV_CACHE_MAX = 128
 
 def math_ev_cached(snap: dict, compute, cache: dict,
                    maxsize: int = MATH_EV_CACHE_MAX) -> Tuple[Optional[float], bool]:
-    """信号门数学期望缓存（2026-09-22，P1-①）：同一根 K 线（candles[-1][5] 时间戳）
+    """信号门数学期望缓存（2026-09-22，P1-①）：同一根 K 线（candles[-1][0] 开市时间戳）
     内的多个 buy 信号复用一次 math_analysis 结果；新 K 线自动失效；无 candles
     （无时间戳）不缓存（每次计算）；缓存超限清空（简单策略）。
+
+    ⚠️ 2026-xx 修复（审计 H4）：缓存键原为 `candles[-1][5]`——生产 K 线格式是
+    `[ts, open, high, low, close, volume]`（engine/trading_engine.py:1383），index5
+    是 **volume** 而非时间戳。volume 为 0/常数（合成/demo 数据）时缓存永不失效，
+    数学期望门会基于**陈旧 EV** 决策（负期望抑制买入失效）。改取开市时间戳。
 
     Returns:
         (expected_value_pct, hit)：hit=True 表示来自缓存。
     """
     try:
-        key = (snap or {}).get("candles")[-1][5]
+        # 2026-10-19 P1 修复：缓存键加入 symbol —— 此前只用开市时间戳，而缓存是
+        # 引擎级共享 dict（self._math_ev_cache），多标的下同一时间戳的副标的会
+        # 直接命中主标的的 EV（错标的拦截买入）。
+        _snap = snap or {}
+        key = (str(_snap.get("symbol") or ""), _snap.get("candles")[-1][0])
     except (IndexError, TypeError, KeyError, AttributeError):
         return (compute(snap).get("expected_value_pct"), False)
     if key in cache:

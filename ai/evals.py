@@ -115,6 +115,22 @@ def evaluate_prompt(produce: Callable[[dict], dict],
 # produce 返回对应通道的输出 dict，统计校验一次通过率与 schema 覆盖度。
 # 方向命中率对设计/迭代不适用（策略无"未来方向"单一答案），故不计算。
 
+def _schema_for_output(out: dict, ctx: dict) -> dict:
+    """按**该产出所选执行器**取 schema（设计通道允许自由选执行器）。
+
+    R3：覆盖率此前固定用 `ctx["param_schema"]`（设计通道里是 price_action 的 schema），
+    而设计通道是**多执行器**的 ⇒ 一份完全合法的 dual_ma 产出（params 全在 dual_ma
+    schema 内）实测只算到 0.375。这把"改提示词时的尺子"本身量错了对象，
+    会把人引向优化一个失真的指标。没有 `executor_schemas` 的单执行器通道
+    （如迭代）自动落回 `param_schema`，行为不变。
+    """
+    schemas = ctx.get("executor_schemas") or {}
+    executor = out.get("executor")
+    if isinstance(executor, str) and executor in schemas:
+        return schemas[executor] or {}
+    return ctx.get("param_schema") or {}
+
+
 def _structural_pass(feature: str, out: dict, ctx: dict) -> tuple[bool, int, int]:
     """跑 validator + params schema 覆盖率，返回 (通过?, 覆盖键数, schema键数)。"""
     try:
@@ -123,7 +139,7 @@ def _structural_pass(feature: str, out: dict, ctx: dict) -> tuple[bool, int, int
     except ValidationError:
         valid = False
     params = out.get("params") or {}
-    sch = ctx.get("param_schema") or {}
+    sch = _schema_for_output(out, ctx)
     covered = sum(1 for k in params if k in sch)
     return valid, covered, len(sch)
 
