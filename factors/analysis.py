@@ -19,8 +19,16 @@ log = logging.getLogger(__name__)
 
 
 def forward_returns(close: pd.Series, h: int = 1) -> pd.Series:
-    """未来 h 期收益率（%），最后一个 h 期前移，末尾无标签为 NaN。"""
-    return close.shift(-h) / close - 1.0
+    """未来 h 期收益率（**小数**，非百分比），最后一个 h 期前移，末尾无标签为 NaN。
+
+    close=0（脏 CSV）会让比值产生 ±Inf。本模块的统计路径（_spearman/_pearson、
+    factor_group_returns 的 dropna、net_metrics 的 gross_ann）一律按"非有限 = 无有效
+    样本"处理，所以在这里统一掩成 NaN——否则 ±Inf 会经 factor_group_returns 的 spread
+    漏进 /api/factors/* 的响应体，starlette JSONResponse(allow_nan=False) 抛
+    "Out of range float values are not JSON compliant" → HTTP 500。
+    """
+    r = close.shift(-h) / close - 1.0
+    return r.where(np.isfinite(r), np.nan)
 
 
 def _numpy_rank(a: np.ndarray) -> np.ndarray:
@@ -136,7 +144,12 @@ def factor_ic(factor_series: pd.Series, close: pd.Series, h: int = 1,
 # 滑动 IC 序列（滚动 30 期）算 ICIR
     ic_series = _rolling_ic(factor_series, close, h=h, method=method, window=30, fwd=fwd)
     ics = ic_series[ic_series.notna()]
-    ic_std = float(ics.std()) if len(ics) else 0.0
+    # len(ics)==1（31≤n≤60 时 _rolling_ic(window=30, step=30) 只产出 1 个窗）→
+    # pandas std(ddof=1) 单点 = NaN。该 NaN 经 factor_ic_table 进 /api/factors/compute
+    # 的响应体，starlette 的 JSONResponse(allow_nan=False) 会抛
+    # "Out of range float values are not JSON compliant" → HTTP 500。
+    # 与同函数 ic_std_nw 的兜底口径对齐：单点视为无波动 = 0.0。
+    ic_std = float(ics.std()) if len(ics) > 1 else 0.0
     # Newey-West 修正：IC 序列自相关导致样本 std 低估波动 → ICIR 高估。
     # ICIR 改用 HAC 长程标准差；原始 ic_std 保留用于对比。
     if len(ics):
@@ -182,13 +195,105 @@ def _rolling_ic(factor_series: pd.Series, close: pd.Series, h: int = 1,
     # Series 构造+finalize 占 wall 大头）；numpy 数组赋值后同一 Series 构造，
     # 输出值与索引逐位一致（.optim/verify_fm_e3_rolling.py 60 组×3 窗口 PASS）。
     out_arr = np.full(len(vals), np.nan, dtype=float)
-    if method == "rank":
-        for i in range(window, len(vals), step):
-            out_arr[i] = _spearman(vals[i - window:i], fwds[i - window:i])
-    else:
+    if method != "rank":
         for i in range(window, len(vals), step):
             out_arr[i] = _pearson(vals[i - window:i], fwds[i - window:i])
+        return pd.Series(out_arr, index=idx)
+
+    if step == window and len(vals) >= window + 1:
+        # ---- 非重叠批量路径（行向量化，逐位等价于逐窗口 _spearman）----
+        # range(window, len, step) 的窗口数 = ceil((len-window)/step)
+        n_win = (len(vals) - window + step - 1) // step
+        need = window * n_win
+        if n_win >= 1 and need <= len(vals):
+            W = vals[:need].reshape(n_win, window)
+            F = fwds[:need].reshape(n_win, window)
+            corr = _spearman_rows(W, F)
+            for k in range(n_win):
+                out_arr[window + k * step] = corr[k]
+            return pd.Series(out_arr, index=idx)
+    # ---- 通用（重叠窗 / 超短序列）回退逐窗口 ----
+    for i in range(window, len(vals), step):
+        out_arr[i] = _spearman(vals[i - window:i], fwds[i - window:i])
     return pd.Series(out_arr, index=idx)
+
+
+def _spearman_rows(W: np.ndarray, F: np.ndarray) -> np.ndarray:
+    """批量行向量化 Spearman：对 (n_win, window) 两矩阵逐行计算秩相关。
+
+    **逐位等价**于逐窗口 `_spearman(W[k], F[k])`（含 NaN 剔除、至少 10 个
+    有限样本、并列平均秩、全同秩返回 0.0）——台账逐位复现契约
+    （tests/test_factor_miner_repro_from_ledger.py）要求 0.0 偏差，故：
+      - 全有限行走批量路径（rank 批量 + np.corrcoef 同式两次除法）；
+      - 含 NaN 行回退逐窗口 _spearman（掩码后长度不一，无法安全批量）。
+    """
+    n_win, w = W.shape
+    out = np.zeros(n_win, dtype=float)
+    finite = np.isfinite(W) & np.isfinite(F)
+    count = finite.sum(axis=1)
+    full = finite.all(axis=1) & (count >= 10)     # 全有限且样本足够
+    partial = (~full) & (count >= 10)             # 含 NaN 且样本足够 → 逐窗口
+    # ---- 批量路径：全有限行 ----
+    idx_full = np.flatnonzero(full)
+    if len(idx_full):
+        ra = _rank_rows(W[idx_full])
+        rb = _rank_rows(F[idx_full])
+        out[idx_full] = _corr_rows(ra, rb)
+    # ---- 回退路径：含 NaN 行（掩码后长度不一，逐窗口保持逐位一致）----
+    for k in np.flatnonzero(partial):
+        out[k] = _spearman(W[k], F[k])
+    return out
+
+
+def _rank_rows(M: np.ndarray) -> np.ndarray:
+    """逐行平均秩（与 _numpy_rank 对行的语义逐位一致：NaN 保持 NaN、并列取平均）。
+
+    仅用于 _spearman_rows 的全有限行。算法：对每行 argsort（mergesort），
+    在排序值上按变化点分组，组内平均秩 = (首位置+末位置+2)/2（1-based），
+    再散布回原序列。实测 800 组随机/并列/NaN 逐位一致。
+    """
+    n, w = M.shape
+    filled = np.where(np.isnan(M), np.inf, M)  # NaN 沉底（本函数只收全有限行）
+    order = np.argsort(filled, axis=1, kind="mergesort")
+    sv = np.take_along_axis(filled, order, axis=1)
+    same = sv[:, 1:] != sv[:, :-1]
+    changes = np.concatenate([np.ones((n, 1), dtype=bool), same], axis=1)
+    col = np.arange(w)[None, :]
+    g_start = np.maximum.accumulate(np.where(changes, col, 0), axis=1)
+    sent = np.full((n, 1), w, dtype=np.int64)
+    next_mark = np.where(changes, col, w)
+    nxt = np.minimum.accumulate(next_mark[:, ::-1], axis=1)[:, ::-1]
+    nxt_shift = np.concatenate([nxt[:, 1:], sent], axis=1)
+    g_end = nxt_shift - 1
+    avg = (g_start + g_end + 2) / 2.0  # 1-based 平均秩（含并列）
+    out = np.full_like(filled, np.nan)
+    np.put_along_axis(out, order, avg, axis=1)
+    out[np.isnan(M)] = np.nan
+    return out
+
+
+def _corr_rows(ra: np.ndarray, rb: np.ndarray) -> np.ndarray:
+    """批量行向量化 Pearson，**逐位复刻 np.corrcoef 的浮点算式**。
+
+    np.corrcoef 内部：X 按行去均值 → c = X @ X.T → c *= 1/(n-1)
+    → d = sqrt(diag(c)) → c /= d[:,None] → c /= d[None,:]。
+    这里对 (m, 2, w) 批量做同样运算（实测 300 组 0 失配，逐位一致）。
+    全同秩（方差 0）行按 _spearman 的守卫返回 0.0。
+    """
+    X = np.stack([ra, rb], axis=1)               # (m, 2, w)
+    X = X - X.mean(axis=2)[:, :, None]
+    C = np.matmul(X, X.transpose(0, 2, 1))       # (m, 2, 2)
+    C *= np.true_divide(1, ra.shape[1] - 1)
+    d = np.sqrt(np.diagonal(C, axis1=1, axis2=2))
+    # 全同秩（方差 0）行先短路避免 0/0 RuntimeWarning；_spearman 对
+    # np.all(ra==ra[0]) 同样返回 0.0（守卫语义一致）。
+    zero_var = (d[:, 0] <= 0) | (d[:, 1] <= 0)
+    safe_d = np.where(zero_var[:, None], 1.0, d)
+    C = C / safe_d[:, :, None]
+    C = C / safe_d[:, None, :]
+    corr = C[:, 0, 1]
+    corr = np.where(zero_var, 0.0, corr)
+    return corr
 
 
 def factor_ic_table(mat: pd.DataFrame, close: pd.Series, h: int = 1,

@@ -354,13 +354,22 @@ class CompositeFactorEvaluator:
 
 
 def ic_weighted_composite(mat: pd.DataFrame, close: pd.Series, h: int = 1,
-                          top_n: int = 8, min_abs_ic: float = 0.03) -> dict:
+                          top_n: int = 8, min_abs_ic: float = 0.03,
+                          min_samples: int = 20) -> dict:
     """IC 加权合成：选 |rank_ic| 最高且方向明确的 top_n 个因子，按 |rank_ic| 加权。
 
     返回 {composite: Series, weights: {key: 权重}, ics: 选中因子的 rank_ic}
     """
     tbl = factor_ic_table(mat, close, h=h, method="rank")
-    sel = [r for r in tbl if r["n"] >= 20 and abs(r.get("rank_ic", 0.0)) >= min_abs_ic]
+    # 2026-10 修复（单位错配）：这里的门槛语义是"有效样本数 ≥ min_samples"
+    # （与 DEFAULT_GATES["min_samples"] 同义），但 r["n"] 是 _rolling_ic(window=30,
+    # step=30) 的**非重叠窗个数** = (len-1)//30 —— n>=20 实际要求 ≥601 根K线，
+    # 于是 /api/factors/synthesize 在 n≤600 时必然 raise ValueError 且端点未捕获
+    # → HTTP 500（前端固定发 limit:800，短 CSV / 新上市标的即触发；n=601 才 200）。
+    # 改用因子列的真实有效样本数。
+    n_valid = {c: int(mat[c].notna().sum()) for c in mat.columns}
+    sel = [r for r in tbl if n_valid.get(r["key"], 0) >= int(min_samples)
+           and abs(r.get("rank_ic", 0.0)) >= min_abs_ic]
     sel = sel[:top_n]
     if not sel:
         raise ValueError("没有达到 IC 门槛的因子，无法合成")
@@ -508,6 +517,10 @@ def mine_prompt_system(prev_feedback: Optional[list] = None) -> str:
 
     prev_feedback: 上一轮 AI 挖掘因子的 IC 表现反馈（借鉴 QuantaAlpha 自进化：
     让 AI 知道哪些方向有效、哪些无效，从而迭代优化表达式而非每次从头猜）。
+
+    注：因子大赛遗产**不注入提示词**（2026-10 重构）。成熟体系改由 AI因子实验室的
+    机制层承担：L1 模板复用（factors/lab.py 模板库程序化产出候选）、L3 证伪门、
+    净额铁律、登记表与多重检验——体系是实验室的判定流程，不是塞进提示词的文字。
     """
     base = (
         "你是一位顶尖量化因子研究员。请基于给定市场数据特征与现有因子，设计新的候选因子表达式。\n\n"
@@ -531,13 +544,27 @@ def mine_prompt_system(prev_feedback: Optional[list] = None) -> str:
         "【输出纪律】只输出一个合法 JSON 对象，不要代码块、不要解释。"
     )
     if prev_feedback:
-        fb = "\n【上轮因子表现（IC 反馈，用于自进化）】\n"
+        # 2026-10 升级：反馈源改为实验室登记表 → 分「有效可深化」与「已证伪别再来」两栏，
+        # 并把证伪原因（净额为负/换手过高/暴露未中性化/样本外塌陷…）原样回给 AI。
+        ok_lines, bad_lines = [], []
         for p in prev_feedback:
-            fb += (f"- {p.get('name','?')} [{p.get('expression','')[:50]}]: "
-                   f"rank_ic={p.get('rank_ic')} icir={p.get('icir')} "
-                   f"({'有效' if abs(p.get('rank_ic',0))>=0.01 else '无效'})\n")
-        fb += "请参考这些结果优化本轮表达式：深化有效方向、调整或避开无效方向。\n"
-        return base + fb
+            ric = p.get("rank_ic")
+            ric_txt = f"{ric:+.4f}" if isinstance(ric, (int, float)) else "n/a"
+            expr = str(p.get("expression", ""))[:60]
+            if p.get("falsified"):
+                reason = str(p.get("reason") or "").strip()[:90]
+                bad_lines.append(f"- {p.get('name','?')} [{expr}] rank_ic={ric_txt}"
+                                 + (f" → 已证伪/放弃：{reason}" if reason else " → 已证伪/放弃"))
+            else:
+                ok_lines.append(f"- {p.get('name','?')} [{expr}] rank_ic={ric_txt} "
+                                f"icir={p.get('icir')} → 入池候选")
+        fb = "\n【实验室登记表反馈（自进化；体系纪律：教训固化）】\n"
+        if ok_lines:
+            fb += "有效方向（可深化同族构造）：\n" + "\n".join(ok_lines) + "\n"
+        if bad_lines:
+            fb += "已证伪方向（**不要重复这些构造/窗口思路**）：\n" + "\n".join(bad_lines) + "\n"
+        fb += "请据此调整：深化有效族、避开已证伪构造与窗口。\n"
+        base += fb
     return base
 
 
@@ -573,6 +600,10 @@ def evaluate_mined_factors(candidates: list[dict], df: pd.DataFrame,
                            h: int = 1, gates: Optional[dict] = None,
                            cross_validate_data: Optional[dict[str, pd.DataFrame]] = None) -> list[dict]:
     """在历史数据上验证挖掘出的因子：计算序列 + IC 分析 + 安检门槛。
+
+    注：AI因子实验室的挖掘路径已改用 factors/lab.py 的分级验证管线
+    （L0 预检 / L1 模板内复用 / L2 短窗+全区间 / L3 证伪 + 净额铁律）；
+    本函数保留为**单因子评估原语**（无分级、无净额、无登记表），供脚本/测试直接调用。
 
     返回每个因子的 {name, title, category, expression, logic, series_keys,
     rank_ic, ic, icir, turnover, fitness, valid}；
