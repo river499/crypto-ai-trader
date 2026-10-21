@@ -1,0 +1,64 @@
+# BACKLOG
+
+> 来源：`.optim/integration/A_config_state.md`（配置/状态）、`B_trading_flow.md`（交易链路）、`C_ai_linkage.md`（AI 联动）、
+> `D_frontend_api.md`（前端/API）、`SELF_REVIEW.md`、`ROUND_FINAL.md`。已入库副本见 `docs/audits/`。
+> **状态口径**：已修＝本轮已改且被测试/命令验证；待核实＝审计报告提出但本轮未逐行复核代码；待做＝确认未动；不做＝明确排除并记录理由。
+> 核对时间：2026-10-21（逐项 grep/运行验证，见每行"证据"）。
+
+## P0（资金安全/数据正确性）
+
+| ID | 标题 | 来源 | 严重度 | 状态 | 证据 / 说明 | 预估 |
+|---|---|---|---|---|---|---|
+| B-01 | 合约下单量纲缺 `contractSize` 换算（OKX 名义额只有 1/100） | B#11 | P0 | **已修** | `exchange/manager.py:184 base_to_contracts`；`tests/test_contract_size.py`(6) | — |
+| B-02 | 平空回补被记成幻影多头 → 给不存在的持仓挂止损 | B#14 | P0 | **已修** | `engine/order_manager.py:120 _live_short_lots`；`tests/test_short_bookkeeping.py`(5) | — |
+| B-03 | `_position_book` 空头恒 0 → 兜底止损被"对齐"撤掉 | B#15 | P0 | **已修** | 同上（空头返回负数量） | — |
+| B-04 | 空头没有服务端兜底止损（只挂 sell 方向） | B#15 | P0 | **已修** | `engine/protective_stop.py:83 side="short"` → 挂 buy；`tests/test_protective_short.py`(4) | — |
+| B-05 | 风控与下单做空判据分裂（闸门短路） | B#23 | P0 | **已修** | `engine/risk.py:154 _short_allowed`；`tests/test_risk_short_predicate.py`(4) | — |
+| A-01 | 合约总开关 `enabled` 无执行权（关了仍 10x 永续） | A#1 | P0 | **已修** | `core/contract.py resolve_spec` + `settings.contract_enabled`；`test_contract_core::test_master_switch_has_execution_power` | — |
+| C-01 | 切换策略丢持仓上下文（paper 下策略层止损消失、策略当自己空仓） | C#B7 | P0 | **待核实** | 本轮未复核 `select_strategy` 对策略内部 `_entry/_side` 的处理 | 2-4h |
+| B-06 | 空头半隐身：monitor `pos<=0` 不告警"无保护持仓" | B#16 | P0/P1 | **待核实** | `engine/monitor.py` 未改 | 1-2h |
+| B-07 | 每日对账两侧同时丢弃空头（`if q>0` / `lq>0`） | B#16 | P0/P1 | **待核实** | `engine/trading_engine.py` 对账段未改 | 2h |
+
+## P1（一致性/静默失效）
+
+| ID | 标题 | 来源 | 严重度 | 状态 | 证据 / 说明 | 预估 |
+|---|---|---|---|---|---|---|
+| A-02 | `apply_contract_config` 名字对不上（热更新静默跳过） | A#1 | P1 | **已修** | `engine/trading_engine.py` 新增公开方法；`test_engine_interconnect`(2) | — |
+| A-03 | 合约配置/AI 接管状态重启丢失 | A#2 | P1 | **已修** | `_restore_contract_and_ai_state()`；同上 | — |
+| A-04 | `update_strategy_params` 不同步 hub MA（改 dual_ma 周期信号不变） | A#4 | P1 | **已修** | `engine/trading_engine.py:2217 _sync_hub_ma_periods`；`test_engine_interconnect::test_update_strategy_params_syncs_hub_ma` | — |
+| C-02 | 参数只下发主标的（`apply_strategy_params` 缺 `for sym`） | C#B1/B2 | P1 | **已修** | `apply_strategy_params` 遍历 `self.strategies`；`test_apply_strategy_params_fans_out_to_all_symbols` | — |
+| B-08 | AI 参数验证回测用现货口径验证 10x 实盘 | B#24 | P1 | **已修** | `trading_engine.py:2127` 传 `_spec` 全字段 | — |
+| B-09 | 纸面 `mark_price/settle_funding` 无人调用（永不强平/不收资金费） | B#25 | P1 | **已修** | `_paper_mark_and_funding`；`tests/test_paper_liquidation_funding.py`(4) | — |
+| B-10 | `trade_on_open=False` 与回测口径不一致（回测结论被高估） | B#24 | P1 | **已修** | `settings.py:189` + `config.yaml:13` 改 True；preflight 新增检查项 | — |
+| A-05 | `GET /contract` 的 enabled 取 KV、leverage 取 settings（重启后"已开启但 1x"） | A#2 | P1 | **已修** | `web/api/trading.py` GET 以 settings 为权威 | — |
+| B-11 | 实时 ctx 的 `indicators` 缺 `open/high/low/atr`（hub 用 IncrIndicators）→ factor_signal/rl_adaptive/meta 在"全平价K线"上算因子 | B#5 | P1 | **待核实** | 仅 `ai_trading._ind_vals` 做了归一化；其余策略未复核 | 3-5h |
+| B-12 | 纸面 `position_value`=全组合市值、实盘=单标的 → 多标的误判 closing（风控全豁免） | B#risks | P1 | **待核实** | 本轮未复核 `_current_state` 与 risk 的 pos_value 口径 | 2h |
+| B-13 | 闪崩价格序列是全局单序列 → 多标的价位交替误判"闪崩"并锁 30 分钟 | B#risks | P1 | **待核实** | `engine/risk.py` 闪崩段未改 | 2h |
+| B-14 | live `/api/portfolio/summary` 绕开引擎 → 空头消失、unrealized_pnl 恒 0、equity 三套公式 | B#risks | P1 | **待核实** | `web/api/portfolio.py` 未改 | 3h |
+| C-03 | AI 分析结论无人消费：`AI_ANALYSIS` 事件**零订阅者** | C#A1 | P1 | **待做** | 本轮已验证：仅 `market_analyst.py:155` publish，无 subscribe（`/decide` 已改为直接读 analyze 返回值） | 3h |
+| C-04 | 因子部署只注册不 reload（`factor_signal` 不支持热加载）→ 需手动重选/重启 | C#C1 | P1 | **待做** | 详见 `docs/audits/C_ai_linkage.md` | 4h |
+| A-06 | AI 接管 KV 在重启时强制切回 `ai_trader`；手动选策略不清 KV ⇒ preflight 检查 A 跑 B | A#3 | P1 | **待做** | `web/api/trading.py::select_strategy` 未清 `ai_trading_state` | 1-2h |
+| A-07 | preflight 用 settings 杠杆估算下单额（10x 场景低估 10 倍） | A#4 | P1 | **待核实** | 需统一走 `resolve_spec()` | 1h |
+
+## P2（体验/一致性/技术债）
+
+| ID | 标题 | 来源 | 严重度 | 状态 | 证据 / 说明 | 预估 |
+|---|---|---|---|---|---|---|
+| D-01 | 回测 progress `last_trade` 键位错 → 实时成交表永久空 | D | P2 | **已修** | `web/api/backtest.py` 同时给顶层 | — |
+| D-02 | 前端读 `applied.strategy`，部分路径返回 `applied.name` | D | P2 | **已修** | 前端两键兼容 | — |
+| D-03 | 合约回测指标（强平/资金费）前端不展示 | D | P2 | **已修** | 结果卡新增两张 | — |
+| D-04 | 生效 `margin_mode` 前端不显示 | D | P2 | **已修** | 合约卡"当前生效"行 | — |
+| D-05 | 决策 `source/ai_evidence` 不展示 | D | P2 | **已修** | 决策块 3 个 pill | — |
+| D-06 | `POST /api/trading/strategies/params` 前端用 POST、后端仅 PUT（405 回退） | D | P2 | **待做** | 一行：前端改 PUT 或后端加 POST 别名 | 0.5h |
+| D-07 | 回测 `runBacktest` 不发 `strategy_params`（同页扫描却发）| D | P2 | **待做** | 回测结果与扫描跑两套参数 | 1h |
+| D-08 | 前端 16 个"功能孤岛"未接入导航 | D | P2 | **不做（本轮）** | 属新增功能排期，不是契约断裂；清单见 `docs/audits/D_frontend_api.md` | 按需 |
+| A-08 | 强平价快照平仓后不复位（status 残留旧值） | A | P2 | **待核实** | `risk.py:577/590` 只写不复位 | 1h |
+| A-09 | 非法合约配置静默回落默认值；热更失败仍提示"已应用" | A | P2 | **待做** | 需区分"已写入/已生效"两态 | 2h |
+
+## 外部条件型（非代码，需人决策）
+
+| ID | 项 | 现状 | 下一步 |
+|---|---|---|---|
+| PF-1 | `strategy_proven` blocker：组合因子缺 `oos_ret`（部署门要求） | preflight `ok=false` | 重跑一轮组合→部署产出 `oos_ret>0`；否则按封存结论结项 |
+| PF-2 | `timeframe_consistency` blocker：训练周期 15m ≠ 实盘 5m | 同上 | 统一周期（建议实盘 15m/1h，与已验证数据一致） |
+| PF-3 | `min_order_vs_capital` blocker：资金 $1，任何单低于风控最小额 | 同上 | 入金 ≥ $20 或调低最小下单额 |

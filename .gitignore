@@ -136,3 +136,9 @@ web/static/index.html.bak_*
 # 内部 node_modules 是指向自身的长路径 junction；会让 git status / grep 报
 # "could not open directory ... Invalid argument"。本机工具产物，永不入库）
 /Userssbxg*self*test*/
+
+# 2026-10-21 治理补齐：以下为运行态产物，不入库
+data/funding/
+data/proxy/*.log
+data/proxy/launch_config.yaml
+server-crash*.log

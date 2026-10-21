@@ -1,0 +1,76 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/).
+
+> **阅读提示**：每条变更后括号内是可追溯证据（测试文件 / 关键文件路径），便于审计与回滚定位。
+> 测试规模基线：会话开始时 `2267 collected / 1 failed(GC flake) / 302.5s`；结束时 `2509 collected / 1 failed(同 flake) / ~300s`。
+
+## [Unreleased]
+
+### Added — AI 交易板块（确定性策略 + AI 只做选模式/调参/风控覆盖）
+- `strategies/ai_trading.py`：四套策略 + 一个元策略
+  - `ai_light` 轻度进取型（震荡区间双向分批 + 破位动态止损）
+  - `ai_trend` 趋势 AI（趋势强度 `(MA快−MA慢)/ATR` + 价格顺势确认 + ATR 吊灯追踪止损 + 平仓冷却）
+  - `ai_grid` 网格 AI（ATR 自适应间距 + 库存感知 + 破位/回撤双动态止损）
+  - `ai_martin` AI 马丁（RSI 超买/超卖倍投 + 逆势禁加 + 敞口上限 + 回撤熔断）
+  - `ai_trader` 元策略（`auto` 按趋势强度/带宽切换，仅空仓切换）
+- `web/api/ai_trading.py`：`GET /catalog`、`GET /state`、`POST /takeover`、`POST /backtest`、`POST /decide`
+- 前端新增「AI 交易」tab（策略卡 / 接管开关 / 真实历史行情模拟 + SVG 净值曲线 / AI 决策）
+- 真实数据验证（3000 根，fee 0.1% + 滑点 0.05%）：`ai_trader` 4/4 为正（BTC1h +4.45%、BTC15m +0.71%、ETH1h +1.03%、ETH15m +0.15%），`ai_grid` 4/4 为正且回撤 <1.2%
+  （复现：`.optim/ai_trading_backtest.py`、`.optim/ai_trading_sweep.py`；测试：`tests/test_ai_trading.py`、`tests/test_short_strategies.py`）
+
+### Added — 全局做空 / 合约交易（USDT 本位永续，OKX）
+- `core/contract.py`：保证金/强平价/资金费/做空许可的**单一真源**（`MarginSpec`、`liquidation_price`、`funding_payment`、`allow_short`、`resolve_spec`）
+- `config/settings.py` 新增：`contract_enabled`（**总开关**）、`contract_short`、`contract_margin_mode`、`contract_maint_margin_rate`
+- 回测内核：逐根强平判定、8h 资金费结算、保证金不足拒单；metrics 新增 `liquidations / funding_paid / margin_used_peak / rejected_margin`（`backtest/_matching.py`，测试：`tests/test_contract_backtest.py`）
+- 纸面/模拟：`mark_price` / `settle_funding` 接入引擎主循环（此前只有测试调用 → 永不强平、不收资金费）（`engine/trading_engine.py::_paper_mark_and_funding`，测试：`tests/test_paper_liquidation_funding.py`）
+- 交易所边界：`contractSize` 换算（OKX `BTC-USDT-SWAP=0.01`，此前名义额只有本地的 1/100）+ `base_to_contracts()` + 不足 1 张拒单（`exchange/manager.py`，测试：`tests/test_contract_size.py`）
+- 空头记账：新增 `_live_short_lots` 空头 FIFO（修"平空回补记成幻影多头"）；`_position_book` 空头返回负数量（`engine/order_manager.py`，测试：`tests/test_short_bookkeeping.py`）
+- 空头服务端兜底止损：`protective_stop.sync(..., side="short")` 挂 **buy** 方向触发单 + 方向守卫 + 方向参与对齐（`engine/protective_stop.py`，测试：`tests/test_protective_short.py`）
+- 策略层真实做空：`grid` 双向网格、`price_action` 阻力受阻/反弹缩量开空 + 空头镜像止损；`ai_grid`/`ai_martin` 补空头侧；Pine 模板补 `useShort`（测试：`tests/test_short_strategies.py`）
+- `GET/POST /api/trading/contract` 全局合约配置端点（`web/api/trading.py`）
+
+### Changed — 口径对齐与热更新（互联互通）
+- **总开关有执行权**：`contract_enabled=False` 时 `resolve_spec()` 恒返回 1x/cross、`allow_short()` 直接 False；关闭时 API 把 leverage/short 一并归一，并**无论开关都热更引擎**（`core/contract.py`、`web/api/trading.py`，测试：`test_contract_core::test_master_switch_has_execution_power`）
+- **`trade_on_open` 默认改为 True**：实盘/纸面改为"次根开盘成交"，与回测内核一致（此前实盘按当根收盘成交，回测结论被系统性高估）；preflight 新增一致性检查（`config/settings.py`、`config/config.yaml`、`web/api/trading.py`，测试：`tests/test_start_preflight.py`）
+- 引擎按**触价**消费 `protective_levels()`（此前只有回测消费，实盘/纸面按收盘判定 ⇒ 止损精度不一致）（`engine/trading_engine.py::_try_protective_exit`，测试：`tests/test_engine_protective_levels.py`）
+- 引擎新增公开 `apply_contract_config()` + 启动 `_restore_contract_and_ai_state()`（KV 里的合约配置/AI 接管状态重启不再丢）（测试：`tests/test_engine_interconnect.py`）
+- 风控与下单**统一做空判据**：`RiskManager._short_allowed()` 走 `allow_short(settings, strategy)`（此前风控只读 `settings.contract_short`，旧字段下真开空但保证金/强平闸门短路）（`engine/risk.py`，测试：`tests/test_risk_short_predicate.py`）
+- 参数热更**下发到全部标的**：`apply_strategy_params` 遍历 `self.strategies`；`update_strategy_params` 同步 hub MA 周期（`engine/trading_engine.py`，测试：`tests/test_engine_interconnect.py`）
+- AI 参数验证回测改用**实盘合约口径**（leverage/margin_mode/maint_margin_rate/contract_short/funding_rate），不再"用现货验证 10x 双向实盘"
+- `/api/ai-trading/decide` 真正消费 AI 的 `regime` / `_math.expected_value_pct` / `trade_plan`：regime 作一级路由、EV<0 否决趋势、决策体新增 `ai_evidence`
+
+### Fixed — P1 缺陷（12 项，均有回归测试）
+1. `/backtest/portfolio` 恒 500（`getattr(body,"csv_path",None)` + 显式 400）— `tests/test_p1_bugfixes.py`
+2. `math_ev` 多标的串味：缓存键加 `symbol`，引擎按信号标的取快照 — `tests/test_math_ev_gate.py`
+3. 做空 `expected_value_pct` 符号恒反（按方向分支计算）— `tests/test_p1_bugfixes.py`
+4. `/ai/analyze` 指定品种失败静默回退成别的品种（改 502 明确报错）— `tests/test_p1_bugfixes.py`
+5. `_current_position_qty` 与账本不同源（改为带符号账本优先）— `tests/test_reconcile.py`
+6. 收养外部持仓未写回 `_live_signed`（产生幽灵空头）— `tests/test_reconcile.py`
+7. `protective.release()` 失败仍继续卖单（改中止 + CRITICAL 告警）— `tests/test_p1_bugfixes.py`
+8. `stop()`/`start()` 未清待成交信号（跨重启残留）— 代码级 + 既有测试
+9. OKX 算法单收养查询失败 → fail-closed（`unknown` 标记，跳过补挂防双挂）— `tests/test_protective_stop.py`
+10. 交易所费率键"文档宣称可改、API 必然 400"（补进 `apply_config` + `config_keys`）— `tests/test_exchange_fee_config.py`
+11. `factor_usage` 忽略 IC 方向（信号/推荐方向恒 reversal，`ic_dir` 分支死代码）— `tests/test_factor_lab_api.py`
+12. `factor_lab_registry` 读-改-写无并发控制（丢行 → 多重检验分母缩小）— 加锁 + 锁内重读合并
+
+### Fixed — 集成治理（审计发现的断链）
+- 回测 progress 的 `last_trade` 只存在 `last_item` 里、前端读顶层 ⇒ **实时成交表永久为空**（`web/api/backtest.py`）
+- 前端读 `applied.strategy` 但部分路径返回 `applied.name`；接管 `warnings` 不展示 ⇒ 两种键都认 + 展示 warnings
+- 合约回测的 `liquidations / funding_paid` 前端不展示（10× 做空与 1× 现货结果卡一样）⇒ 新增两张指标卡
+- 前端不显示生效的 `margin_mode` ⇒ 合约卡新增"当前生效：N× · 全仓/逐仓 · 维持保证金 x%"
+- AI 决策的 `source / ai_evidence(regime, EV)` 拿到不展示 ⇒ 决策块新增 3 个 pill
+
+### Changed — DRL 因子挖掘受控恢复（策略 DRL 仍关闭）
+- `drl/evolve_engine.py::FACTOR_TRAINING_ENABLED = True`（2026-10-19 用户选项 A），`STRATEGY_TRAINING_ENABLED` 维持 `False`
+- **封存结论不撤销**：状态视图新增 `route_note` 横幅，明示"该路线 2026-10-13 经 9 份证据判定无边缘；部署仍须过 oos_ret>0 + PBO/DSR"
+- 端到端跑通：`.optim/e2e_factor_mining.py`（seed=42，3.0s），首轮处置 `oos_rejected`（|rank_ic|=0.0296<0.03）—— 与封存结论一致，未伪造边缘
+- 契约测试由 4 条"强制关闭"替换为 2 条"受控恢复"（`tests/test_evolve_api_guards.py`）
+
+### Tests
+- 2267 → **2509**（+242），`ruff` 全仓库 **0 error**
+- 唯一已知失败：`tests/test_runtime_footprint.py::test_freeze_gc_moves_objects_to_permanent_generation`（GC 顺序 flake，单独运行 3/3 通过，非本次引入）
+- 另修一处长期误报：`test_factor_miner_repro_from_ledger` 用 `dev == 0.0` 比浮点求和（实测差 4 ULP）→ 改 `<= 1e-12`
