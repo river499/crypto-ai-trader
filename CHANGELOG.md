@@ -72,5 +72,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/
 
 ### Tests
 - 2267 → **2509**（+242），`ruff` 全仓库 **0 error**
-- 唯一已知失败：`tests/test_runtime_footprint.py::test_freeze_gc_moves_objects_to_permanent_generation`（GC 顺序 flake，单独运行 3/3 通过，非本次引入）
 - 另修一处长期误报：`test_factor_miner_repro_from_ledger` 用 `dev == 0.0` 比浮点求和（实测差 4 ULP）→ 改 `<= 1e-12`
+
+### Fixed — 测试门禁可信度（2026-10-21 治理）
+门禁随机变红比不跑更糟：它会训练人"忽略红灯"。本轮消灭了全量门禁里仅剩的两个随机红点：
+- `test_runtime_footprint::test_freeze_gc_moves_objects_to_permanent_generation`：
+  原断言依赖"调用瞬间进程里恰好有可跟踪对象"，干净进程/特定执行顺序下 `gc.get_freeze_count()`
+  合法地就是 0（与本函数正确性无关）⇒ 改为**先显式制造 2000 个容器对象**再断言，与执行顺序无关（连跑 3/3 绿）
+- `test_factor_miner_repro_from_ledger::test_equal_weight_convention_would_be_materially_wrong`：
+  原断言拿"训练出的真实权重"当基准，而 PPO 在小预算下收敛到近均匀权重（偏差实测 2e-7 < 1e-3）
+  ⇒ 改为**确定性构造的非均匀权重**（1, 1/2, 1/3…）与等权比较，检验约定差异本身，可复现
+- 结果：`python scripts/verify_all.py`（17 项门禁 + 全量 pytest + 覆盖率门 + 双引擎基线）**全绿**

@@ -93,9 +93,19 @@ def test_clean_old_dry_run_keeps_files(backup_dir):
 # ---------------- GC 冻结（启动预热后缩小扫描集合） ----------------
 
 def test_freeze_gc_moves_objects_to_permanent_generation():
-    """freeze_gc 后永久代对象数 > 0（长生命周期对象退出 GC 扫描）。"""
+    """freeze_gc 后永久代对象数 > 0（长生命周期对象退出 GC 扫描）。
+
+    2026-10-21 治理修：原实现依赖"调用瞬间进程里恰好有可跟踪对象"——
+    在干净进程或特定执行顺序下 `gc.get_freeze_count()` 合法地就是 0
+    （与本函数正确性无关），使本测试成为全量门禁里唯一的随机红点
+    （连续多轮全量回归中约 2/3 通过）。现在先显式制造一批可跟踪对象，
+    断言与运行顺序、进程状态无关。
+    """
     import gc
+    payload = [[i] for i in range(2000)]      # 保证有可跟踪（容器）对象
     before = gc.get_freeze_count()
     frozen = freeze_gc()
-    assert frozen >= before > 0 or frozen > 0
-    assert gc.get_freeze_count() >= frozen
+    assert frozen >= before, "冻结数只会累加，不会回退"
+    assert gc.get_freeze_count() == frozen, "返回值应与 GC 实际冻结数一致"
+    assert frozen > 0, "存在可跟踪对象时，freeze 后永久代数必须 > 0"
+    assert len(payload) == 2000               # 防止被优化掉

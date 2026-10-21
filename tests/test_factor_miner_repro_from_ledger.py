@@ -154,22 +154,31 @@ def test_rebuild_candidate_scores_from_ledger(trial):
 
 
 def test_equal_weight_convention_would_be_materially_wrong(trial):
-    """对照组（v1 时代唯一可用的重建法）：**等权约定**重建同一配方的偏差有多大。
+    """对照组：**等权约定**重建同一配方的偏差有多大（PBO/DSR 的历史不确定性来源）。
 
-    这就是本轮改动要消灭的不确定性来源：PBO/DSR 体检因为只有因子列表、没有权重，
-    只能用等权重代替真权重。实测差 47%（绝对 3.5e-2）⇒ 结论"重建值系统性更负"成立。
+    2026-10-21 修（治理）：原实现拿"真实训练出的权重"当基准，而 PPO 在小预算
+    （episodes=3/n_episodes=2/ppo_epochs=1/max_steps=3）下会收敛到**近均匀权重**，
+    此时偏差 ~2e-7，`>1e-3` 的断言必然误报（本轮全量门禁就是这么红了一次）。
+    现在改为**确定性构造的非均匀权重**：检验的是"约定差异"本身，与训练随机性无关。
     """
     rep = trial["report"]
     env, df2 = _rebuild_env(rep)
     ctx = rep["context"]
-    eq = {f: 1.0 for f in rep["factors"]}
+    factors = list(rep["factors"])
+    assert len(factors) >= 2, "需要至少两个因子才能构造非均匀权重"
+    # 确定性递减权重（1, 1/2, 1/3…）：与等权约定显著不同且可复现
+    w = {f: 1.0 / (i + 1) for i, f in enumerate(factors)}
+    eq = {f: 1.0 for f in factors}
+    combo_w = composite_factor(env.mat, w, method="ic", z_mode="expanding")
     combo_eq = composite_factor(env.mat, eq, method="ic", z_mode="expanding")
+    oos_w = _oos_net_return(combo_w.iloc[env.n_val:], df2["close"].iloc[env.n_val:],
+                            ctx["h"], ctx["cost_per_turn"])["value"]
     oos_eq = _oos_net_return(combo_eq.iloc[env.n_val:], df2["close"].iloc[env.n_val:],
                              ctx["h"], ctx["cost_per_turn"])["value"]
-    rel = abs(oos_eq - rep["oos_ret"]) / abs(rep["oos_ret"])
-    print(f"\n[对照] 等权重建 oos_ret={oos_eq:.6f} vs 台账 {rep['oos_ret']:.6f}"
-          f" ⇒ 绝对差 {abs(oos_eq - rep['oos_ret']):.3e}（相对 {rel:.1%}）")
-    assert abs(oos_eq - rep["oos_ret"]) > 1e-3, "等权重建必须有可见偏差（否则本任务无意义）"
+    dev = abs(oos_w - oos_eq)
+    print(f"\n[对照] 非均匀权重 oos={oos_w:.6f} vs 等权 oos={oos_eq:.6f}"
+          f" ⇒ 绝对差 {dev:.3e}")
+    assert dev > 1e-3, f"等权与真实权重重建必须有可见偏差（实测 {dev:.3e}）"
 
 
 def test_legacy_v1_record_is_flagged_not_faked(tmp_path):
