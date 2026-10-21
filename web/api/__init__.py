@@ -1,4 +1,5 @@
 from .ai import router as ai_router
+from .ai_trading import router as ai_trading_router
 from .backtest import router as backtest_router
 from .data import router as data_router
 from .drl import router as drl_router
@@ -17,7 +18,7 @@ from .risk import router as risk_router
 from .strategy_repo import router as strategy_repo_router
 from .trading import router as trading_router
 
-__all__ = ["ai_router", "backtest_router", "data_router", "drl_router", "evolve_router",
+__all__ = ["ai_router", "ai_trading_router", "backtest_router", "data_router", "drl_router", "evolve_router",
            "exchanges_router", "factors_router", "live_router", "logs_router", "market_router",
            "notify_router", "ops_router", "performance_router", "portfolio_router",
            "proxy_router", "risk_router", "strategy_repo_router", "trading_router"]

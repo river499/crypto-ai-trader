@@ -39,6 +39,18 @@ def _now() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
 
+def _isfinite_float(v) -> bool:
+    """v 是否为有限数值（拦截 NaN/Inf/bool/字符串，防权重污染 combo_spec）。"""
+    if isinstance(v, bool):
+        return False
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return False
+    import math
+    return math.isfinite(f)
+
+
 def _model_path(name: str) -> Path:
     """模型文件路径：名称白名单清洗（防路径遍历），并限定在 data/models 目录内。"""
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", name) or name in (".", ".."):
@@ -56,7 +68,7 @@ def _read_model_json(path: Path) -> dict:
 
 
 class TrainIn(BaseModel):
-    data_source: str = "demo"
+    data_source: str = "exchange"
     csv_path: str = ""
     exchange: str = "binance"
     symbol: str = "BTC/USDT"
@@ -72,10 +84,10 @@ class TrainIn(BaseModel):
     # GRU 无法直接导出 Pine 循环——系统自动蒸馏成 MLP 小网络导出（distill）。
     backbone: str = "mlp"
     gru_hidden: int = 32           # backbone="gru" 时的 GRU 隐层规模
-    lr_actor: float = 0.004
-    lr_critic: float = 0.01
-    gamma: float = 0.99
-    vol_penalty: float = 20.0
+    lr_actor: float = Field(default=0.004, gt=0, le=1, allow_inf_nan=False)
+    lr_critic: float = Field(default=0.01, gt=0, le=1, allow_inf_nan=False)
+    gamma: float = Field(default=0.99, ge=0, le=1, allow_inf_nan=False)
+    vol_penalty: float = Field(default=20.0, ge=0, allow_inf_nan=False)
     # ---- 2026-10 根本性逻辑错误修复（docs/DRL训练根本性逻辑错误-诊断报告.md）----
     # 旧口径（absolute）下奖励的最优解是"永不交易"（风险项是对持仓的无条件扣分、
     # 单位与收益项差 10⁴，空仓奖励恒为 0），实测产线 501 轮里 452 轮被 OOS 门拒、
@@ -91,11 +103,17 @@ class TrainIn(BaseModel):
     # 多 seed 中位数选模（2026-10）：>1 时训 N 个 seed、按验证段超额中位数选中一个，
     # 总墙钟 ≈ N×单 seed。固定 seed（默认 42）保证单 seed 可复现。
     seeds: int = 3
-    cost_scale: float = 1.0
-    min_trade_zone: float = 0.05
-    entropy_coef: float = 0.05
-    start_cash: float = 10000.0
-    fee_rate: float = 0.001
+    # 2026-10 修复（与 round-1 P0-3「负费率=凭空生钱」同类，当时只补了 backtest.py）：
+    # 这些字段此前是裸 float，pydantic 接受负数 / Inf / NaN。`drl/env.py` 里
+    # unit_cost = fee_rate*cost_scale + slippage，负值等价于"交易倒贴钱"——
+    # 实测恒价市场一次往返：fee_rate=+0.001 → 9980.02（诚实）；-0.01 → 10202.02；
+    # -0.05 → 11052.63（+10.75%）；-1.0 → 90000 且不抛异常（env.py:461 除零→inf）。
+    # 口径与 web/api/backtest.py 的 BacktestRequest 对齐（ge/le/allow_inf_nan=False）。
+    cost_scale: float = Field(default=1.0, ge=0, le=10, allow_inf_nan=False)
+    min_trade_zone: float = Field(default=0.05, ge=0, le=1, allow_inf_nan=False)
+    entropy_coef: float = Field(default=0.05, ge=0, le=1, allow_inf_nan=False)
+    start_cash: float = Field(default=10000.0, gt=0, allow_inf_nan=False)
+    fee_rate: float = Field(default=0.001, ge=0, le=0.1, allow_inf_nan=False)
     seed: int = 42
     use_gpu: bool = False     # 特征预计算走 GPU（需 cupy 可用，不可用自动回退 numpy）
     model_name: str = ""      # 自定义模型名，空则自动生成
@@ -178,7 +196,7 @@ def _validate_train(body: TrainIn) -> None:
 
 class FactorMineTrainIn(BaseModel):
     """RL 因子组合挖掘训练参数（AlphaForge 式：RL 学因子选择与权重）。"""
-    data_source: str = "demo"
+    data_source: str = "exchange"
     csv_path: str = ""
     exchange: str = "binance"
     symbol: str = "BTC/USDT"
@@ -252,34 +270,53 @@ async def mine_factor_by_rl(body: FactorMineTrainIn, db: Database = Depends(get_
     # 用 |rank_ic| 判门会放行 OOS 方向反转的因子（权重按决策时点 IC 定向，负 rank_ic =
     # 实时反着做）；手动挖掘的 auto_register 同样必须要求正向 rank_ic 才入库。
     registered = False
+    register_conflict = False
     _rk = report.get("rank_ic")
     _rk_ok = _rk is not None and float(_rk) > 0.0
     if body.auto_register and report.get("enabled") and report.get("valid") and _rk_ok:
         name = f"rl_factor_combo_h{body.horizon}"
         custom = await db.kv_json_get("factor_custom", {})
-        custom[name] = {
-            "title": f"RL因子组合(h={body.horizon})",
-            "category": "composite",
-            "expression": f"<rl_factor_combo h={body.horizon} factors={result['selected_factors']}>",
-            "logic": "PPO 训练的因子选择智能体选出的组合因子（IC 加权合成，AlphaForge 式）",
-            "rank_ic": report.get("rank_ic"),
-            "icir": report.get("icir"),
-            "turnover": report.get("turnover"),
-            "fitness": report.get("fitness"),
-            "selected_factors": result["selected_factors"],
-            "weights": result["weights"],
-            "source": "rl_mined",
-            "meta": result["meta"],
-            "created_at": _now(),
-        }
-        await db.kv_json_set("factor_custom", custom)
-        registered = True
+        # 审计 H5（1/2）：同名冲突检测——同 horizon 二次挖掘不再**静默覆盖**上次
+        # 注册（此前无冲突检测，注册的"已入库"是假象且旧权重悄悄丢失）。
+        if name in custom:
+            register_conflict = True
+            log.warning("[drl] RL 组合因子 %s 已存在（source=%s），本次不再覆盖；"
+                        "如需更新请先删除旧条目", name, custom.get(name, {}).get("source"))
+        else:
+            # 审计 H5（2/2）：`expression` 此前写入 `"<rl_factor_combo h=...>"` ——
+            # 非法占位串，FactorExecutor/沙箱无法解析（组合因子白名单变量仅 OHLCV，
+            # 不含库内因子名），用户若按 factor="custom" 部署会静默不交易。
+            # RL 组合因子的正确消费路径是 **combo_spec**（factor_signal._combo_factor_value，
+            # 前端 applyRlCombo 已用 weights 组装），expression 对 composite 无意义：
+            # 现置空并显式标记 deploy_via + expression_valid=False，
+            # 任何消费方都能识别"该条目不可按 custom 表达式部署"。
+            custom[name] = {
+                "title": f"RL因子组合(h={body.horizon})",
+                "category": "composite",
+                "expression": "",
+                "deploy_via": "combo_spec",       # 只能经 combo_spec 部署，不可按 custom 表达式
+                "expression_valid": False,        # expression 字段对 composite 恒无效（审计 H5）
+                "logic": "PPO 训练的因子选择智能体选出的组合因子（IC 加权合成，AlphaForge 式）；"
+                         "部署必须在 factor_signal 用 combo_spec（weights）加载，不可用 custom 表达式",
+                "rank_ic": report.get("rank_ic"),
+                "icir": report.get("icir"),
+                "turnover": report.get("turnover"),
+                "fitness": report.get("fitness"),
+                "selected_factors": result["selected_factors"],
+                "weights": result["weights"],
+                "source": "rl_mined",
+                "meta": result["meta"],
+                "created_at": _now(),
+            }
+            await db.kv_json_set("factor_custom", custom)
+            registered = True
 
     return {"ok": True,
             "selected_factors": result["selected_factors"],
             "weights": result["weights"],
             "report": report,
             "registered": registered,
+            "register_conflict": register_conflict,
             "meta": result["meta"]}
 
 
@@ -629,13 +666,18 @@ async def start_training(body: TrainIn, db=Depends(get_db), engine=Depends(get_e
                     pass
             loop.close()
 
+    # 审计 B5：**先写初始记录、再启线程** —— 此前先 Thread.start() 后写
+    # `_TRAINING[task_id]={"running":True,...}`，快速失败路径（如非法 CSV 路径，
+    # _load_df 在线程内立即抛错）可能在初始记录写入前 mark_done，随后主协程又用
+    # running=True 覆盖 done 记录 ⇒ 永久 zombie 任务，前端轮询满 30 分钟才提示
+    # "训练超时"，任务其实早已死亡。
+    with PROGRESS_LOCK:
+        _TRAINING[task_id] = {"running": True, "episode": 0, "episodes": body.episodes}
     try:
         threading.Thread(target=_worker, daemon=True).start()
     except Exception:
         _DRL_SEM.release()  # 线程启动失败不占名额
         raise
-    with PROGRESS_LOCK:
-        _TRAINING[task_id] = {"running": True, "episode": 0, "episodes": body.episodes}
     return {"ok": True, "task_id": task_id}
 
 
@@ -651,14 +693,29 @@ async def training_progress(task_id: int):
 
 @router.get("/models")
 async def list_models():
-    """列出所有已训练模型。"""
+    """列出所有已训练模型。
+
+    2026-xx 审计 H6：每条附 `hard_rejected`（OOS 硬门拦截）/`requires_short`
+    （动作空间含做空档，不可实盘）标识，前端据此渲染徽标并拦截一键 use。
+    """
     if not MODEL_DIR.exists():
         return {"models": []}
     models = []
     for f in sorted(MODEL_DIR.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
+        flags = {"hard_rejected": False, "requires_short": False, "deployment_blocked": False}
+        try:
+            data = json.loads(f.read_text(encoding="utf-8"))
+            oos = (data.get("train_meta") or {}).get("oos_report") or {}
+            flags["hard_rejected"] = bool(oos.get("hard_rejected"))
+            flags["deployment_blocked"] = bool(data.get("deployment_blocked")) or bool(oos.get("hard_rejected"))
+            _buckets = data.get("action_buckets")
+            flags["requires_short"] = bool(data.get("short_enabled")) or bool(
+                _buckets and any(float(x) < -1e-12 for x in _buckets))
+        except Exception:  # noqa: BLE001  单模型文件损坏不影响列表
+            pass
         models.append({
             "name": f.stem, "path": str(f), "size_kb": round(f.stat().st_size / 1024, 1),
-            "created_at": _ts(f),
+            "created_at": _ts(f), **flags,
         })
     return {"models": models, "dir": str(MODEL_DIR)}
 
@@ -758,6 +815,64 @@ async def use_model(name: str, engine=Depends(get_engine), db=Depends(get_db)):
         raise HTTPException(status_code=400, detail=f"应用模型失败: {e}")
 
 
+class ComboApplyIn(BaseModel):
+    """应用 RL 组合因子为 factor_signal 动态策略的请求体。"""
+    weights: dict = {}          # {因子库内裸名: 权重}（如 {"adx_14": 0.3, "rsi_14": 0.7}）
+    buy_threshold: float = 0.0
+    sell_threshold: float = 0.0
+    mode: str = "trend"         # trend | reversal（与 factor_signal.mode 同口径）
+
+
+@router.post("/combo/apply")
+async def apply_rl_combo(body: ComboApplyIn, engine=Depends(get_engine),
+                         db=Depends(get_db)):
+    """把 RL 挖掘的组合因子**持久化**为 factor_signal 动态策略（factor_signal_rl）。
+
+    审计 B6：前端 applyRlCombo 此前走 /trading/strategies/params（内存热更新）——
+    RL combo_spec 配置重启即丢（_persist_applied_params 只对动态策略落库，而
+    factor_signal 是内置名、无 spec 行）。此处以**动态副本** factor_signal_rl 注册
+    （沿用 import-pine 的"内置名冲突加前缀"先例），combo_spec 随 spec 落库，
+    重启后仍可恢复，且与 /strategy-repo/params 的持久化口径一致。
+    """
+    from strategies.factor_signal import FactorSignalStrategy
+    from strategies import register_dynamic
+    weights = body.weights if isinstance(body.weights, dict) else {}
+    weights = {str(k): float(v) for k, v in weights.items()
+               if str(k).strip() and _isfinite_float(v)}
+    if not weights:
+        raise HTTPException(status_code=400, detail="weights 不能为空（未获得可用的组合因子）")
+    if body.mode not in ("trend", "reversal"):
+        raise HTTPException(status_code=400, detail="mode 须为 trend 或 reversal")
+
+    name = "factor_signal_rl"
+    params = {
+        "factor": "combo",
+        "mode": body.mode,
+        "buy_threshold": body.buy_threshold,
+        "sell_threshold": body.sell_threshold,
+        "combo_spec": json.dumps(weights, ensure_ascii=False),
+    }
+    spec = {
+        "name": name, "title": "RL 组合因子策略",
+        "description": f"RL 挖掘组合因子（{len(weights)} 个因子，IC 加权）",
+        "logic": "combo_spec 加权合成因子信号（factor_signal.factor=combo）",
+        "executor": "factor_signal",
+        "param_schema": FactorSignalStrategy.param_schema,
+        "params": params,
+        "risk_tips": ["组合因子由 RL 挖掘，建议定期复核其 IC 是否衰减"],
+        "created_by": "drl_train", "version": "v1.0",
+    }
+    if not register_dynamic(name, spec):
+        raise HTTPException(status_code=400, detail=f"策略 {name} 注册被拒（执行器或参数结构非法）")
+    try:
+        await _persist_strategy(db, name, spec, engine)
+    except Exception as e:  # noqa: BLE001
+        log.warning("[drl] combo 策略持久化失败: %s", e)
+    await engine.select_strategy(name)
+    return {"ok": True, "strategy": name, "weights": weights,
+            "applied_live": engine.strategy.name == name}
+
+
 @router.post("/models/{name}/evaluate")
 async def evaluate_model(name: str):
     """用确定性策略评估模型在演示数据上的表现。"""
@@ -853,7 +968,7 @@ async def _persist_strategy(db, strategy_name: str, spec: dict, engine) -> None:
 
 class OosEvalIn(BaseModel):
     """跨行情 OOS 独立评估参数：换币种 / 周期 / 时间段。"""
-    data_source: str = "demo"          # demo / exchange / csv
+    data_source: str = "exchange"          # demo / exchange / csv
     exchange: str = "binance"
     symbol: str = "BTC/USDT"
     timeframe: str = "1h"
@@ -914,12 +1029,22 @@ async def evaluate_oos(name: str, body: OosEvalIn):
             csv_resolved = resolve_data_path(body.csv_path)
             df = await asyncio.to_thread(load_csv, str(csv_resolved))
         else:
-            from datetime import datetime
-            since = None
-            if body.since:
-                since = datetime.fromisoformat(body.since.replace("Z", "+00:00"))
+            # 2026-10-19 修复（回测可信度默认翻 exchange 后暴露的既有 bug）：
+            # 此处曾给 load_klines_cached 传 `since=`，而该函数签名没有该参数
+            # ⇒ exchange 路径一直 400（此前默认 demo 从不走到这里）。
+            # 现改为：本地优先加载最近 limit 根，再按 since 做时间切片。
             df = await load_klines_cached(body.exchange, body.symbol,
-                                          body.timeframe, since=since, limit=body.limit)
+                                          body.timeframe, limit=body.limit)
+            if body.since:
+                from datetime import datetime, timezone
+                since = datetime.fromisoformat(body.since.replace("Z", "+00:00"))
+                if since.tzinfo is None:
+                    since = since.replace(tzinfo=timezone.utc)
+                try:
+                    df = df[df.index >= since]
+                except TypeError:
+                    # 索引无时区（异常数据）时不做切片，避免整条评估失败
+                    log.warning("[drl] OOS 评估 since 切片失败（索引无时区），按全量评估")
     except HTTPException:
         raise
     except Exception as e:  # noqa: BLE001

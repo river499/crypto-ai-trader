@@ -71,10 +71,15 @@ async def _load_source_df(body, *, symbol: str | None = None, csv_path: str | No
     from backtest.data_loader import generate_demo, load_klines_cached
 
     sym = symbol or body.symbol
-    path = csv_path if csv_path is not None else body.csv_path
+    # 2026-10-19 P1 修复：PortfolioRequest 只有 csv_paths（按标的的 dict），没有
+    # csv_path 字段 —— 原写法 `body.csv_path` 对组合回测恒 AttributeError → 500。
+    # 用 getattr 兜底；非 csv 数据源根本不读它。
+    path = csv_path if csv_path is not None else getattr(body, "csv_path", None)
     if body.data_source == "demo":
         return await asyncio.to_thread(generate_demo, timeframe=body.timeframe)
     if body.data_source == "csv":
+        if not path:
+            raise HTTPException(status_code=400, detail="CSV 数据源需要 csv_path")
         # CSV 解析（15MB 实测 ~420ms）与 demo 生成同属同步 pandas 计算，放后台线程
         return await asyncio.to_thread(_load_csv_guarded, path)
     if body.data_source == "exchange":
@@ -103,7 +108,9 @@ _MULTI_WINDOW_MAX_BARS = 100_000
 
 
 class BacktestRequest(BaseModel):
-    data_source: str = "demo"          # demo / csv / exchange
+    # 2026-10-19（用户决策：回测可信度）默认数据源改为 exchange——此前默认 demo
+    # 导致 UI 不主动选"交易所"就跑合成数据，历史表 64 条回测全部是 demo。
+    data_source: str = "exchange"    # exchange / csv / demo
     csv_path: str = ""
     exchange: str = "binance"
     symbol: str = "BTC/USDT"
@@ -133,6 +140,10 @@ class BacktestRequest(BaseModel):
     # 2026-10 全局做空+杠杆（回测 UI 入口；默认关闭=现货语义，与 BacktestConfig 同口径）
     leverage: float = Field(default=1.0, ge=1.0, le=100.0, allow_inf_nan=False)
     contract_short: bool = False             # True 时 position==0 的 sell 开空（负仓位）
+    # 2026-10 合约保证金口径（默认 cross/0.5% = 现货语义下不生效；模块 B 落地后
+    # 由 BacktestConfig 消费，见 _contract_kwargs 的并行开发容错）
+    margin_mode: str = Field(default="cross", pattern="^(cross|isolated)$")
+    maint_margin_rate: float = Field(default=0.005, ge=0, le=0.5, allow_inf_nan=False)
     windows: list[list[int]] = []           # F-03 多历史窗口对比 [[start,end],...]
     # 2026-10 费率档位（opt-in，默认空=legacy 0.001 不改变行为）：
     #   ""=沿用 fee_rate/maker/taker 显式值（旧行为）
@@ -142,7 +153,7 @@ class BacktestRequest(BaseModel):
 
 
 class GridScanIn(BaseModel):
-    data_source: str = "demo"
+    data_source: str = "exchange"     # 2026-10-19 默认改真实行情（同 BacktestRequest）
     csv_path: str = ""
     exchange: str = "binance"
     symbol: str = "BTC/USDT"
@@ -171,6 +182,9 @@ class GridScanIn(BaseModel):
     # 2026-10 全局做空+杠杆（默认关闭=现货语义）
     leverage: float = Field(default=1.0, ge=1.0, le=100.0, allow_inf_nan=False)
     contract_short: bool = False
+    # 2026-10 合约保证金口径（默认现货；透传口径与 BacktestRequest 一致）
+    margin_mode: str = Field(default="cross", pattern="^(cross|isolated)$")
+    maint_margin_rate: float = Field(default=0.005, ge=0, le=0.5, allow_inf_nan=False)
 
 
 class CostScanRequest(BacktestRequest):
@@ -186,7 +200,7 @@ class PortfolioRequest(BaseModel):
     （相关矩阵=1 属预期，用于验证组合口径）；exchange/csv 时按标的加载真实数据。
     weights: equal（等权）| vol_inv（波动率倒数）。
     """
-    data_source: str = "demo"          # demo / csv / exchange
+    data_source: str = "exchange"     # 2026-10-19 默认改真实行情（同 BacktestRequest）
     csv_paths: dict = {}               # {symbol: csv_path}（data_source=csv）
     exchange: str = "binance"
     symbols: list[str] = ["BTC/USDT", "ETH/USDT"]
@@ -211,6 +225,85 @@ class PortfolioRequest(BaseModel):
     # 2026-10 全局做空+杠杆（默认关闭=现货语义）
     leverage: float = Field(default=1.0, ge=1.0, le=100.0, allow_inf_nan=False)
     contract_short: bool = False
+    # 2026-10 合约保证金口径（默认现货；透传口径与 BacktestRequest 一致）
+    margin_mode: str = Field(default="cross", pattern="^(cross|isolated)$")
+    maint_margin_rate: float = Field(default=0.005, ge=0, le=0.5, allow_inf_nan=False)
+
+
+# 模块 B 写入 metrics 的合约指标（存在则原样带出，不新增/不改写既有键）
+_CONTRACT_METRIC_KEYS = ("liquidations", "funding_paid")
+
+
+def _supported_contract_kwargs(body, config_cls) -> dict:
+    """按目标配置类实际声明字段返回合约口径 kwargs（并行开发容错）。
+
+    模块 B 与模块 E 并行开发：`BacktestConfig` 可能尚未声明
+    margin_mode/maint_margin_rate。这里用 dataclass 字段做能力探测——未落地时
+    不传（避免 TypeError），落地后自动透传，E 侧无需再改一次。
+    """
+    import inspect
+    from dataclasses import fields, is_dataclass
+
+    out = {
+        "leverage": getattr(body, "leverage", 1.0),
+        "contract_short": getattr(body, "contract_short", False),
+        "funding_rate": getattr(body, "funding_rate", 0.0),
+    }
+    # supported=None ⇒ 全部可传（dataclass 之外的 **kwargs 测试替身）
+    supported: set[str] | None = None
+    if is_dataclass(config_cls):
+        supported = {f.name for f in fields(config_cls)}
+    else:
+        try:
+            params = inspect.signature(config_cls).parameters
+            if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                supported = set(params)
+        except (TypeError, ValueError):
+            supported = None
+    for key in ("margin_mode", "maint_margin_rate"):
+        value = getattr(body, key, None)
+        if value is not None and (supported is None or key in supported):
+            out[key] = value
+    return out
+
+
+def _contract_kwargs(body) -> dict:
+    """回测内核的合约口径 kwargs（leverage/做空/资金费/保证金）。
+
+    与 `_fee_kwargs` 配合使用：费率档位里的同名键（fee_profile="contract" 的
+    funding_rate 等）优先，这里先剔除，避免 `**a, **b` 重复关键字 TypeError。
+    """
+    from backtest.engine import BacktestConfig
+
+    out = _supported_contract_kwargs(body, BacktestConfig)
+    for key in _fee_kwargs(body):
+        out.pop(key, None)
+    return out
+
+
+def _portfolio_contract_kwargs(body) -> dict:
+    """组合回测口径（PortfolioConfig 是否声明保证金字段由模块 B 决定）。"""
+    from backtest.portfolio import PortfolioConfig
+
+    out = _supported_contract_kwargs(body, PortfolioConfig)
+    for key in _fee_kwargs(body):
+        out.pop(key, None)
+    return out
+
+
+def _carry_contract_metrics(result: dict) -> dict:
+    """把撮合内核放在 result 顶层的 liquidations/funding_paid 并入 metrics。
+
+    模块 B 的契约是 metrics 新增键；若其实现放在 result 顶层，这里兜底带上，
+    保证 `/run` 响应/进度/落库都能读到（已有 metrics 同名键优先，不覆盖）。
+    """
+    metrics = result.get("metrics")
+    if not isinstance(metrics, dict):
+        return result
+    for key in _CONTRACT_METRIC_KEYS:
+        if key not in metrics and key in result:
+            metrics[key] = result[key]
+    return result
 
 
 def _fee_kwargs(body) -> dict:
@@ -260,12 +353,10 @@ def _grid_run_one(df, body: GridScanIn, params: dict) -> dict | None:
                              limit_order_model=body.limit_order_model,
                              maker_fee_rate=body.maker_fee_rate,
                              taker_fee_rate=body.taker_fee_rate,
-                             funding_rate=body.funding_rate,
                              participation_rate=body.participation_rate,
                              intrabar_stops=body.intrabar_stops,
                              cleaning_mode=body.cleaning_mode,
-                             leverage=getattr(body, 'leverage', 1.0),
-                             contract_short=getattr(body, 'contract_short', False),
+                             **_contract_kwargs(body),
                              **_fee_kwargs(body))
         r = run_backtest_fast(df, cfg, bootstrap=False)  # P2-13 扫描只消费基础指标
         m = r["metrics"]
@@ -281,9 +372,9 @@ def _grid_run_one(df, body: GridScanIn, params: dict) -> dict | None:
 async def run_backtest_api(body: BacktestRequest, db: Database = Depends(get_db),
                            engine=Depends(get_engine)):
     """启动异步回测，立即返回任务 id。"""
-    # P2-3：回测类后台任务并发上限 2，超限 429（前端 toast 可读）
+    # P2-3：回测类后台任务并发上限（_BT_SEM=3），超限 429（前端 toast 可读）
     if not _BT_SEM.acquire(blocking=False):
-        raise HTTPException(status_code=429, detail="回测任务繁忙：最多 2 个并发回测，请稍后再试")
+        raise HTTPException(status_code=429, detail="回测任务繁忙：最多 3 个并发回测，请稍后再试")
     try:
         task_id = await _schedule_backtest(body, db, engine)
     except Exception:
@@ -327,6 +418,9 @@ def _make_progress_cb(task_id: int, n_total: int, symbol: str):
                 **_PROGRESS.get(task_id, {}),
                 "i": i, "n": n, "pct": item["pct"], "last_price": item["price"],
                 "kline_history": hist, "last_item": item,
+                # 2026-10-20 互联修复（审计 D）：前端读的是**顶层** last_trade，
+                # 此前只放在 last_item 里 ⇒ 回测实时成交表永久为空。两处都给，兼容旧前端。
+                "last_trade": item.get("last_trade"),
                 "running": True,
             }
         # 防内存膨胀：任务数超上限时清理过期已完成任务（每 200 根一次，
@@ -406,13 +500,11 @@ async def _schedule_backtest(body: BacktestRequest, db: Database, engine) -> int
                                      limit_order_model=body.limit_order_model,
                                      maker_fee_rate=body.maker_fee_rate,
                                      taker_fee_rate=body.taker_fee_rate,
-                                     funding_rate=body.funding_rate,
                                      participation_rate=body.participation_rate,
                                      intrabar_stops=body.intrabar_stops,
                                      cleaning_mode=body.cleaning_mode,
                                      # 2026-10 费率档位（opt-in）：fee_profile 覆盖默认费率
-                                     leverage=getattr(body, 'leverage', 1.0),
-                                     contract_short=getattr(body, 'contract_short', False),
+                                     **_contract_kwargs(body),
                                      **_fee_kwargs(body))
                 # 选择后端：显式 GPU，但 GPU 真正不可用时自动回退 numpy
                 from indicators.vectorized import gpu_available
@@ -426,6 +518,28 @@ async def _schedule_backtest(body: BacktestRequest, db: Database, engine) -> int
                     backend = "numpy"
                 cb = _make_progress_cb(task_id, len(df), body.symbol) if body.stream else None
                 result = run_backtest_fast(df, cfg, on_progress=cb, backend=backend)
+                # 2026-10 合约指标（liquidations/funding_paid）原样带出：模块 B 放在
+                # metrics 或 result 顶层都能被响应/进度/落库读到（不改旧键）
+                result = _carry_contract_metrics(result)
+
+                # 2026-10-19（回测可信度）：把**数据源与成本口径**写进结果指标
+                # ——历史表此前不落 data_source，64 条回测全部 demo 无从区分；
+                # 现在响应与落库（row.metrics_json）都带，前端据此打"数据源"徽标。
+                result["metrics"]["data_source"] = body.data_source
+                result["metrics"]["cost"] = {
+                    "fee_rate": body.fee_rate,
+                    "maker_fee_rate": body.maker_fee_rate,
+                    "taker_fee_rate": body.taker_fee_rate,
+                    "slippage": body.slippage,
+                    "funding_rate": body.funding_rate,
+                    "limit_order_model": body.limit_order_model,
+                    "participation_rate": body.participation_rate,
+                    "intrabar_stops": body.intrabar_stops,
+                    "leverage": getattr(body, "leverage", 1.0),
+                    "contract_short": getattr(body, "contract_short", False),
+                    "margin_mode": getattr(body, "margin_mode", "cross"),
+                    "maint_margin_rate": getattr(body, "maint_margin_rate", 0.005),
+                }
 
                 # 更新进度为完成
                 with _PROGRESS_LOCK:
@@ -535,6 +649,8 @@ async def list_results(limit: int = 20, db: Database = Depends(get_db)):
                         "status": m.get("status", "done"),
                         "total_return": m.get("total_return"), "sharpe": m.get("sharpe"),
                         "max_drawdown": m.get("max_drawdown"), "win_rate": m.get("win_rate"),
+                        # 2026-10-19：历史行带数据源（demo/csv/exchange），前端据此打徽标
+                        "data_source": m.get("data_source"),
                         "error": m.get("error"), "elapsed_sec": m.get("elapsed_sec")})
         return out
 
@@ -719,8 +835,7 @@ async def grid_scan(body: GridScanIn):
                                  start_cash=body.start_cash, fee_rate=body.fee_rate,
                                  slippage=body.slippage,
                                  limit_order_model=body.limit_order_model,
-                                 leverage=getattr(body, 'leverage', 1.0),
-                                 contract_short=getattr(body, 'contract_short', False),
+                                 **_contract_kwargs(body),
                                  **_fee_kwargs(body))
             rr = await asyncio.to_thread(run_backtest_fast, df, cfg)
             rets = equity_returns(rr.get("equity_curve") or [])
@@ -764,8 +879,7 @@ async def compare_strategies(body: BacktestRequest):
                                  start_cash=body.start_cash, fee_rate=body.fee_rate,
                                  slippage=body.slippage,
                                  limit_order_model=body.limit_order_model,
-                                 leverage=getattr(body, 'leverage', 1.0),
-                                 contract_short=getattr(body, 'contract_short', False),
+                                 **_contract_kwargs(body),
                                  **_fee_kwargs(body))
             r = run_backtest_fast(df, cfg, bootstrap=False)  # P2-13 对比扫描只消费基础指标
             m = r["metrics"]
@@ -876,11 +990,10 @@ async def portfolio_api(body: PortfolioRequest):
         vol_lookback=body.vol_lookback, start_cash=body.start_cash,
         timeframe=body.timeframe, fee_rate=body.fee_rate, slippage=body.slippage,
         maker_fee_rate=body.maker_fee_rate, taker_fee_rate=body.taker_fee_rate,
-        funding_rate=body.funding_rate, participation_rate=body.participation_rate,
+        participation_rate=body.participation_rate,
         intrabar_stops=body.intrabar_stops, cleaning_mode=body.cleaning_mode,
- leverage=getattr(body, 'leverage', 1.0),
- contract_short=getattr(body, 'contract_short', False),
- **_fee_kwargs(body))
+        **_portfolio_contract_kwargs(body),
+        **_fee_kwargs(body))
 
     if not _BT_SEM.acquire(blocking=False):
         raise HTTPException(status_code=429, detail="回测任务繁忙：最多 3 个并发回测，请稍后再试")
@@ -938,11 +1051,9 @@ async def run_multi_window_api(body: BacktestRequest, db: Database = Depends(get
                          start_cash=body.start_cash, fee_rate=body.fee_rate,
                          slippage=body.slippage,
                          limit_order_model=body.limit_order_model,
-                         funding_rate=body.funding_rate,
                          participation_rate=body.participation_rate,
                          cleaning_mode=body.cleaning_mode,
-                         leverage=getattr(body, 'leverage', 1.0),
-                         contract_short=getattr(body, 'contract_short', False),
+                         **_contract_kwargs(body),
                          **_fee_kwargs(body))
     # 多窗口 = 每个窗口一次完整撮合循环（纯 Python），放后台线程执行：
     # 曾直接在事件循环上跑，实测 windows=[[0,100000]] 冻结事件循环 669ms

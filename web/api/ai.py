@@ -28,9 +28,20 @@ _AI_SEM = threading.Semaphore(2)
 # 实测链路耗时：数据抓取 0.3~1.2s（隧道抖动时可到 10s+）、持仓上下文冷缓存会请求交易所
 # （隧道超时可到 20s+）、LLM 单次调用 5.7s（agnes-2.5-flash）。无护栏时最坏可累积到分钟级。
 _ANALYZE_SNAPSHOT_TIMEOUT = 6.0      # 快照抓取上限（超时降级/报错，不无限等待）
+# R3（F8）：**设计通道的总时长护栏**。此前完全没有上限 —— 客户端 httpx timeout(90s) × 重试
+# 与多轮回炉（密度/过拟合/无法判定各有重试额度）叠加，实测一次设计最坏 ≈6.1 分钟才 502，
+# 理论上界 3.67h；期间前端只能干等（fetch 无 AbortController），用户观感就是"点了按钮卡住"。
+# 给整条流程一个总上限，超时**明确报 504 + 可读原因**，而不是无限期悬挂。
+# 与 _ANALYZE_SNAPSHOT_TIMEOUT 同样设计成模块级常量：测试可 monkeypatch 成 0.1s。
+# 2026-10 放宽 300 → 900s（用户决策：保留推理型模型 deepseek-v4-flash 做重任务）。
+# 实测该模型单次真实提示词调用 45~50s、且推理会吃掉大半输出预算，走到"重试/回炉"
+# 路径时 300s 必被撞穿（表现为前端静默停止）。15 分钟是"能跑完多轮回炉"的上限，
+# 仍远小于理论最坏值，且超时照旧 504 + 可读原因。
+_DESIGN_TIMEOUT = 900.0              # 15 分钟（正常设计 30~90s；推理模型 + 多轮回炉在其内）
 _ANALYZE_FETCH_TIMEOUT = 8.0         # 指定品种/周期时的K线抓取上限
 _ANALYZE_CONTEXT_TIMEOUT = 2.5       # 持仓/近期交易上下文上限（超时降级为无持仓）
-_ANALYZE_LLM_TIMEOUT = 45.0          # 单次 LLM 解读上限
+# 2026-10 放宽 45 → 150s：同上，推理型模型单次解读实测 45~50s，45s 必然误杀。
+_ANALYZE_LLM_TIMEOUT = 150.0         # 单次 LLM 解读上限
 _ANALYZE_CACHE_TTL = 90.0            # 同一根K线内的解读结果复用时长（重复点击秒回）
 _ANALYZE_CACHE: dict[tuple, tuple[float, dict]] = {}   # key → (ts, result)
 _ANALYZE_CACHE_LOCK = threading.Lock()
@@ -77,6 +88,54 @@ def _ai_finish(task_id: int, result=None, error: str = "") -> None:
     prune_task_cache(_AI_TASKS, _AI_TASKS_LOCK)
 
 
+def _grid_candidates(center: dict, schema: Optional[dict] = None) -> tuple[list[dict], int, int]:
+    """以 `center` 为中心的 ±20% 局部候选（数值参数三档，布尔/字符串不变）。
+
+    R3：此前**不看 schema 的 min/max**，越界候选会被 `update_params` 悄悄钳制
+    （如 `volume_confirm` min=0.5 → 0.4 变 0.5、`rsi_ob` min=60 → 48.8 变 60）⇒
+    两个后果：① **报的 ≠ 测的**（`best["params"]` 是越界原值，回测实际用的是钳制值）；
+    ② 钳制后出现**重复候选**，同一组参数被回测多次（白烧算力）。
+
+    返回 (去重后的候选, 发生过钳制的候选数, 因重复被丢弃的候选数)。
+    """
+    schema = schema or {}
+    grids: list[tuple[str, list[tuple]]] = []
+    for k, v in center.items():
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            step = max(abs(v) * 0.2, 1e-9)
+            spec = schema.get(k) if isinstance(schema.get(k), dict) else {}
+            lo, hi = spec.get("min"), spec.get("max")
+            cands = []
+            for x in (v - step, v, v + step):
+                y = x
+                if lo is not None and y < lo:
+                    y = lo
+                if hi is not None and y > hi:
+                    y = hi
+                cands.append((y, y != x))
+            grids.append((k, cands))
+        else:
+            grids.append((k, [(v, False)]))
+
+    combos: list[tuple[dict, bool]] = [({}, False)]
+    for k, cands in grids:
+        combos = [(dict(c, **{k: x}), cl or was) for c, cl in combos for x, was in cands]
+
+    seen: set[tuple] = set()
+    uniq: list[dict] = []
+    clamped = dupes = 0
+    for c, was_clamped in combos:
+        key = tuple(sorted((kk, str(vv)) for kk, vv in c.items()))
+        if key in seen:
+            dupes += 1
+            continue
+        seen.add(key)
+        uniq.append(c)
+        if was_clamped:
+            clamped += 1
+    return uniq, clamped, dupes
+
+
 async def _run_nearby_grid_scan(engine, center: dict) -> Optional[dict]:
     """以 AI 建议参数为中心做 ±20% 局部网格扫描。
 
@@ -101,16 +160,15 @@ async def _run_nearby_grid_scan(engine, center: dict) -> Optional[dict]:
         df["timestamp"] = pd.to_datetime(df["ts"], unit="ms", utc=True)
         df = df.set_index("timestamp")[["open", "high", "low", "close", "volume"]].astype(float)
 
-        # 参数候选：数值参数 ±20%；布尔/字符串不变
-        keys, combos = list(center.keys()), [[]]
-        for k in keys:
-            v = center[k]
-            if isinstance(v, (int, float)) and not isinstance(v, bool):
-                step = max(abs(v) * 0.2, 1e-9)
-                cands = [v - step, v, v + step]
-            else:
-                cands = [v]
-            combos = [c + [x] for c in combos for x in cands]
+        # 参数候选：数值 ±20%，**按 schema 的 min/max 钳制并去重**（修复"报的≠测的"与重复回测）
+        try:
+            from strategies import get_strategy as _get_strategy
+            _sch = _get_strategy(engine.strategy.name).param_schema
+        except Exception:                     # noqa: BLE001
+            _sch = {}
+        combos, clamped, dupes = _grid_candidates(center, _sch)
+        if clamped or dupes:
+            log.info("[grid-scan] 候选按 schema 钳制 %d 个、因重复丢弃 %d 个", clamped, dupes)
 
         def _bt_one(params: dict) -> dict:
             cfg = BacktestConfig(symbol=engine.symbol, timeframe=engine.timeframe,
@@ -131,7 +189,7 @@ async def _run_nearby_grid_scan(engine, center: dict) -> Optional[dict]:
             async with _scan_sem:
                 return await asyncio.to_thread(_bt_one, params)
 
-        raw = await asyncio.gather(*[_run_one(dict(zip(keys, combo))) for combo in combos],
+        raw = await asyncio.gather(*[_run_one(c) for c in combos],
                                    return_exceptions=True)
         results = [r for r in raw if isinstance(r, dict)]
 
@@ -139,7 +197,8 @@ async def _run_nearby_grid_scan(engine, center: dict) -> Optional[dict]:
                                       - x["max_drawdown"] * 5))
         best = results[0] if results else None
         log.info("[grid-scan] 以 AI 建议为中心扫描完成: %d 组", len(results))
-        return {"ok": True, "scanned": len(results), "results": results[:5], "best": best}
+        return {"ok": True, "scanned": len(results), "results": results[:5], "best": best,
+                "clamped": clamped, "deduped": dupes}
     finally:
         _BT_SEM.release()
 
@@ -149,22 +208,22 @@ class AISettingsIn(BaseModel):
     base_url: str = ""
     api_key: str = ""
     model: str = ""
-    # 温度/token 已由代码层按功能预设（client.AI_FEATURE_PARAMS），不再让用户手调。
-    # 保留字段以兼容旧前端，但已不使用。
+    # 温度/token 已不再支持：参数一律交给供应商/模型默认值（2026-10 去除预设参数限制）。
 
 
 @router.get("/settings")
 async def get_ai_settings(db: Database = Depends(get_db)):
     key = await db.kv_get_secret("ai_api_key") or ""
-    from ai.client import AI_FEATURE_PARAMS
+    from ai.client import AI_FEATURES
     return {
         "provider": await db.kv_get("ai_provider") or "openai",
         "base_url": await db.kv_get("ai_base_url") or "",
         "model": await db.kv_get("ai_model") or "",
         "api_key_masked": mask(key),
         "has_api_key": bool(key),
-        # 温度/token 由代码层按功能预设，返回供前端展示说明
-        "feature_params": AI_FEATURE_PARAMS,
+        # 2026-10：temperature/max_tokens 预设已去除（参数交给供应商默认值），
+        # 这里只返回**功能清单 + 中文标签**，供「按功能路由」渲染。
+        "features": AI_FEATURES,
     }
 
 
@@ -182,7 +241,7 @@ async def save_ai_settings(body: AISettingsIn, db: Database = Depends(get_db), e
             await db.kv_set("ai_api_key", "", is_secret=True)  # 清空密钥
     # invalidate_cache 是同步方法，不能 await
     engine.ai_client.invalidate_cache()
-    return {"ok": True, "message": "AI 配置已保存（密钥已加密存储，温度/token 已按功能自动预设）"}
+    return {"ok": True, "message": "AI 配置已保存（密钥已加密存储；温度/token 由供应商默认值决定）"}
 
 
 class AITestIn(BaseModel):
@@ -264,9 +323,9 @@ class AICompareIn(BaseModel):
 
 
 def _ai_features() -> list[str]:
-    """可路由的 AI 功能清单（AI_FEATURE_PARAMS 为准）。"""
-    from ai.client import AI_FEATURE_PARAMS
-    return list(AI_FEATURE_PARAMS)
+    """可路由的 AI 功能清单（ai.client.AI_FEATURES 为准）。"""
+    from ai.client import AI_FEATURES
+    return list(AI_FEATURES)
 
 
 async def _profiles_payload(db: Database, engine) -> dict:
@@ -444,10 +503,15 @@ async def compare_ai_profiles(body: AICompareIn, engine=Depends(get_engine)):
 
 
 def _analyze_cache_key(snap: dict) -> tuple:
-    """缓存键：品种 + 周期 + 最后一根K线的开盘时间（K线未变则解读依据相同）。"""
+    """缓存键：品种 + 周期 + 最后一根K线的开盘时间（K线未变则解读依据相同）。
+
+    2026-10：纳入大周期关键位的时间戳 —— 大周期 K 线独立于当前周期跳动，
+    若漏掉它，当前周期同一根K线内大周期收了新根也会命中旧缓存（解读不含新大周期位）。
+    """
     candles = snap.get("candles") or []
     last_open = int(candles[-1][0]) if candles else 0
-    return (str(snap.get("symbol")), str(snap.get("timeframe")), last_open)
+    htf_ts = int((snap.get("htf") or {}).get("last_ts") or 0)
+    return (str(snap.get("symbol")), str(snap.get("timeframe")), last_open, htf_ts)
 
 
 def _cache_get(key: tuple) -> Optional[dict]:
@@ -472,6 +536,18 @@ def _cache_put(key: tuple, result: dict) -> None:
         if len(_ANALYZE_CACHE) > 32:      # 简单容量控制：丢最旧的
             oldest = min(_ANALYZE_CACHE, key=lambda k: _ANALYZE_CACHE[k][0])
             _ANALYZE_CACHE.pop(oldest, None)
+
+
+def _mark_degraded(perf: Optional[dict], flags: list) -> None:
+    """把降级标记并入 `_perf.degraded`（去重保序）——降级路径必须可观测。"""
+    if not isinstance(perf, dict):
+        return
+    cur = perf.get("degraded")
+    cur = list(cur) if isinstance(cur, list) else []
+    for f in flags:
+        if f not in cur:
+            cur.append(f)
+    perf["degraded"] = cur
 
 
 # 周期 → 秒（用于判定"快照是否陈旧"）
@@ -516,6 +592,20 @@ async def _with_timeout(coro, timeout: float, what: str):
         raise
 
 
+async def _attach_htf_sr(engine, snap: dict) -> None:
+    """给快照附加**大一级周期**的支撑/阻力（2026-10：AI 行情分析看大周期关键位）。
+
+    实现已下沉到 `ai.market_sr.attach_htf_sr`（自审核 P2-1/P2-2/P2-3）：
+    - 手动 /ai/analyze 与引擎自动定时分析**共用**同一实现；
+    - 结果按 (symbol, 周期, 大周期) 做 TTL 缓存，重复点击不再每次发网络；
+    - 优先 Binance .vision，失败回退到引擎实际交易所；
+    - 失败/数据不足静默降级，不阻断分析；已是最大周期跳过。
+    这里保留薄封装，便于既有测试与调用方（analyze_now）不变。
+    """
+    from ai.market_sr import attach_htf_sr
+    await attach_htf_sr(engine, snap, timeout=_ANALYZE_FETCH_TIMEOUT)
+
+
 @router.post("/analyze")
 async def analyze_now(payload: dict = {}, engine=Depends(get_engine)):
     """AI 行情解读：可选指定品种/周期，默认引擎当前品种/周期。
@@ -551,14 +641,21 @@ async def analyze_now(payload: dict = {}, engine=Depends(get_engine)):
                 engine._fetch_vision_ohlcv(limit=150, symbol=use_symbol, timeframe=use_tf),
                 _ANALYZE_FETCH_TIMEOUT, "行情抓取")
         except (asyncio.TimeoutError, Exception) as e:  # noqa: BLE001
-            ohlcv = None
-            log.warning("[ai] 指定品种 %s/%s 拉取失败(%s)，回退引擎当前快照",
-                        use_symbol, use_tf, type(e).__name__)
-        if ohlcv:
-            from indicators.technical import compute_latest
-            ohlcv = [list(c) for c in ohlcv]
-            snap = {"symbol": use_symbol, "timeframe": use_tf, "candles": ohlcv,
-                    "closes": [c[4] for c in ohlcv], "indicators": compute_latest(ohlcv)}
+            # 2026-10-19 P1 修复：指定品种拉取失败**不得静默回退**到引擎当前品种——
+            # 那样用户请求 BTC 却拿到 ETH 的解读，标的与结论不符（误导下单）。
+            # 明确报错，让调用方知道"这次没解读成"。
+            raise HTTPException(
+                status_code=502,
+                detail=f"指定品种 {use_symbol}/{use_tf} 行情拉取失败（{type(e).__name__}）："
+                       "为避免用其它品种的行情给出解读，本次已取消；请检查行情源/网络后重试")
+        if not ohlcv:
+            raise HTTPException(
+                status_code=502,
+                detail=f"指定品种 {use_symbol}/{use_tf} 无行情数据：请确认品种/周期有效后重试")
+        from indicators.technical import compute_latest
+        ohlcv = [list(c) for c in ohlcv]
+        snap = {"symbol": use_symbol, "timeframe": use_tf, "candles": ohlcv,
+                "closes": [c[4] for c in ohlcv], "indicators": compute_latest(ohlcv)}
 
     # 数据新鲜度（供 UI/排查：解读依据的最后一根K线开盘时间与滞后秒数）
     candles = snap.get("candles") or []
@@ -572,25 +669,64 @@ async def analyze_now(payload: dict = {}, engine=Depends(get_engine)):
         data_time = int(candles[-1][0]) if candles else 0
         data_age_sec = round(max(0.0, _time.time() - data_time / 1000.0), 1) if data_time else None
 
+    # 2026-10：附加大一级周期关键位（当前周期 sr 已在快照 indicators 里；
+    # 大周期独立另拉，失败降级不阻断分析；htf 时间戳进缓存键防陈旧命中）
+    await _attach_htf_sr(engine, snap)
+
+    # ---- 阶段四可观测：大周期关键位时间戳/数据源 + 当前周期数据源粗口径 ----
+    # 数据源口径（诚实但粗略）：
+    #   "engine" = 引擎快照（hub WebSocket，或其内部 .vision/ccxt 兜底）；
+    #   "vision" = 本端点直接经 Binance .vision 拉取（指定品种/周期 或 陈旧刷新）。
+    if (symbol or timeframe) and (symbol != engine.symbol or timeframe != engine.timeframe):
+        snap_source = "vision"
+    elif refreshed:
+        snap_source = "vision(refresh)"
+    else:
+        snap_source = "engine"
+    htf_info = None
+    _htf = snap.get("htf") or {}
+    if _htf and _htf.get("last_ts"):
+        _htf_age = round(max(0.0, _time.time() - int(_htf["last_ts"]) / 1000.0), 1)
+        htf_info = {"timeframe": _htf.get("timeframe"), "bars": _htf.get("bars"),
+                    "last_ts": int(_htf["last_ts"]), "age_sec": _htf_age,
+                    "source": _htf.get("source") or "unknown"}
+    # 当前已是最大周期（无更高一级）时，缺少 htf 属正常，不算降级
+    try:
+        from backtest.data_loader import higher_timeframe as _hf
+        _htf_expected = _hf(str(snap.get("timeframe") or "")) != str(snap.get("timeframe") or "")
+    except Exception:  # noqa: BLE001
+        _htf_expected = True
+    degraded = []
+    if refreshed:
+        degraded.append("stale_refreshed")
+    if not htf_info and _htf_expected:
+        degraded.append("htf_unavailable")
+
     key = _analyze_cache_key(snap)
     cached = _cache_get(key)
     if cached:
         cached.setdefault("_perf", {}).update(
             {"elapsed_ms": round((_time.perf_counter() - t0) * 1000.0, 1),
              "snapshot_ms": round(snapshot_ms, 1), "data_time": data_time,
-             "data_age_sec": data_age_sec, "refreshed": refreshed})
+             "data_age_sec": data_age_sec, "refreshed": refreshed,
+             "data_source": snap_source, "htf": htf_info})
+        _mark_degraded(cached.get("_perf"), degraded)
         log.info("[ai] 解读命中缓存（%s %s）", key[0], key[1])
         return {"ok": True, "result": cached}
 
     # 上下文（持仓/近期交易）：短超时 + 失败降级，绝不因交易所抖动拖死解读
     t_ctx = _time.perf_counter()
+    ctx_ok = True
     try:
         pos, recent = await _with_timeout(engine._analysis_context(snap),
                                           _ANALYZE_CONTEXT_TIMEOUT, "持仓上下文")
     except (asyncio.TimeoutError, Exception) as e:  # noqa: BLE001
         log.warning("[ai] 持仓上下文不可用(%s)，按无持仓解读", type(e).__name__)
         pos, recent = 0.0, []
+        ctx_ok = False
     context_ms = (_time.perf_counter() - t_ctx) * 1000.0
+    if not ctx_ok:
+        degraded.append("context_unavailable")
 
     try:
         t_llm = _time.perf_counter()
@@ -599,12 +735,18 @@ async def analyze_now(payload: dict = {}, engine=Depends(get_engine)):
                 engine.analyst.analyze(snap, position=pos, recent_trades=recent),
                 timeout=_ANALYZE_LLM_TIMEOUT)
         except asyncio.TimeoutError:
+            # 阶段四降级说明：本次无 AI 结论返回（504 契约不变），但程序数学结论
+            # _math 与耗时 _perf 仍可通过单独调用 math_analysis 得到，此处明示降级路径
             raise HTTPException(
                 status_code=504,
-                detail=f"AI 解读超时（>{_ANALYZE_LLM_TIMEOUT:.0f}s）：模型服务响应过慢，可稍后重试或更换模型")
+                detail=f"AI 解读超时（>{_ANALYZE_LLM_TIMEOUT:.0f}s）：模型服务响应过慢，"
+                       "本次未产生 AI 结论（可稍后重试或更换模型；程序数学结论仍可作降级参考）")
         llm_ms = (_time.perf_counter() - t_llm) * 1000.0
         # 附加程序化数学结论：趋势判定 + 支撑/阻力 + 入场建议 + 期望/胜率（不依赖 AI 猜测）
-        result["_math"] = _math_analysis(snap)
+        math_out = _math_analysis(snap)
+        if not math_out:
+            degraded.append("math_unavailable")
+        result["_math"] = math_out
         result["_perf"] = {
             "elapsed_ms": round((_time.perf_counter() - t0) * 1000.0, 1),
             "snapshot_ms": round(snapshot_ms, 1),
@@ -612,6 +754,9 @@ async def analyze_now(payload: dict = {}, engine=Depends(get_engine)):
             "llm_ms": round(llm_ms, 1),
             "data_time": data_time,
             "data_age_sec": data_age_sec,
+            "data_source": snap_source,
+            "htf": htf_info,
+            "degraded": list(degraded),
             "refreshed": refreshed,
             "cached": False,
         }
@@ -637,17 +782,72 @@ async def design_strategy(payload: dict = {}, engine=Depends(get_engine)):
     timeframe = (payload or {}).get("timeframe") or ""
     strategy_type = (payload or {}).get("strategy_type") or ""
     custom_requirement = (payload or {}).get("custom_requirement") or ""
+    # R3：自定义要求会在 prompt 里被截断到 `_CUSTOM_REQ_MAX`（见 ai/prompts.py）。
+    # 这里如实告知调用方，别让用户以为"我写的全都生效了"。
+    _req_truncated = False
+    if isinstance(custom_requirement, str):
+        from ai.prompts import _CUSTOM_REQ_MAX
+        if len(custom_requirement.strip()) > _CUSTOM_REQ_MAX:
+            _req_truncated = True
+            log.warning("[ai] 自定义设计要求过长（%d 字 > %d），提示词将只取前 %d 字",
+                        len(custom_requirement.strip()), _CUSTOM_REQ_MAX, _CUSTOM_REQ_MAX)
+    # R3：未识别的 `strategy_type` 此前被**静默**当作"AI 自选/price_action" ——
+    # 用户拼错一个字（`breakoutt`）或只是大小写不同（`TREND`）就会换一个设计方向，
+    # 而界面上没有任何提示（实测两者都会走到 price_action）。现在：空串与 `custom`
+    # （文档里的"自定义"＝AI 自选执行器）照旧放行，其余未识别取值 400 并给出合法清单。
+    if strategy_type:
+        from ai.strategy_designer import DESIGN_STRATEGY_TYPES
+        if strategy_type.strip().lower() not in DESIGN_STRATEGY_TYPES:
+            _valid = sorted(DESIGN_STRATEGY_TYPES - {"custom"})
+            raise HTTPException(status_code=400, detail=(
+                f"未识别的 strategy_type={strategy_type!r}；合法取值：{_valid}，"
+                f"或 custom（由 AI 自选执行器）、留空（同 custom）"))
+        strategy_type = strategy_type.strip().lower()
+    # R3（F9）：设计通道此前**不受 `_AI_SEM` 约束** —— 点 5 次按钮就是 5 路并发的真实 AI 调用
+    # （设计一次会烧掉整轮 prompt + 多轮回炉），既烧额度也压垮本机模型连接。
+    # 与 auto_optimize / iterate_strategy 用同一份额度：满了直接 429，而不是继续排队发请求。
+    if not _AI_SEM.acquire(blocking=False):
+        raise HTTPException(status_code=429,
+                            detail="AI 任务繁忙：最多 2 个并发任务，请稍后再试")
     try:
-        spec = await engine.design_strategy(
-            symbol=symbol, timeframe=timeframe,
-            strategy_type=strategy_type, custom_requirement=custom_requirement)
-        return {"ok": True, "strategy": spec}
-    except AINotConfigured as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except AICallError as e:
-        raise HTTPException(status_code=502, detail=str(e))
-    except RuntimeError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        try:
+            # R3（F8）：整条设计流程套总时长护栏（见 _DESIGN_TIMEOUT 注释）
+            spec = await _with_timeout(
+                engine.design_strategy(
+                    symbol=symbol, timeframe=timeframe,
+                    strategy_type=strategy_type, custom_requirement=custom_requirement),
+                _DESIGN_TIMEOUT, "AI 设计策略")
+        except asyncio.TimeoutError:
+            raise HTTPException(
+                status_code=504,
+                detail=f"AI 设计超时（>{_DESIGN_TIMEOUT:.0f}s）：模型响应过慢或网络异常；"
+                       "可重试、简化设计要求，或检查 AI 配置")
+        except AINotConfigured as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except AICallError as e:
+            raise HTTPException(status_code=502, detail=str(e))
+        except RuntimeError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+    finally:
+        _AI_SEM.release()
+    # R3（F11 修复）：`ok` 必须反映**是否真的注册成功**。
+    # 此前无条件 `ok: True` —— 密度门拦下、**未注册**时也报成功，前端虽靠
+    # `blocked_*` 自己纠偏（且它压根不读 ok），但任何其它消费方（脚本 / curl /
+    # 测试）都会把"未注册、不可应用"当成设计成功。
+    from strategies import get_dynamic
+    name = spec.get("name") or ""
+    registered = bool(name) and get_dynamic(name) is not None
+    detail = ""
+    if not registered:
+        sd = spec.get("signal_density") or {}
+        detail = (f"未注册：近 {sd.get('candles')} 根K线仅成交 {sd.get('trades')} 笔，"
+                  f"低于门槛 {sd.get('min_trades')} 笔"
+                  if spec.get("blocked_by_signal_density")
+                  else "未注册：未通过注册前检查")
+    # R3：如实告知"自定义要求被截断"（提示词里只取了前 `_CUSTOM_REQ_MAX` 字），
+    # 免得用户以为"我写的全都生效了"（字段是**新增**的，老前端忽略即可）。
+    return {"ok": registered, "registered": registered, "detail": detail,
+            "strategy": spec, "custom_requirement_truncated": _req_truncated}
 
 
 # ============ AI 后台任务公共基础设施 ============
@@ -717,15 +917,37 @@ async def auto_optimize(payload: dict = {}, engine=Depends(get_engine)):
                 engine.strategy, perf, snap, focus, backtests, apply=False)
             if result is None:
                 raise RuntimeError("AI 优化失败（未配置 AI 或调用出错）")
+            if result.get("skipped"):
+                # R3（第 48 批）：来源护栏命中 —— 如实结束任务，别让界面显示"优化完成"
+                raise RuntimeError(
+                    "该策略的参数由**用户导入/手工调优**（如从 TradingView 导入的 Pine），"
+                    "AI 不自动改写；如需 AI 改进，请用「迭代」——它会产出**新版本**并过验证门，"
+                    "不会覆盖你这一份")
             if result.get("params") and engine._loop is not None:
-                fut = asyncio.run_coroutine_threadsafe(
-                    engine.apply_strategy_params(engine.strategy.name, result["params"]),
-                    engine._loop)
-                fut.result(timeout=10.0)
+                # R3（P0-2 修复）：**必须走带门的热更新** `validate_and_apply_ai_params`。
+                # 此前这里（以及下面的网格回写）直接调 `apply_strategy_params` ——
+                # 实测 `_validate_param_update` 调用 **0 次**，而那道门里同时写着
+                # "回测验证不通过不应用"与"草稿（未证明）策略拦截"
+                # （engine/trading_engine.py:1602 / :1613）⇒ 绕过它等于把 AI 原始参数、
+                # 甚至连 `blocked_by_overfit` 的草稿策略参数都直接写进实盘。
+                try:
+                    fut = asyncio.run_coroutine_threadsafe(
+                        engine.validate_and_apply_ai_params(engine.strategy.name,
+                                                            result["params"]),
+                        engine._loop)
+                    gate_ok, gate_info = fut.result(timeout=30.0)
+                except TimeoutError:
+                    gate_ok, gate_info = False, {"reason": "验证超时（主循环繁忙），未应用",
+                                                 "applied": False}
+                    log.warning("[ai] AI 参数验证门超时，未应用")
+                result["apply_gate"] = gate_info
+                if not gate_ok:
+                    log.warning("[ai] AI 参数未通过验证门，未应用: %s", gate_info.get("reason"))
             else:
                 log.warning("[ai] 无主循环引用，参数未应用（仅记录）: %s", result.get("params"))
             _ai_progress(task_id, "validate", "校验输出并热更新", 75,
-                         "参数已过量化规则校验")
+                         "参数已验证并热更新" if result.get("apply_gate", {}).get("applied")
+                         else f"参数未应用：{(result.get('apply_gate') or {}).get('reason', '未获得参数')}")
             result["market_features"] = {
                 "sr": snap.get("indicators", {}).get("sr"),
                 "pa": snap.get("indicators", {}).get("pa"),
@@ -738,13 +960,27 @@ async def auto_optimize(payload: dict = {}, engine=Depends(get_engine)):
                 if grid_result and grid_result.get("best"):
                     best = grid_result["best"]["params"]
                     if best and engine._loop is not None:
-                        fut = asyncio.run_coroutine_threadsafe(
-                            engine.apply_strategy_params(engine.strategy.name, best),
-                            engine._loop)
-                        fut.result(timeout=10.0)
-                        log.info("[grid-scan] 应用最优参数: %s", best)
+                        # R3（P0-2 修复）：网格最优参数同样**必须过验证门**再写盘。
+                        # 它是"同一段快照上的样本内 argmax"，此前直接覆盖实盘参数——
+                        # 等于用样本内最优覆盖掉 AI 的建议，且没有任何样本外/稳健性检查。
+                        try:
+                            fut = asyncio.run_coroutine_threadsafe(
+                                engine.validate_and_apply_ai_params(engine.strategy.name, best),
+                                engine._loop)
+                            grid_ok, grid_info = fut.result(timeout=30.0)
+                        except TimeoutError:
+                            grid_ok, grid_info = False, {"reason": "验证超时，未应用",
+                                                         "applied": False}
+                        if not grid_ok:
+                            log.warning("[grid-scan] 最优参数未通过验证门，未应用: %s",
+                                        grid_info.get("reason"))
+                        else:
+                            log.info("[grid-scan] 应用最优参数: %s", best)
+                    else:
+                        grid_ok, grid_info = False, {"reason": "无参数或无主循环引用"}
                     result["grid_scan"] = {"scanned": grid_result.get("scanned"),
-                                           "best": best, "applied": bool(best)}
+                                           "best": best, "applied": bool(grid_ok),
+                                           "gate": grid_info}
             _ai_finish(task_id, result=result)
         except Exception as e:  # noqa: BLE001
             log.exception("[ai] 自动优化失败")
@@ -804,8 +1040,9 @@ async def iterate_strategy(payload: dict = {}, engine=Depends(get_engine)):
             try:
                 from indicators.technical import compute_latest
                 snap["indicators"] = compute_latest([list(c) for c in guard_candles])
-            except Exception:  # noqa: BLE001
-                log.warning("[ai] 替换守卫K线后重算指标失败（沿用快照指标）: %s", exc_info=True)
+            except Exception as e:  # noqa: BLE001
+                log.warning("[ai] 替换守卫K线后重算指标失败（沿用快照指标）: %s",
+                            type(e).__name__, exc_info=True)
             try:
                 perf = _run_on_loop(engine, lambda: engine._recent_performance())
             except TimeoutError:
@@ -859,8 +1096,9 @@ async def iterate_strategy(payload: dict = {}, engine=Depends(get_engine)):
                     alt_tf = tf
                 if alt_candles and len(alt_candles) >= 200:
                     validation_df_alt = _to_validation_df(alt_candles)
-            except Exception:  # noqa: BLE001
-                log.warning("[ai] 构造验证窗口失败（降级为不验证）: %s", exc_info=True)
+            except Exception as e:  # noqa: BLE001
+                log.warning("[ai] 构造验证窗口失败（降级为不验证）: %s",
+                            type(e).__name__, exc_info=True)
             result = await engine.iteration.iterate(
                 target, perf, snap, backtests, previous,
                 validation_df=validation_df,
@@ -898,16 +1136,30 @@ async def list_ai_strategies(db: Database = Depends(get_db)):
         rows = (await s.execute(select(AiStrategy).order_by(AiStrategy.id.desc()).limit(50))).scalars().all()
         out = []
         for r in rows:
-            spec = json.loads(r.spec_json or "{}")
-            # 老记录可能存的是图上零标记的代码，也可能压根没存：resolve_pine 一次
-            # 完成「补标记 / 按执行器模板生成 / 给出不给代码的原因」，
-            # 前端据此显示买卖点代码或原因，而不是一个空白面板
-            code, note = resolve_pine(spec)
-            spec["pine_code"] = code
-            if note:
-                spec["pine_note"] = note
-            out.append({"id": r.id, "name": r.name,
-                        "created_at": r.created_at.isoformat(), "spec": spec})
+            name = getattr(r, "name", "?")
+            try:
+                spec = json.loads(r.spec_json or "{}")
+                if not isinstance(spec, dict):
+                    raise ValueError(f"spec 不是 JSON 对象（{type(spec).__name__}）")
+                # 老记录可能存的是图上零标记的代码，也可能压根没存：resolve_pine 一次
+                # 完成「补标记 / 按执行器模板生成 / 给出不给代码的原因」，
+                # 前端据此显示买卖点代码或原因，而不是一个空白面板
+                code, note = resolve_pine(spec)
+                spec["pine_code"] = code
+                if note:
+                    spec["pine_note"] = note
+                created = r.created_at.isoformat() if getattr(r, "created_at", None) else ""
+            except Exception as e:  # noqa: BLE001
+                # R3-16（本轮修复）：此前这里是**裸 json.loads**，一条 spec_json 损坏
+                # 就让整个 AI 策略页 500（实测 JSONDecodeError）。
+                # 现在把这条记录**带标记列出**：用户能看到它、也知道原因，
+                # 而不是整页打不开（也不是让它凭空消失）。
+                log.warning("[ai] AI 策略记录 %s（id=%s）无法解析，已标记为损坏: %s",
+                            name, getattr(r, "id", "?"), e)
+                spec = {"broken": True, "broken_reason": f"{type(e).__name__}: {e}"}
+                created = ""
+            out.append({"id": r.id, "name": name,
+                        "created_at": created, "spec": spec})
         return out
 
 

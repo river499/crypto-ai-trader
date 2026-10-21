@@ -11,11 +11,11 @@ from config.settings import detect_legacy_param_keys
 
 router = APIRouter(prefix="/api/evolve", tags=["evolve"])
 _MODEL_NAME_RE = re.compile(r"[A-Za-z0-9_.-]+$")
-# 非注册表键：操作位 + 交易所费率（费率入库见 round22c）
+# 非注册表键：操作位 + 交易所费率（round22c 费率入库：web/API 可改、持久化生效）
 _NON_REGISTRY_KEYS = {
     # 降池保护确认位（操作位，非配置项）：主动保存带 true 放行收缩标的池
     "confirm_shrink",
-    # 2026-10 交易所费率配置（回测默认值；OKX 用户费率实测）
+    # 交易所费率配置（回测默认值；OKX 用户费率；apply_config 负责校验/落库）
     "exchange_spot_maker_fee", "exchange_spot_taker_fee",
     "exchange_contract_maker_fee", "exchange_contract_taker_fee",
     "exchange_contract_funding_rate",
@@ -404,6 +404,10 @@ async def deploy_factor(symbol: str = Query(..., description="交易对，如 BT
         "fitness": float(evolve._factor_miner_status.get("fitness") or 0.0),
         "selected_factors": list(weights.keys()),
         "round_no": int(evolve._factor_miner_status.get("episode", 0)),
+        # 2026-10（自审核 M1）：手动重部署必须携带样本外净收益，否则注册层的
+        # evolve draft 规则（created_by=evolve_engine 且无 oos_ret ⇒ 草稿）会把
+        # 手动重部署的 evolve_combo 一律判为草稿、再叠加 preflight 阻断实盘启动。
+        "oos_ret": None,
     }
     _report = None
     _companion_ok = False
@@ -415,6 +419,8 @@ async def deploy_factor(symbol: str = Query(..., description="交易对，如 BT
                 meta["fitness"] = float(_rep.get("fitness") or meta["fitness"])
                 meta["selected_factors"] = _rep.get("selected_factors") or meta["selected_factors"]
                 meta["round_no"] = int(_rep.get("round_no") or meta["round_no"])
+                if _rep.get("oos_ret") is not None:
+                    meta["oos_ret"] = float(_rep["oos_ret"])
                 _report = _rep["oos_report"]
                 _companion_ok = True
         except Exception:  # noqa: BLE001 伴随文件损坏时静默走回退
@@ -427,6 +433,8 @@ async def deploy_factor(symbol: str = Query(..., description="交易对，如 BT
         _report = _prev_em.get("oos_report")
         if _prev_em.get("fitness") is not None:
             meta["fitness"] = float(_prev_em["fitness"])
+        if _prev_em.get("oos_ret") is not None:
+            meta["oos_ret"] = float(_prev_em["oos_ret"])
     async with evolve._train_lock:
         result = await evolve._deploy_factor_strategy(symbol, weights, _report, meta)
     return {"ok": True, **result}

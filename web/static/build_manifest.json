@@ -1,20 +1,16 @@
 {
  "file": "web\\static\\index.html",
- "size_bytes": 613373,
- "sha256": "d871c776c21629658bfcadec8d0bf91059aaeaf624ecef5119a0a09879ffdfae",
- "mtime_utc": "2026-10-12T06:11:06Z",
+ "size_bytes": 737333,
+ "sha256": "6c985328bb810be6ca132e48c2114f5ee07ba9c9aa477dffe217f1ba87e26f54",
+ "mtime_utc": "2026-10-21T06:00:46Z",
  "scripts": 5,
  "style_blocks": 1,
  "checks": {
   "js_ok": true,
   "css_balanced": true,
-  "static_ref_warnings": 3
+  "static_ref_warnings": 0
  },
  "errors": [],
- "warnings": [
-  "静态引用 # i-lock 未在文档中找到 id（可能是模板条件渲染，仅警告）",
-  "静态引用 # i-lock 未在文档中找到 id（可能是模板条件渲染，仅警告）",
-  "静态引用 # i-warn 未在文档中找到 id（可能是模板条件渲染，仅警告）"
- ],
- "built_at": "2026-10-12T06:13:46Z"
+ "warnings": [],
+ "built_at": "2026-10-21T06:50:24Z"
 }

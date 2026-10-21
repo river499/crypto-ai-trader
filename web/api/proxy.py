@@ -174,8 +174,12 @@ async def scan_proxy_nodes(body: ProxyNodesIn) -> dict:
     info_entries = [n for n in nodes if is_info_placeholder(n)]
     nodes = [n for n in nodes if not is_info_placeholder(n)]
     _has_client = bool(find_hysteria_bin())
+    # R4-F（子代理扫描 → 主代理复证）：probe_node 是同步 socket 探测（0.4s 超时），
+    # 直接在 async 端点里跑会让 N 个节点 ×0.4s 占死事件循环（行情/交易/其它请求全冻结）。
+    # 同文件 set_proxy / download 已有 asyncio.to_thread 先例，此处补上。
     for n in nodes:
-        n["reachable"], n["delay_ms"] = probe_node(n.get("url", ""))
+        n["reachable"], n["delay_ms"] = await asyncio.to_thread(
+            probe_node, n.get("url", ""))
         # supported=False 表示"不能直接当 http/socks5 用"，但 hysteria2 可由内置客户端拉起
         n["client_supported"] = bool(
             str(n.get("type", "")).lower() in ("hysteria2", "hysteria") and _has_client)
