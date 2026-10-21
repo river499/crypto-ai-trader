@@ -297,5 +297,8 @@ class PaperAccount:
         return sum(lq * lp for lq, lp in lots) / total_qty
 
     def positions_value(self, last_prices: dict[str, float]) -> float:
-        return sum(p["qty"] * last_prices.get(s, self.avg_price(s))
+        # 2026-10-21（B-14 follow-up）：取价缺失时兜底成本必须用 avg_entry
+        #（空头看 short_lots）——avg_price 只读多头 lots，空头会退化成 0，
+        # 于是"缺价时用成本估值"变成了按 0 估值（市值恒 0、权益凭空减少）。
+        return sum(p["qty"] * (last_prices.get(s) or self.avg_entry(s))
                    for s, p in self.positions.items())

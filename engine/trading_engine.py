@@ -480,6 +480,12 @@ class TradingEngine:
             if mode not in ("live", "simulated"):
                 await self._restore_strategy_position_context(why="启动恢复(paper)")
 
+            # 2026-10-21（B-14 follow-up）：把**带符号账本**注入持仓展示层——
+            # 此前实盘 summary 只从现货钱包 total 推持仓，做空时 base=0 ⇒ 空头整体消失，
+            # 且 avg_price/unrealized_pnl 恒 0。注入后由 PortfolioManager 补齐并算真实成本。
+            self.portfolio.symbols = list(self.symbols)
+            self.portfolio.position_source = self._position_snapshot
+
             self.hub = MarketDataHub(self.exchange_id, list(self.symbols), [self.timeframe], self.bus,
                                      ma_fast_period=self._ma_fast_period, ma_slow_period=self._ma_slow_period)
             self.running = True

@@ -62,7 +62,10 @@ class PortfolioManager:
             for sym, p in self.paper_account.positions.items():
                 # M1：成本基准为 FIFO 剩余 lots 的加权平均成本（展示口径），
                 # 与回测引擎 lots 逐笔记账一致，不再用单点 avg_price
-                cost = self.paper_account.avg_price(sym)
+                # 2026-10-21（B-14 follow-up）：avg_price 只读多头 lots，空头成本恒 0
+                # ⇒ unrealized_pnl=(price-0)*qty 符号量级全错（实测 0.1 BTC 空头
+                # +500 被显示成 -4500）。avg_entry 对空头读 short_lots。
+                cost = self.paper_account.avg_entry(sym)
                 price = self._last_prices.get(sym, cost)
                 positions.append({
                     "symbol": sym, "qty": round(p["qty"], 8), "avg_price": round(cost, 6),
@@ -97,6 +100,36 @@ class PortfolioManager:
                         "unrealized_pnl": 0.0,
                         "free": round(free.get(asset, 0.0), 8), "used": round(used.get(asset, 0.0), 8),
                     })
+            # 2026-10-21（B-14 follow-up）：实盘此前只从**现货钱包 total** 推持仓，
+            # 做空时 base total=0 ⇒ 空头整体消失；且 avg_price/unrealized_pnl 恒 0。
+            # 引擎注入 position_source（带符号账本）后：补齐空头行 + 算真实成本/浮盈。
+            src = getattr(self, "position_source", None)
+            if src is not None:
+                for sym in list(getattr(self, "symbols", None) or []):
+                    try:
+                        qty_s, entry_s = src(sym)
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if abs(qty_s) <= 1e-12:
+                        continue
+                    px = self._last_prices.get(sym) or (await self._safe_ticker(sym)) or entry_s
+                    row = next((x for x in positions if x["symbol"] == sym), None)
+                    pnl = round((px - entry_s) * qty_s, 4) if entry_s > 0 else 0.0
+                    if row is not None:
+                        row.update({"qty": round(qty_s, 8), "avg_price": round(entry_s, 6),
+                                    "last_price": round(px or 0.0, 6),
+                                    "value": round(qty_s * (px or 0.0), 4),
+                                    "unrealized_pnl": pnl,
+                                    "side": "short" if qty_s < 0 else "long"})
+                    else:
+                        positions.append({
+                            "symbol": sym, "qty": round(qty_s, 8),
+                            "avg_price": round(entry_s, 6),
+                            "last_price": round(px or 0.0, 6),
+                            "value": round(qty_s * (px or 0.0), 4),
+                            "unrealized_pnl": pnl,
+                            "side": "short" if qty_s < 0 else "long"})
+                positions_value = sum(x["value"] for x in positions)
                 equity = cash + positions_value
             else:
                 equity = self._last_prices.get("__equity__", 0.0)
