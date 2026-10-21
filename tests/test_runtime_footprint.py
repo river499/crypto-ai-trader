@@ -102,10 +102,15 @@ def test_freeze_gc_moves_objects_to_permanent_generation():
     断言与运行顺序、进程状态无关。
     """
     import gc
+    # 2026-10-21 治理修（第二版）：跨文件状态污染才是真凶——前序测试可能已 free/unfreeze
+    # 过 GC，导致 freeze 计数在两次调用之间变化。**从已知状态开始**跑，彻底隔离。
+    gc.enable()
+    gc.collect()
+    gc.unfreeze()
+    assert gc.get_freeze_count() == 0, "unfreeze 后冻结数应归零（若不为 0，说明解释器状态异常）"
     payload = [[i] for i in range(2000)]      # 保证有可跟踪（容器）对象
-    before = gc.get_freeze_count()
     frozen = freeze_gc()
-    assert frozen >= before, "冻结数只会累加，不会回退"
-    assert gc.get_freeze_count() == frozen, "返回值应与 GC 实际冻结数一致"
-    assert frozen > 0, "存在可跟踪对象时，freeze 后永久代数必须 > 0"
+    assert gc.get_freeze_count() == frozen, (
+        f"返回值应与 GC 实际冻结数一致：frozen={frozen} actual={gc.get_freeze_count()}")
+    assert frozen > 0, f"存在可跟踪对象时，freeze 后永久代数必须 > 0（实测 {frozen}）"
     assert len(payload) == 2000               # 防止被优化掉
