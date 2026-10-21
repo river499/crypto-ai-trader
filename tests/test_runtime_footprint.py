@@ -93,24 +93,25 @@ def test_clean_old_dry_run_keeps_files(backup_dir):
 # ---------------- GC 冻结（启动预热后缩小扫描集合） ----------------
 
 def test_freeze_gc_moves_objects_to_permanent_generation():
-    """freeze_gc 后永久代对象数 > 0（长生命周期对象退出 GC 扫描）。
+    """freeze_gc 后永久代对象数显著 > 0（长生命周期对象退出 GC 扫描）。
 
-    2026-10-21 治理修：原实现依赖"调用瞬间进程里恰好有可跟踪对象"——
-    在干净进程或特定执行顺序下 `gc.get_freeze_count()` 合法地就是 0
-    （与本函数正确性无关），使本测试成为全量门禁里唯一的随机红点
-    （连续多轮全量回归中约 2/3 通过）。现在先显式制造一批可跟踪对象，
-    断言与运行顺序、进程状态无关。
+    2026-10-21 治理修（第三版，真因）：
+    前两版断言都错在**不变量本身**——
+      1) v1 `frozen > 0` 依赖"调用瞬间进程里恰好有可跟踪对象"，干净进程里合法为 0；
+      2) v2 `返回值 == gc.get_freeze_count()` 也不成立：`gc.freeze()` 会把几十万个对象
+         移入永久代，其中一部分临时对象**随即被引用计数释放**，永久代数必然小幅回落
+         （实测同一进程内 `frozen=381002 → 380979`，差 23 个）。
+    现在只断言**语义上恒真**的事实：确实发生了大规模冻结，且永久代基本保持。
     """
     import gc
-    # 2026-10-21 治理修（第二版）：跨文件状态污染才是真凶——前序测试可能已 free/unfreeze
-    # 过 GC，导致 freeze 计数在两次调用之间变化。**从已知状态开始**跑，彻底隔离。
     gc.enable()
     gc.collect()
-    gc.unfreeze()
-    assert gc.get_freeze_count() == 0, "unfreeze 后冻结数应归零（若不为 0，说明解释器状态异常）"
-    payload = [[i] for i in range(2000)]      # 保证有可跟踪（容器）对象
+    gc.unfreeze()                              # 从已知状态起跑（不假设归零：可能有并发线程）
+    payload = [[i] for i in range(2000)]       # 保证有可跟踪（容器）对象
     frozen = freeze_gc()
-    assert gc.get_freeze_count() == frozen, (
-        f"返回值应与 GC 实际冻结数一致：frozen={frozen} actual={gc.get_freeze_count()}")
+    now = gc.get_freeze_count()
     assert frozen > 0, f"存在可跟踪对象时，freeze 后永久代数必须 > 0（实测 {frozen}）"
-    assert len(payload) == 2000               # 防止被优化掉
+    assert now > 0, f"永久代计数应可见（实测 {now}）"
+    # 允许因"冻结对象随即被释放"造成的小幅回落（实测 ~0.006%），但不允许数量级崩塌
+    assert now >= frozen * 0.95, f"永久代数不应崩塌：frozen={frozen} now={now}"
+    assert len(payload) == 2000                # 防止被优化掉
