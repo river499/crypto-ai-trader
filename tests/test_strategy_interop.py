@@ -270,11 +270,14 @@ def test_params_endpoint_hot_applies_when_current():
     eng = _Engine2(current="interop_api2")
     try:
         c = _make_client(eng, _DB2(_Row2("{}")))
+        # 21 而非任取的 33：dual_ma 现在有语义约束"快线周期必须小于慢线周期"，
+        # slow_period 缺省为 30，故 33 会被判违规并纠正（本用例只验"热更新管道通"，
+        # 不验越界/违约行为——那两条另见 tests/test_ai_design_param_sanity.py）。
         r = c.post("/api/strategy-repo/params", json={
-            "name": "interop_api2", "params": {"fast_period": 33}})
+            "name": "interop_api2", "params": {"fast_period": 21}})
         assert r.json()["applied_live"] is True
         assert eng.applied and eng.applied[0][0] == "interop_api2"
-        assert eng.applied[0][1]["fast_period"] == 33
+        assert eng.applied[0][1]["fast_period"] == 21
     finally:
         remove_dynamic("interop_api2")
 

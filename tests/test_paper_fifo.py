@@ -224,15 +224,19 @@ class TestLiveFIFO:
         assert abs(om._live_lots["BTC/USDT"][0][0] - 0.5) < 1e-12
         assert om._live_lots["BTC/USDT"][0][1] == 200.0
 
-    def test_sell_beyond_tracked_lots_returns_none(self):
-        """卖出量超过 FIFO 队列覆盖时返回 None（走 entry_price 兜底）。"""
+    def test_sell_beyond_tracked_lots_opens_short_with_covered_cost(self):
+        """2026-10-20 语义变更（审计 B#14）：超出多头部分**按开空记账**。
+
+        旧契约是"超出覆盖就返回 None 走 entry_price 兜底"，但它同时把超出部分
+        丢掉了 ⇒ 空头持仓在账本里不存在。新契约：已覆盖部分返回**真实成本**，
+        超出部分进入空头 FIFO 队列（日后回补才能算 PnL）。
+        """
         om = self._make_om()
         om._apply_fifo("BTC/USDT", "buy", 1.0, 100.0)
         cost = om._apply_fifo("BTC/USDT", "sell", 2.0, 150.0)
-        # 队列只覆盖 1，超出部分无成本参考 → None
-        assert cost is None
-        # m3: 队列已全量消费（含超卖部分）→ key 清理
-        assert "BTC/USDT" not in om._live_lots
+        assert cost == pytest.approx(100.0), "已覆盖部分应返回真实成本"
+        assert "BTC/USDT" not in om._live_lots, "多头队列应清空"
+        assert om._position_book("BTC/USDT")[0] == pytest.approx(-1.0), "超出部分应记为空头"
 
     def test_sell_with_empty_lots_returns_none(self):
         """无队列记录时卖出一律返回 None。"""

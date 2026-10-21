@@ -338,3 +338,64 @@ def test_status_market_stale_absent_without_hub_or_threshold():
         assert "market_stale" not in st2, "阈值显式关闭（0）时不应有断流判定字段"
     finally:
         settings.max_stale_seconds = original
+
+
+# ----- 慎重包 #8：多标的断链（此前只查主标的） -----
+
+@pytest.mark.asyncio
+async def test_check_market_stale_multisymbol_detects_secondary():
+    """多标的下，副标的行情断流同样触发告警（此前只看 self.symbol）。
+
+    场景：ETH 新鲜、BTC 无数据（inf）→ 断流命中 BTC，事件带 stale_symbols。
+    """
+    from engine.trading_engine import TradingEngine
+    from tests.test_reconcile import FakeDB, CollectingBus
+
+    db = FakeDB()
+    bus = CollectingBus()
+    eng = TradingEngine(db, bus)
+    eng.trading_mode = "simulated"
+    eng.symbol = "BTC/USDT"
+    eng.timeframe = "1h"
+    eng.symbols = ["BTC/USDT", "ETH/USDT"]
+    hub = MarketDataHub("binance", ["BTC/USDT", "ETH/USDT"], ["1h"], bus)
+    eng.hub = hub
+    eng._stale_alerted = False
+    # ETH 喂新K线（新鲜），BTC 无数据 → age=inf
+    hub.apply_ohlcv("ETH/USDT", "1h",
+                    [[int(time.time() * 1000), 100.0, 101.0, 99.0, 100.5, 1000.0]])
+    original = settings.max_stale_seconds
+    settings.max_stale_seconds = 1
+    try:
+        await eng._check_market_stale()
+        sys_events = [e for e in bus.events
+                      if e.type == EventType.SYSTEM
+                      and e.payload.get("kind") == "market_stale"]
+        assert len(sys_events) == 1, "副标的断流也必须触发告警"
+        payload = sys_events[0].payload
+        assert "BTC/USDT" in (payload.get("stale_symbols") or []), "stale_symbols 应含 BTC"
+        assert "ETH/USDT" not in (payload.get("stale_symbols") or []), "ETH 新鲜不应误报"
+    finally:
+        settings.max_stale_seconds = original
+
+
+def test_status_market_stale_multisymbol_exposes_symbols():
+    """status() 暴露 market_stale_symbols（多标的下前端能看出谁断流）。"""
+    from engine.trading_engine import TradingEngine
+    from tests.test_reconcile import FakeDB
+
+    eng = TradingEngine(FakeDB(), CollectingBus())
+    eng.symbol = "BTC/USDT"
+    eng.timeframe = "1h"
+    eng.symbols = ["BTC/USDT", "ETH/USDT"]
+    eng.hub = MarketDataHub("binance", ["BTC/USDT", "ETH/USDT"], ["1h"], CollectingBus())
+    original = settings.max_stale_seconds
+    settings.max_stale_seconds = 60
+    try:
+        st = eng.status()
+        assert st.get("market_stale") is True
+        assert "market_stale_symbols" in st
+        assert "BTC/USDT" in st["market_stale_symbols"]
+        assert "ETH/USDT" in st["market_stale_symbols"]
+    finally:
+        settings.max_stale_seconds = original

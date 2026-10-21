@@ -522,13 +522,18 @@ def test_evaluate_endpoint_old_model_200(api_app, model_cleanup):
 
 
 def test_evaluate_oos_endpoint_old_model_200(api_app, model_cleanup):
-    """旧模型：evaluate_oos 同样缺省兼容（state_window=1、无因子列）。"""
+    """旧模型：evaluate_oos 同样缺省兼容（state_window=1、无因子列）。
+
+    显式传 data_source=demo 保持离线确定性（2026-10-19 起默认数据源已翻为
+    exchange，本测试关注的是旧模型兼容路径，不依赖真实行情）。
+    """
     from drl.agent import ACAgent
     agent = ACAgent(15, 5, seed=1)
     data = agent.to_dict()
     data.pop("state_window", None)
     _write_test_model("old_compat_test", data)
-    r = api_app.post("/api/drl/models/old_compat_test/evaluate_oos", json={})
+    r = api_app.post("/api/drl/models/old_compat_test/evaluate_oos",
+                     json={"data_source": "demo"})
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["ok"] is True

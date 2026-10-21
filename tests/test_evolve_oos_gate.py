@@ -85,13 +85,18 @@ def test_gate_falls_back_to_position_ratio_without_trades():
 
 
 @pytest.mark.parametrize("report,expected", [
-    ({"enabled": True, "valid": True}, True),
+    # 2026-10（策略可信度硬门）：级联发布门 = 共享 IC 判定 ∧ 方向证据存在 ∧ 净收益>0。
+    # 仅凭 `valid:true`（无 rank_ic）或 IC 合格但净收益缺失/非正 ⇒ 不再放行。
+    ({"enabled": True, "valid": True, "rank_ic": 0.05, "oos_ret": 0.05}, True),
+    ({"enabled": True, "valid": True}, False),                    # 老报告无方向证据
+    ({"enabled": True, "valid": True, "rank_ic": 0.05}, False),   # IC 合格但无净收益证据
+    ({"enabled": True, "valid": True, "rank_ic": 0.05, "oos_ret": -0.231207}, False),
     ({"enabled": False}, False),
     ({"enabled": True, "valid": False, "reason": "ICIR 不足"}, False),
     (None, False),
 ])
 def test_factor_cascade_gate_matches_api_criteria(report, expected):
-    """因子级联发布的判据与 /api/drl/mine-factor 注册前一致（enabled 且 valid）。"""
+    """因子级联发布的判据（enabled ∧ 方向证据 ∧ IC 合格 ∧ 净收益>0）。"""
     assert _oos_gate_passed(report)[0] is expected
 
 

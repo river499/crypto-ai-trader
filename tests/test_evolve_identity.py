@@ -72,14 +72,20 @@ def engine(tmp_path, monkeypatch):
     return eng, holder
 
 
-def _factor_result(oos_valid=True, fitness=0.6):
+def _factor_result(oos_valid=True, fitness=0.6, oos_ret=0.05):
+    """带方向证据（rank_ic）与样本外净收益（oos_ret）的报告 —— 2026-10 部署门要求。
+
+    oos_ret>0 才走"安检通过"路径；未带/非正 ⇒ 被 `_oos_gate_passed` 净收益硬门拦下。
+    """
     return {
         "agent": _agent(),
         "history": [{"best_fitness": fitness}],
         "composite": None,
         "weights": {},
         "selected_factors": ["rsi(close,14)"],
-        "report": {"enabled": True, "valid": oos_valid, "reason": ""},
+        "report": {"enabled": True, "valid": oos_valid, "reason": "",
+                   "rank_ic": 0.05},
+        "oos_ret": oos_ret,
     }
 
 

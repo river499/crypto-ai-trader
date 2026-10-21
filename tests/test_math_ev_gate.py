@@ -73,8 +73,9 @@ async def test_execute_signal_blocks_buy_when_ev_negative(monkeypatch):
         return True, ""
     monkeypatch.setattr(eng.risk, "check", _risk_ok)
 
-    async def _snap():
+    async def _snap(symbol=None, timeframe=None):
         # 非空快照（engine 的 `if _snap else {}` 对空 dict 视为无快照）
+        # 2026-10-19：签名需接受 symbol/timeframe（P1-2 起按信号标的取快照）
         return {"symbol": "ETH/USDT", "closes": [2700.0, 2701.0, 2690.0],
                 "candles": [[1, 2, 3, 4, 5]] * 3, "indicators": {}}
     monkeypatch.setattr(eng, "_current_snapshot", _snap)
@@ -101,7 +102,10 @@ async def test_execute_signal_blocks_buy_when_ev_negative(monkeypatch):
 
 
 def test_math_ev_cache_reuses_within_same_candle():
-    """同一根 K 线（相同时间戳）：缓存命中，compute 只调一次。"""
+    """同一根 K 线（相同时间戳）：缓存命中，compute 只调一次。
+
+    K 线格式为生产格式 [ts, open, high, low, close, volume]（ts 在 index0）。
+    """
     from ai.math_gate import math_ev_cached
     calls = {"n": 0}
 
@@ -110,7 +114,7 @@ def test_math_ev_cache_reuses_within_same_candle():
         return {"expected_value_pct": -0.0016}
 
     cache = {}
-    snap = {"candles": [[1, 2, 3, 4, 5, 1000]]}
+    snap = {"candles": [[1000, 2, 3, 4, 5, 777]]}
     ev1, hit1 = math_ev_cached(snap, compute, cache)
     ev2, hit2 = math_ev_cached(snap, compute, cache)
     assert (ev1, hit1) == (-0.0016, False)
@@ -119,7 +123,11 @@ def test_math_ev_cache_reuses_within_same_candle():
 
 
 def test_math_ev_cache_invalidates_on_new_candle():
-    """新 K 线（时间戳变化）→ 重新计算，缓存更新。"""
+    """新 K 线（时间戳变化，哪怕 volume 相同）→ 重新计算，缓存更新。
+
+    回归（审计 H4）：缓存键原为 candles[-1][5]（volume）——volume 相同但时间戳不同
+    的两根 K 线会错误命中缓存，数学期望门基于陈旧 EV 决策。
+    """
     from ai.math_gate import math_ev_cached
     calls = {"n": 0}
 
@@ -128,8 +136,9 @@ def test_math_ev_cache_invalidates_on_new_candle():
         return {"expected_value_pct": -0.0016 * calls["n"]}
 
     cache = {}
-    math_ev_cached({"candles": [[1, 2, 3, 4, 5, 1000]]}, compute, cache)
-    ev2, hit2 = math_ev_cached({"candles": [[1, 2, 3, 4, 5, 1001]]}, compute, cache)
+    math_ev_cached({"candles": [[1000, 2, 3, 4, 5, 777]]}, compute, cache)
+    # 新开市时间戳 2000，volume 保持 777 不变 → 必须重新计算
+    ev2, hit2 = math_ev_cached({"candles": [[2000, 2, 3, 4, 5, 777]]}, compute, cache)
     assert hit2 is False
     assert calls["n"] == 2
 

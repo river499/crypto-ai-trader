@@ -188,7 +188,12 @@ class _StubAgent:
         return {"stub": True}
 
 
-def _factor_result(weights=None, valid=True):
+def _factor_result(weights=None, valid=True, oos_ret=0.05):
+    """默认走"安检通过"路径的桩结果。
+
+    2026-10 净收益硬门：`oos_ret` 必须为正才会被 `_oos_gate_passed` 放行
+    （缺失 ⇒ 哨兵 ⇒ 未测得 ⇒ 拒绝；这正是本轮要锁的行为，见 test_evolve_deploy_gate.py）。
+    """
     _w = weights if weights is not None else {"vol_ratio": 0.5}
     return {
         "agent": _StubAgent(),
@@ -198,6 +203,7 @@ def _factor_result(weights=None, valid=True):
         "composite": None,   # 跳过级联 npy 保存，聚焦部署断言
         "report": {"enabled": True, "valid": valid, "rank_ic": 0.04,
                    "icir": 1.2, "reason": ""},
+        "oos_ret": oos_ret,
         "meta": {},
     }
 
@@ -662,7 +668,7 @@ async def test_ok_round_logs_real_oos_ret(tmp_path, monkeypatch):
         return df
     monkeypatch.setattr(eng, "_fetch_latest_data", _stub_fetch)
     result = _factor_result()          # 走"安检通过 → status=ok"路径
-    result["oos_ret"] = -0.1556
+    result["oos_ret"] = 0.1556         # 2026-10 净收益硬门：>0 才走 ok 路径
     monkeypatch.setattr(ev, "train_factor_miner",
                         lambda df_, mat=None, cfg=None, on_progress=None: result)
     monkeypatch.setattr(eng.zoo, "save_agent",
@@ -681,7 +687,7 @@ async def test_ok_round_logs_real_oos_ret(tmp_path, monkeypatch):
         await asyncio.sleep(0)
         rows = [r for r in added if hasattr(r, "oos_ret")]
         assert rows, "本轮必须落库一条 EvolveRound"
-        assert rows[-1].oos_ret == -0.1556, (
+        assert rows[-1].oos_ret == 0.1556, (
             f"oos_ret 必须是训练实测值，实际 {rows[-1].oos_ret}")
         assert rows[-1].status == "ok"
         _symbol = eng._factor_miner_status["symbol"]

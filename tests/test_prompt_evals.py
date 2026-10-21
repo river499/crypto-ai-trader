@@ -121,22 +121,26 @@ def test_backtests_block_capped_at_5():
 
 
 def test_fewshot_examples_cover_features():
-    from ai.client import _FEWSHOT_EXAMPLES, AI_FEATURE_PARAMS
-    assert set(_FEWSHOT_EXAMPLES) == set(AI_FEATURE_PARAMS), "few-shot 应覆盖全部功能"
+    from ai.client import _FEWSHOT_EXAMPLES, AI_FEATURES
+    assert set(_FEWSHOT_EXAMPLES) == set(AI_FEATURES), "few-shot 应覆盖全部功能"
 
 
-def test_agnes_max_token_cap_not_shrunk():
-    """agnes 系列必须有模型上限映射，且不低于设计/迭代的 max_tokens 预设。
+def test_ai_feature_param_presets_stay_removed():
+    """回归守卫：**按功能的 temperature/max_tokens 预设不得复活**（2026-10 用户决策）。
 
-    实测（2026-09-19）：agnes-2.5-flash max_tokens=16000 返回 HTTP 200，
-    但此前缺映射回退默认 8000，导致 strategy_design/strategy_iterate 预设的
-    12000 被无谓 clamp 到 8000，长 Pine 代码可能截断。本测试固守防回退。
+    背景：预设值会与模型特性打架，且掩盖真实病因 —— 实测推理型模型（deepseek-v4-flash）
+    在 4096 预算下把全部预算烧在 reasoning 上、正文为空；而 strategy_design 预设 12000
+    又被 `_max_token_cap_for_model` clamp 到 8000（"限制"既没保护作用、又让人误判）。
+    现在参数一律交给供应商/模型默认值，代码只保留两处必要注入：
+      · response_format（JSON 模式，结构化输出必需）
+      · reasoning_effort（仅在该档案被判定"只想不答"后逐级降低）
     """
-    from ai.client import AI_FEATURE_PARAMS, _max_token_cap_for_model
+    import ai.client as c
 
-    cap = _max_token_cap_for_model("agnes-2.5-flash")
-    assert cap == 16000, f"agnes cap 应为 16000（实测支持），实际 {cap}"
-    # 设计/迭代预设必须 ≤ cap，否则每次调用都被防御性 clamp（功能降级）
-    for feat in ("strategy_design", "strategy_iterate"):
-        preset = AI_FEATURE_PARAMS[feat]["max_tokens"]
-        assert preset <= cap, f"{feat} max_tokens={preset} 超过 agnes cap={cap}"
+    assert not hasattr(c, "AI_FEATURE_PARAMS"), "按功能参数预设表已删除，不得复活"
+    assert not hasattr(c, "_max_token_cap_for_model"), "模型 max_tokens 上限映射已删除，不得复活"
+    assert not hasattr(c, "_is_reasoning_model"), "按模型名判推理已删除（改为按实测行为降级）"
+    assert set(c.AI_FEATURES) == {
+        "market_analysis", "param_optimize", "strategy_design", "strategy_iterate",
+        "trade_review", "factor_mine", "pine_review",
+    }, "功能清单必须仍覆盖全部 7 个功能（路由与默认 model_map 依赖它）"

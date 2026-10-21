@@ -157,21 +157,28 @@ async def test_cache_key_isolated_per_symbol_timeframe():
 
 @pytest.mark.asyncio
 async def test_stale_snapshot_is_refreshed_before_analysis():
-    """快照滞后超过 ~2.5 根K线时必须先刷新，避免"解读滞后于行情"。"""
+    """快照滞后超过 ~2.5 根K线时必须先刷新，避免"解读滞后于行情"。
+
+    2026-10：analyze 现另拉一次**大一级周期**关键位（_attach_htf_sr，本假引擎
+    timeframe=1h → 2h），抓取计数需按周期区分 —— 刷新是 (本周期,150) 一次，
+    大周期是 (2h,200) 一次，两者独立计数。
+    """
     old = _snap(last_open_ms=int((time.time() - 6 * 3600) * 1000))     # 落后 6 小时
     fresh = _snap(last_open_ms=int(time.time() * 1000))
     eng = _FakeEngine(_FakeAnalyst(), snap=old)
     eng.snap = old
-    calls = {"n": 0}
+    calls = {"n": 0, "tfs": []}
 
     async def _fetch(limit=150, symbol=None, timeframe=None):
         calls["n"] += 1
+        calls["tfs"].append((timeframe, limit))
         return fresh["candles"]
 
     eng._fetch_vision_ohlcv = _fetch
     r = await ai_api.analyze_now({}, engine=eng)
     perf = r["result"]["_perf"]
-    assert calls["n"] == 1 and perf["refreshed"] is True
+    assert calls["tfs"].count(("1h", 150)) == 1, "必须有一次本周期刷新"
+    assert perf["refreshed"] is True
     # 刷新后数据年龄应降到"一根K线以内"（_snap 构造的最后一根开盘时间即 last_open_ms）
     assert perf["data_age_sec"] < 2 * 3600
 
@@ -179,12 +186,14 @@ async def test_stale_snapshot_is_refreshed_before_analysis():
 @pytest.mark.asyncio
 async def test_fresh_snapshot_not_refreshed():
     eng = _FakeEngine(_FakeAnalyst(), snap=_snap(last_open_ms=int(time.time() * 1000)))
-    calls = {"n": 0}
+    calls = {"n": 0, "tfs": []}
 
     async def _fetch(limit=150, symbol=None, timeframe=None):
         calls["n"] += 1
+        calls["tfs"].append((timeframe, limit))
         return eng.snap["candles"]
 
     eng._fetch_vision_ohlcv = _fetch
     r = await ai_api.analyze_now({}, engine=eng)
-    assert calls["n"] == 0 and r["result"]["_perf"]["refreshed"] is False
+    assert ("1h", 150) not in calls["tfs"], "新鲜快照不得触发本周期刷新"
+    assert r["result"]["_perf"]["refreshed"] is False

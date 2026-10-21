@@ -40,4 +40,31 @@ for name, closes in [("上升趋势", up_closes), ("下降趋势", down_closes),
 # 断言：上升趋势应判 long，下降趋势应判 short
 assert compute_direction(make_candles(up_closes))["direction"] == "long", "上升趋势应判 long"
 assert compute_direction(make_candles(down_closes))["direction"] == "short", "下降趋势应判 short"
+
+
+# ---- 审计 H3 回归：S2 收盘重心权重方向（最新收盘必须权重最大）----
+# 旧实现 weights=[decay^i]（首大尾小）直接乘时间序 near_c，最新收盘拿到最小权重，
+# "近端权重线性递减"意图恰好相反。修复为倒序对齐后，近端单边上扬（近 6 根 100→105）
+# 场景下 near_w 必须**高于**未加权均值（贴近最新收盘），且高于远半均值。
+def _s2_near_far_weights():
+    """复刻 direction_engine.S2 的加权逻辑（不依赖 candles 全流程）。"""
+    from ai.direction_engine import _WEIGHT_DECAY
+    half = 6
+    weights = np.array([_WEIGHT_DECAY ** i for i in range(half)])[::-1]  # 与修复后同序
+    return weights
+
+
+def test_s2_weights_favor_newest():
+    weights = _s2_near_far_weights()
+    # 时间序近 6 根：100→105 严格上涨，最新收盘 105
+    near_c = np.arange(100.0, 106.0)
+    wsum = weights.sum() + 1e-12
+    near_w = float((near_c * weights).sum() / wsum)
+    assert weights[0] < weights[-1], "最新收盘应拿到最大权重（时间序首元素最旧）"
+    assert near_w > near_c.mean(), "近端上涨时加权均值应高于未加权均值（贴近最新收盘）"
+    # 若无权重偏斜（均匀），near_w == 均值；有偏斜时必须 > 均值（最新收盘最重）
+    print(f"\n[H3] weights[0]={weights[0]:.3f} weights[-1]={weights[-1]:.3f} "
+          f"near_w={near_w:.3f} plain_mean={near_c.mean():.3f}")
+
+
 print("\nDIRECTION ENGINE OK")

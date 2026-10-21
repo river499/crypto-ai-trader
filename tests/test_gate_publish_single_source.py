@@ -54,12 +54,25 @@ def test_gate_and_engine_verdicts_agree(neg, gates):
     """同一输入 ⇒ `factor_quality_gate` 的发布判据 与 `_oos_gate_passed` 必须同结论。
 
     这是本轮的核心断言：任何一侧单独改阈值/符号都会让本测试红。
+
+    2026-10（策略可信度硬门）后引擎门是**分层**的：
+        共享 IC 判定 ∧ 方向证据存在 ∧ 样本外净收益 > 0
+    本测试固定"净收益为正"这一层，以继续锁定 IC 层不得分叉。
     """
     s, close = _fixture(neg=neg)
     gate = factor_quality_gate(s, close, h=1, gates=gates)
-    engine_ok, _reason = _oos_gate_passed(_report(gate))
+    engine_ok, _reason = _oos_gate_passed(_report(gate), 0.05)
     assert gate["publish_ok"] is engine_ok
     assert gate["valid"] is engine_ok
+
+
+def test_engine_gate_adds_net_return_layer_on_top_of_shared_verdict():
+    """新增层不改变 IC 结论：共享门过 + 净收益 ≤0 ⇒ 引擎仍拒（只多不少）。"""
+    s, close = _fixture()
+    gate = factor_quality_gate(s, close, h=1)
+    assert gate["publish_ok"] is True                     # IC 层过
+    ok, reason = _oos_gate_passed(_report(gate), -0.231207)
+    assert ok is False and "非正" in reason               # 净收益层拒
 
 
 def test_positive_ic_passes_both_gates():
@@ -69,7 +82,7 @@ def test_positive_ic_passes_both_gates():
     assert gate["valid"] is True and gate["publish_ok"] is True
     assert gate["direction_ok"] is True and gate["valid_signal_only"] is True
     assert gate["reason"] == ""
-    assert _oos_gate_passed(_report(gate)) == (True, "")
+    assert _oos_gate_passed(_report(gate), 0.05) == (True, "")
 
 
 def test_negative_ic_fails_both_gates_and_keeps_signal_info():
@@ -131,17 +144,21 @@ def test_custom_gates_drive_both_sides_together():
 
 # ---------------- 引擎侧：老报告兼容 + 真的调用共享函数 ----------------
 
-@pytest.mark.parametrize("report,expected", [
-    ({"enabled": True, "valid": True}, True),                       # 老报告无 rank_ic
-    ({"enabled": True, "valid": True, "rank_ic": 0.05}, True),
-    ({"enabled": True, "valid": True, "rank_ic": -0.0416}, False),  # 老报告的负 IC 仍被拒
-    ({"enabled": True, "valid": False, "reason": "ICIR 不足"}, False),
-    ({"enabled": False, "valid": True, "rank_ic": 0.05}, False),
-    (None, False),
+@pytest.mark.parametrize("report,oos_ret,expected", [
+    # 2026-10（策略可信度硬门）后的引擎门 = 共享 IC 判定 ∧ 方向证据存在 ∧ 净收益>0。
+    # 老报告（无 rank_ic）此前靠 `valid:true` 直接放行 —— 本轮收紧为不可证不部署。
+    ({"enabled": True, "valid": True}, 0.05, False),                        # 无方向证据
+    ({"enabled": True, "valid": True, "rank_ic": 0.05}, None, False),       # IC 过、无净收益
+    ({"enabled": True, "valid": True, "rank_ic": 0.05}, 0.05, True),        # 唯一放行形态
+    ({"enabled": True, "valid": True, "rank_ic": -0.0416}, 0.05, False),    # 负 IC 仍被拒
+    ({"enabled": True, "valid": True, "rank_ic": 0.05}, -0.231207, False),  # 净收益非正被拒
+    ({"enabled": True, "valid": False, "reason": "ICIR 不足"}, 0.05, False),
+    ({"enabled": False, "valid": True, "rank_ic": 0.05}, 0.05, False),
+    (None, 0.05, False),
 ])
-def test_engine_gate_legacy_behaviour_unchanged(report, expected):
-    """与 tests/test_evolve_oos_gate.py 同口径：老报告行为逐位不变。"""
-    assert _oos_gate_passed(report)[0] is expected
+def test_engine_gate_layered_contract(report, oos_ret, expected):
+    """引擎门=共享判定∧方向证据∧净收益>0（与 test_evolve_oos_gate.py 同口径更新）。"""
+    assert _oos_gate_passed(report, oos_ret)[0] is expected
 
 
 def test_engine_rejection_reason_is_gates_signal_reason():
@@ -160,7 +177,8 @@ def test_engine_consumes_shared_verdict(monkeypatch):
         return orig(*a, **k)
 
     monkeypatch.setattr(fa, "factor_publish_verdict", spy)
-    assert _oos_gate_passed({"enabled": True, "valid": True, "rank_ic": 0.05}) == (True, "")
+    assert _oos_gate_passed({"enabled": True, "valid": True, "rank_ic": 0.05},
+                            0.05) == (True, "")
     assert calls, "引擎没有调用共享发布判据（口径又会分叉）"
 
 

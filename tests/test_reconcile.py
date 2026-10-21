@@ -10,6 +10,8 @@
 
 import pytest
 
+from types import SimpleNamespace
+
 from engine.portfolio import PortfolioManager
 from engine.trading_engine import TradingEngine
 from core.bus import EventBus
@@ -17,10 +19,15 @@ from core.events import Event, EventType
 
 
 class FakeDB:
-    """内存 KV，模拟 Database 的 kv 接口（无需真 SQLite）。"""
+    """内存 KV，模拟 Database 的 kv 接口（无需真 SQLite）。
+
+    trades：可种入形如 {symbol,side,qty,price,exchange} 的 dict（或带同名属性的
+    对象），_reconcile_positions 的本地侧（Trade 账本回放）据此构造持仓。
+    """
     def __init__(self):
         self.kv = {}
         self.secrets = {}
+        self.trades = []
 
     async def kv_get(self, key, default=None):
         return self.kv.get(key, default)
@@ -45,7 +52,8 @@ class FakeDB:
     async def kv_set_secret(self, key, value):
         self.secrets[key] = value
 
-    async def session(self):
+    def session(self):     # 注意：真实 Database.session() 返回异步上下文管理器对象，
+        # 不是协程 —— 这里必须用普通方法（async def 会返回协程，`async with` 直接炸）。
         class FakeSession:
             async def __aenter__(self):
                 return self
@@ -54,7 +62,7 @@ class FakeDB:
                 pass
 
             async def execute(self, *a, **k):
-                return EmptyResult()
+                return TradesResult(outer.trades)
 
             def add(self, *a, **k):
                 pass
@@ -62,10 +70,23 @@ class FakeDB:
             async def commit(self, *a, **k):
                 pass
 
+        outer = self
         return FakeSession()
 
     async def update_trade_pnl(self, *a, **k):
         pass
+
+
+class TradesResult:
+    """execute() 的返回：scalars().all() → 种入的 trades（空则 []）。"""
+    def __init__(self, trades):
+        self._trades = trades
+
+    def scalars(self):
+        return self
+
+    def all(self):
+        return self._trades
 
 
 class EmptyResult:
@@ -158,7 +179,11 @@ async def test_fetch_live_balance_caches():
 
 @pytest.mark.asyncio
 async def test_reconcile_missing_position():
-    """本地有持仓、交易所无 → MISSING_POSITION 事件。"""
+    """本地账本有持仓、交易所无 → MISSING_POSITION 事件。
+
+    2026-10-19（慎重包 #4）：本地侧改自 Trade 账本回放（不再读交易所余额当
+    "本地"——此前两侧同源恒等，对账永远无差异）。此处种入 buy 0.5 BTC 成交。
+    """
     bus = CollectingBus()
     db = FakeDB()
     await db.kv_set_secret("exchange_binance_api_key", "key")
@@ -167,14 +192,11 @@ async def test_reconcile_missing_position():
     eng.trading_mode = "live"
     eng.exchange_id = "binance"
     eng.symbol = "BTC/USDT"
-    # 模拟本地持仓
+    # 模拟本地成交账本：买 0.5 BTC → 本地持仓 0.5
+    db.trades = [SimpleNamespace(symbol="BTC/USDT", side="buy", qty=0.5, price=10000.0)]
     eng.paper = False
     eng.exchange = FakeExchange({"total": {"USDT": 10000.0}}, has_private=True)
     eng.paper_account = None
-    # 模拟 _live_balance_cached 返回本地有持仓
-    async def fake_live_balance():
-        return {"total": {"BTC": 0.5, "USDT": 5000.0}}
-    eng._live_balance_cached = fake_live_balance
     # 模拟 fetch_live_balance 返回交易所无持仓
     eng.portfolio.exchange = FakeExchange({"total": {"USDT": 10000.0}}, has_private=True)
 
@@ -197,7 +219,7 @@ async def test_reconcile_missing_position():
 
 @pytest.mark.asyncio
 async def test_reconcile_unknown_position():
-    """交易所持币、本地无 → UNKNOWN_POSITION 事件。"""
+    """交易所持币、本地账本无（如手工交易/外部持仓）→ UNKNOWN_POSITION 事件。"""
     bus = CollectingBus()
     db = FakeDB()
     await db.kv_set_secret("exchange_binance_api_key", "key")
@@ -209,10 +231,7 @@ async def test_reconcile_unknown_position():
     eng.paper = False
     eng.exchange = FakeExchange({"total": {"USDT": 10000.0}}, has_private=True)
     eng.paper_account = None
-
-    async def fake_live_balance():
-        return {"total": {"USDT": 10000.0}}  # 本地无 ETH
-    eng._live_balance_cached = fake_live_balance
+    # 无本地成交 → 本地持仓空
     eng.portfolio.exchange = FakeExchange({"total": {"USDT": 10000.0}}, has_private=True)
 
     async def fake_fetch_live_balance(api_key, secret, password):
@@ -240,13 +259,11 @@ async def test_reconcile_qty_mismatch():
     eng.trading_mode = "live"
     eng.exchange_id = "binance"
     eng.symbol = "BTC/USDT"
+    # 本地账本：买 1.0 BTC
+    db.trades = [SimpleNamespace(symbol="BTC/USDT", side="buy", qty=1.0, price=10000.0)]
     eng.paper = False
     eng.exchange = FakeExchange({"total": {"USDT": 10000.0}}, has_private=True)
     eng.paper_account = None
-
-    async def fake_live_balance():
-        return {"total": {"BTC": 1.0, "USDT": 5000.0}}  # 本地 1 BTC
-    eng._live_balance_cached = fake_live_balance
     eng.portfolio.exchange = FakeExchange({"total": {"USDT": 10000.0}}, has_private=True)
 
     async def fake_fetch_live_balance(api_key, secret, password):
@@ -305,3 +322,73 @@ async def test_daily_reconcile_if_due_window():
     sys_events = [e for e in bus.events if e.type == EventType.SYSTEM]
     assert len(sys_events) == 0
     assert eng._daily_reconciled_today is False
+
+
+# ----- 慎重包 #2：实盘持仓事实源统一（本地带符号账本） -----
+
+def _live_engine(bal_total: dict, signed: dict | None = None):
+    """构造 live 引擎：交易所余额 + 本地带符号账本。"""
+    bus = CollectingBus()
+    eng = TradingEngine(FakeDB(), bus)
+    eng.trading_mode = "live"
+    eng.paper = False
+    eng.paper_account = None
+    eng.symbol = "ETH/USDT"
+    eng.timeframe = "5m"
+    eng.exchange = FakeExchange({"total": bal_total}, has_private=True)
+    eng.order_manager._live_signed = dict(signed or {})
+
+    async def _fake_bal():
+        # 与 _live_balance_cached 同结构：{asset: {free, total, used}}
+        return {a: {"free": q, "total": q, "used": 0.0} for a, q in bal_total.items()}
+    eng._live_balance_cached = _fake_bal
+    return eng
+
+
+@pytest.mark.asyncio
+async def test_live_position_uses_signed_ledger_short_visible():
+    """#2：空头持仓在引擎侧可见（此前交易所 base total=0 ⇒ 空头隐身）。"""
+    eng = _live_engine({"USDT": 1000.0}, signed={"ETH/USDT": -0.5})
+    position, cash, pos_value, _entry = await eng._current_state("ETH/USDT", 2000.0)
+    assert position == pytest.approx(-0.5), "空头必须从账本进引擎风控/止损层"
+    assert cash == pytest.approx(1000.0)
+    assert pos_value == pytest.approx(-1000.0)
+
+
+@pytest.mark.asyncio
+async def test_live_position_prefers_ledger_over_exchange():
+    """#2：账本与交易所都有值时以账本为准（单一事实源，差异交给每日对账）。"""
+    eng = _live_engine({"ETH": 0.5, "USDT": 1000.0}, signed={"ETH/USDT": 0.1})
+    position, _cash, _pv, _e = await eng._current_state("ETH/USDT", 2000.0)
+    assert position == pytest.approx(0.1), "账本优先（外部多出的 0.4 由对账 UNKNOWN 告警）"
+
+
+@pytest.mark.asyncio
+async def test_live_position_adopts_exchange_when_ledger_empty():
+    """#2：账本为空但交易所有持仓（外部/重启中途）→ 收养交易所余额为当前持仓。"""
+    eng = _live_engine({"ETH": 0.3, "USDT": 1000.0}, signed={})
+    position, _cash, _pv, _e = await eng._current_state("ETH/USDT", 2000.0)
+    assert position == pytest.approx(0.3)
+
+
+# ----- 阶段二 P1：持仓源一致性（_current_position_qty / 收养写回账本） -----
+
+@pytest.mark.asyncio
+async def test_p1_current_position_qty_uses_signed_ledger():
+    """P1-5：断链强平/清仓/告警用的 _current_position_qty 必须与 _current_state 同源。
+
+    实盘空头：交易所 base total=0，但账本 signed=-0.5 → 必须返回 -0.5（此前返回 0
+    ⇒ 空头被当成"无持仓"，断链强平/清仓/无保护告警全部跳过）。
+    """
+    eng = _live_engine({"USDT": 1000.0}, signed={"ETH/USDT": -0.5})
+    eng._live_balance = {"ETH": {"total": 0.0}}
+    assert eng._current_position_qty("ETH/USDT") == pytest.approx(-0.5)
+
+
+@pytest.mark.asyncio
+async def test_p1_adoption_writes_back_signed_ledger():
+    """P1-6：收养外部持仓必须写回账本 —— 否则平掉后 _apply_signed 记成幽灵空头。"""
+    eng = _live_engine({"ETH": 0.3, "USDT": 1000.0}, signed={})
+    await eng._current_state("ETH/USDT", 2000.0)
+    assert eng.order_manager._live_signed.get("ETH/USDT") == pytest.approx(0.3), \
+        "收养后必须写回带符号账本（防幽灵空头）"

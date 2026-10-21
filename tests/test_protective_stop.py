@@ -231,10 +231,19 @@ async def test_adopt_falls_back_to_info_stop_price():
 
 @pytest.mark.asyncio
 async def test_adopt_none_when_query_fails():
+    """查询失败 → fail-closed：返回 {"unknown": True} 而非 None（防重复挂单）。
+
+    2026-10-19 P1 修复：原实现把查询失败当"没找到"返回 None → sync() 会补挂新单，
+    若交易所侧已有存量止损则同一持仓两笔止损（重复卖出）。现在返回 unknown 标记，
+    调用方/sync() 据此跳过补挂，等对账/下次重启再收养。
+    """
     class Boom(StopExchange):
         async def fetch_open_orders(self, symbol=None):
             raise RuntimeError("行情不可达")
-    assert await make_ps(Boom()).adopt("BTC/USDT") is None
+    ps = make_ps(Boom())
+    rec = await ps.adopt("BTC/USDT")
+    assert rec is not None and rec.get("unknown") is True
+    assert ps._stops.get("BTC/USDT", {}).get("unknown") is True
 
 
 @pytest.mark.asyncio

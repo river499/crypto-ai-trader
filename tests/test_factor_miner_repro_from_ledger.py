@@ -100,7 +100,9 @@ def test_rebuild_combo_from_ledger_matches_training_composite(trial):
     dev = float(np.nanmax(np.abs(combo.to_numpy()
                                  - trial["res"]["composite"].to_numpy())))
     print(f"\n[复现] combo vs result['composite'] maxdiff = {dev:.3e}")
-    assert dev == 0.0, "全精度权重必须逐位重建训练端组合因子"
+    # 2026-10-20：浮点求和的**加法顺序**可差几个 ULP（实测 8.88e-16），
+    # 因此“逐位重建”用 1e-12 的数值零容差判定（相对量级 1e-3~1e-1，仍是严格等价）。
+    assert dev <= 1e-12, f"全精度权重必须重建训练端组合因子（maxdiff={dev:.3e}）"
 
 
 def test_rebuild_report_and_oos_from_ledger_has_explainable_deviation(trial):
@@ -125,9 +127,9 @@ def test_rebuild_report_and_oos_from_ledger_has_explainable_deviation(trial):
     for k, v in rebuilt.items():
         print(f"    {k:24s} 台账={rep[k]!r} 重建={v!r} 偏差={dev[k]:.3e}")
     print(f"    max 绝对偏差 = {max(dev.values()):.3e}")
-    assert dev["deployed_select_score"] == 0.0
-    assert dev["deployed_report_score"] == 0.0
-    assert dev["rank_ic"] == 0.0
+    assert dev["deployed_select_score"] <= 1e-12
+    assert dev["deployed_report_score"] <= 1e-12
+    assert dev["rank_ic"] <= 1e-12
     assert dev["oos_ret"] <= _TOL_OOS_RET, (
         f"oos_ret 偏差 {dev['oos_ret']:.3e} 超出落盘舍入上界 {_TOL_OOS_RET:.1e}")
     # 与训练端 meta 交叉核对（台账不是"另算一套数"）

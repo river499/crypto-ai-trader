@@ -5,7 +5,7 @@
    （provider/base_url/model），而不是 config.settings 的默认值
    （openai / api.openai.com / gpt-4o-mini）。
 2. **前端守卫**：index.html 不得再出现"模型不在服务商列表就替换成列表第一个"的
-   破坏性写法；且必须保留加载阶段不回调默认模型（aiSettingsLoaded）的守卫。
+   破坏性写法；拉模型只允许填候选，不得改写已填/已保存的模型名（见末条测试）。
 
 直接调用端点协程（不经 ASGI/TestClient）：aiosqlite 连接与事件循环绑定，
 TestClient 在别的线程跑 loop 会超时。
@@ -70,9 +70,22 @@ async def test_ai_settings_roundtrip_save_then_read(tmp_path):
 
 
 def test_frontend_no_longer_clobbers_saved_model():
-    """前端不得再把"模型不在 /models 列表"当作替换理由（会吃掉自定义模型名）。"""
+    """「拉模型」不得改写已填/已保存的模型名（历史 bug：被替换成服务商列表第一个）。
+
+    2026-xx 界面改版：供应商/端点/模型统一由「多模型档案」维护，扁平的
+    「服务接入」卡片（provider/model/base_url/Key 四件套）已移除，只保留
+    「全局 API Key」作档案回落。因此本条改为锁**当前存在**的同一条不变量：
+      · 全站不得出现"模型不在列表就换成列表第一项"的破坏性回填；
+      · 档案表单拉模型只填候选（aiProfileModels → 下拉），不直接改 aiProfileForm.model；
+      · 不得再按提供商把模型名自动回填成默认值（AI_DEFAULT_MODELS 已随卡片删除）；
+      · 全局 API Key 入口必须仍在（否则档案无独立密钥时无处回落）。
+    """
     html = (REPO / "web" / "static" / "index.html").read_text(encoding="utf-8")
     assert "!d.models.includes(ai.model)) ai.model = d.models[0]" not in html, \
         "破坏性回填仍在：会把已保存的自定义模型替换成服务商列表第一个"
-    assert "aiSettingsLoaded" in html, "缺少加载阶段守卫（provider watch 会覆盖已保存模型）"
-    assert "只在模型为空时自动选中第一个" in html, "缺少非破坏性回填逻辑"
+    assert "aiProfileForm.model = d.models" not in html, \
+        "拉模型不得直接改写档案表单里已填/已保存的模型名"
+    assert "AI_DEFAULT_MODELS" not in html, \
+        "不得再按提供商把模型名自动回填成默认值（会吃掉自定义模型名）"
+    assert 'id="aiApiKey"' in html, \
+        "全局 API Key 输入框缺失——档案未单独存密钥时没有回落入口"

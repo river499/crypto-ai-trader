@@ -41,7 +41,10 @@ def test_simulated_uses_exchange_symbols_module():
 def test_b8_skips_symbols_parser_and_url_lines():
     # 豁免表自身必须成立：symbols.py 是本体的家，URL 解析行有理由
     assert "exchange/symbols.py" in cl.B8_EXEMPT_FILES
-    assert any(f == "net/proxy_nodes.py" and n == 178 for f, n, _ in cl.B8_EXEMPT_LINES)
+    # 豁免用**内容锚**判定（行号会随上方插行漂移：原钉 178，插 3 行后变 181
+    # 就把合法豁免判成违规、test_repo_state_is_clean 转红）
+    assert any(f == "net/proxy_nodes.py" for f, _n, _r in cl.B8_EXEMPT_LINES)
+    assert 'hostpart = hostpart.split("/")[0]' in cl.B8_EXEMPT_SNIPPETS["net/proxy_nodes.py"]
 
 
 def test_b8_detects_violation():
@@ -59,13 +62,10 @@ def test_b8_detects_violation():
 
 # ---- E2 / E7 ----
 def test_e2_detects_cdn():
-    text = '  <script src="https://cdnjs.cloudflare.com/ajax/libs/vue/3.4/vue.global.prod.js"></script>'
-    # 直接构造：index.html 当前必须无 CDN；用正则语义验证检测逻辑
-    import re
-    cdn = re.compile(r"(unpkg\.com|cdnjs\.cloudflare|jsdelivr\.net|cdn\.)", re.I)
-    assert cdn.search(text)
+    # R4（子代理扫描→复证）：此前自建 cdn 正则做断言 = 验证自己的副本，门禁本体漂移
+    # 也不报（双事实来源）。改为直接断言门禁行为：真实 index.html 必须通过 check_e2()。
     idx = (ROOT / "web" / "static" / "index.html").read_text(encoding="utf-8")
-    assert not cdn.search(idx), "index.html 不应有 CDN 引用"
+    assert cl.check_e2() == [], "index.html 现含 CDN（门禁未拦）或门禁本身坏了"
     assert "unpkg" not in idx and "jsdelivr" not in idx
 
 
