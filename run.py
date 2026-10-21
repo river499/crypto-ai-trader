@@ -17,6 +17,10 @@ from core.runtime_tuning import install_thread_limits as _install_thread_limits
 
 _install_thread_limits()
 
+# 仓库根（不是进程 cwd）：产物路径与日志目录都以它为锚，避免"从别处执行 run.py 时
+# 报告写进 cwd/data 或直接 FileNotFoundError"（本仓第 5 处 ROOT 类缺陷）。
+ROOT = Path(__file__).resolve().parent
+
 
 def cmd_cost_scan(args: argparse.Namespace) -> None:
     """成本压力测试（P1-4）：同一策略在费用/滑点放大倍数下的敏感性扫描。"""
@@ -103,7 +107,7 @@ def cmd_portfolio(args: argparse.Namespace) -> None:
         for s1 in symbols:
             row = " ".join(f"{corr[s1].get(s2, 0):>9.3f}" for s2 in symbols)
             print(f"{base_currency(s1):>7}  {row}")
-        out = Path("data") / "portfolio_result.json"
+        out = ROOT / "data" / "portfolio_result.json"
         out.parent.mkdir(exist_ok=True)
         out.write_text(_json.dumps(report, ensure_ascii=False, default=str))
         print(f"\n完整结果已保存: {out}")
@@ -132,7 +136,8 @@ def cmd_backtest(args: argparse.Namespace) -> None:
         for k, v in result["metrics"].items():
             print(f"{k}: {v}")
         print(f"交易数: {len(result['trades'])}")
-        out = Path("data") / f"backtest_{args.strategy}.json"
+        out = ROOT / "data" / f"backtest_{args.strategy}.json"
+        out.parent.mkdir(parents=True, exist_ok=True)   # 此前缺 mkdir → cwd 无 data/ 时崩
         out.write_text(__import__("json").dumps(result, ensure_ascii=False, default=str))
         print(f"完整结果已保存: {out}")
 
@@ -144,8 +149,8 @@ def cmd_backfill(args: argparse.Namespace) -> None:
 
     async def _run():
         df = await load_from_exchange(args.exchange, args.symbol, args.timeframe, limit=args.limit)
-        out = Path("data") / f"{args.exchange}_{args.symbol.replace('/', '')}_{args.timeframe}.csv"
-        out.parent.mkdir(exist_ok=True)
+        out = ROOT / "data" / f"{args.exchange}_{args.symbol.replace('/', '')}_{args.timeframe}.csv"
+        out.parent.mkdir(parents=True, exist_ok=True)
         df.to_csv(out)
         print(f"已保存 {len(df)} 根K线 -> {out}")
 
@@ -220,8 +225,9 @@ def main() -> None:
         cmd_backfill(args)
     else:
         from core.logging_config import setup_logging, uvicorn_log_config
-        setup_logging()
         from config.settings import settings
+        # 与 web.main 同口径（setup_logging 内部会把相对 log_dir 锚定到仓库根）
+        setup_logging(settings.log_level, settings.log_dir)
         import uvicorn
         host = args.host or settings.web_host
         port = args.port or settings.web_port
