@@ -189,6 +189,8 @@ def test_flash_cooldown_duration_and_release_semantics():
 
     # 解除：冷却到期后（序列已平稳，不再满足 5min 跌幅）应恢复放行
     seed(rm, "BTC/USDT", ramp(time.time() - 60, 240, 5, 84.0, 84.0))
+    # 2026-10-21：冷却锁已改为按标的存储，模拟"到期"必须清两项（否则仍按字典拦截）
+    rm._flash_cooldown_by_symbol.clear()
     rm._flash_cooldown_until = time.time() - 1
 
     async def after():

@@ -93,6 +93,9 @@ class RiskManager:
     _cooldown_until: float = 0.0     # 冷却截止时间戳
     # 闪崩保护状态
     _flash_cooldown_until: float = 0.0
+    # 2026-10-21：闪崩冷却**按标的**（此前单闸会因一个标的闪崩而停掉全部新开仓）。
+    # 键 ""=无标的调用；"*"=旧 KV 标量值的兼容键（升级前已在冷却中，仍对全部标的生效）。
+    _flash_cooldown_by_symbol: dict[str, float] = field(default_factory=dict)
     # 价格样本**按标的隔离**（B-13）：曾用一条全局序列，多标的（engine_symbols
     # [BTC/USDT, ETH/USDT]）的价位交替入样（60000 与 3000 混在一条序列里），
     # 5min 涨跌幅/24h 跌幅/已实现波动全部被污染 → 误判"闪崩"并锁 30 分钟。
@@ -266,6 +269,11 @@ class RiskManager:
                 "flash_cooldown_until": self._flash_cooldown_until,
                 "manual_recovery": self._manual_recovery,
                 "armed_streak": self._armed_streak,
+                # 2026-10-21：按标的冷却（旧版读不到该键会退回标量字段，安全）
+                "flash_cooldown_by_symbol": {
+                    k: float(v) for k, v in
+                    getattr(self, "_flash_cooldown_by_symbol", {}).items()
+                    if float(v or 0.0) > time.time()},
             })
         except Exception as e:  # noqa: BLE001  # 落库失败只降级为"重启丢状态"，不得影响风控判定
             log.warning("[risk] 冷却状态落库失败: %s", e)
@@ -295,6 +303,19 @@ class RiskManager:
         try:
             self._cooldown_until = float(raw.get("cooldown_until") or 0.0)
             self._flash_cooldown_until = float(raw.get("flash_cooldown_until") or 0.0)
+            # 2026-10-21：按标的冷却恢复。旧版只存标量 ⇒ 落到 "*" 键对全部标的生效，
+            # 宁可多锁一轮，也不让升级瞬间把正在生效的熔断静默清掉。
+            _by_sym = raw.get("flash_cooldown_by_symbol")
+            if isinstance(_by_sym, dict):
+                for _k, _v in _by_sym.items():
+                    try:
+                        _fv = float(_v or 0.0)
+                    except (TypeError, ValueError):
+                        continue
+                    if _fv > time.time():
+                        self._flash_cooldown_by_symbol[str(_k)] = _fv
+            elif self._flash_cooldown_until > time.time():
+                self._flash_cooldown_by_symbol["*"] = self._flash_cooldown_until
         except (TypeError, ValueError):
             pass
         self._manual_recovery = bool(raw.get("manual_recovery"))
@@ -388,7 +409,11 @@ class RiskManager:
     def cooldown_status(self) -> dict:
         """当前冷却状态（供前端/API 展示）。"""
         remaining = self._cooldown_until - time.time()
-        flash_remaining = self._flash_cooldown_until - time.time()
+        # 2026-10-21：按标的取最晚解冻时间（兼容旧标量：`*` 键代表全局）
+        _flash_ts = max([float(v or 0.0) for v in
+                         getattr(self, "_flash_cooldown_by_symbol", {}).values()] or
+                        [self._flash_cooldown_until])
+        flash_remaining = _flash_ts - time.time()
         manual = self._manual_recovery
         awaiting = False
         if self._cooldown_until > 0 and remaining <= 0 and manual:
@@ -517,11 +542,20 @@ class RiskManager:
         （每次风控检查必炸，下单/止损/止盈静默停止）。
         """
         try:
-            before = (self._cooldown_until, self._flash_cooldown_until, self._manual_recovery)
+            # 2026-10-21：按标的冷却也必须纳入变更检测，否则武装后不触发落库（重启即丢）
+            _flash_snapshot = tuple(sorted(
+                (str(k), float(v or 0.0)) for k, v in
+                getattr(self, "_flash_cooldown_by_symbol", {}).items()))
+            before = (self._cooldown_until, self._flash_cooldown_until,
+                      self._manual_recovery, _flash_snapshot)
             result = await self._check(signal, price, cash, position_value,
                                        daily_pnl, trade_times, entry_price, vol_ratio)
             # 冷却/闪崩/人工确认状态变更时落库（稀有事件，值比较本身零成本）
-            if (self._cooldown_until, self._flash_cooldown_until, self._manual_recovery) != before:
+            _flash_snapshot_after = tuple(sorted(
+                (str(k), float(v or 0.0)) for k, v in
+                self._flash_cooldown_by_symbol.items()))
+            if (self._cooldown_until, self._flash_cooldown_until,
+                    self._manual_recovery, _flash_snapshot_after) != before:
                 await self.persist_state()
             return result
         except asyncio.CancelledError:
@@ -602,14 +636,20 @@ class RiskManager:
         except Exception as e:  # noqa: BLE001
             log.debug("[risk] 熔断通知发送失败（不影响风控判定）: %s", e)
 
-    def _arm_flash_cooldown(self, rules: dict) -> float:
+    def _arm_flash_cooldown(self, rules: dict, symbol: Optional[str] = None) -> float:
         """武装闪崩冷却，返回生效分钟数。
 
         必须保留小数：曾用 int() 截断——0.5 分钟被截成 0，冷却区间为空（风控静默
         失效），而日志仍打印"触发 0.5 分钟冷却"。`_RULE_BOUNDS` 明确放行 (0.0, 1440.0) 小数。
         """
         cooldown_min = float(rules.get("flash_cooldown_minutes", 30))
-        self._flash_cooldown_until = time.time() + cooldown_min * 60
+        until = time.time() + cooldown_min * 60
+        # 2026-10-21（用户批准）：只锁**触发闪崩的那个标的**。
+        # ""=无标的调用（旧的全局语义，保持兼容）；不再写全局单闸。
+        self._flash_cooldown_by_symbol[symbol or ""] = max(
+            float(self._flash_cooldown_by_symbol.get(symbol or "", 0.0) or 0.0), until)
+        # 展示口径：最近一次闪崩冷却的结束时间（不再参与拦截判定）
+        self._flash_cooldown_until = max(self._flash_cooldown_until, until)
         return cooldown_min
 
     def _contract_guards(self, signal, price: float, cash: float,
@@ -772,6 +812,16 @@ class RiskManager:
         return True, ""
 
 
+    def _flash_until(self, symbol: Optional[str] = None) -> float:
+        """该标的的闪崩冷却截止时间（单一读取入口）。
+
+        取「本标的」与「兼容全局键 `*`」的较大值：旧 KV 里只有标量时，
+        升级后仍对全部标的生效，避免升级瞬间把既有冷却静默吞掉。
+        """
+        d = self._flash_cooldown_by_symbol
+        return max(float(d.get(symbol or "", 0.0) or 0.0),
+                   float(d.get("*", 0.0) or 0.0))
+
     async def _flash_guard(self, closing: bool, rules: dict,
                            symbol: Optional[str] = None) -> Optional[str]:
         """闪崩/暴涨保护：冷却中拦截 + 触发时武装冷却并通知（拆分自 _check）。
@@ -779,16 +829,17 @@ class RiskManager:
         检测按标的隔离（B-13）；冷却锁仍为**全局**单闸（=_flash_cooldown_until，
         时长语义与 KV 恢复口径都不变），一次闪崩仍暂停全部新开仓。
         """
-        # 0.1) 闪崩/暴涨保护
-        if self._flash_cooldown_until > time.time() and not closing:
-            remaining = int(self._flash_cooldown_until - time.time())
-            return f"闪崩冷却中，剩余 {remaining}s"
+        # 0.1) 闪崩/暴涨保护（2026-10-21：冷却按标的，不再全局停摆）
+        _until = self._flash_until(symbol)
+        if _until > time.time() and not closing:
+            remaining = int(_until - time.time())
+            return f"闪崩冷却中（{symbol or '全局'}），剩余 {remaining}s"
         flash_reason = self._check_flash_crash(rules, symbol)
         if flash_reason and not closing:
             # P1-BUGFIX：曾用 int() 截断冷却时长——0.5 分钟被截成 0，冷却区间为
             # 空（风控静默失效），而日志仍打印"触发 0.5 分钟冷却"。
             # _RULE_BOUNDS 明确放行 (0.0, 1440.0) 的小数，故此处必须保留小数。
-            cooldown_min = self._arm_flash_cooldown(rules)
+            cooldown_min = self._arm_flash_cooldown(rules, symbol)
             log.warning("[risk] %s，触发 %g 分钟冷却", flash_reason, cooldown_min)
             await self._notify_safe("风控熔断：闪崩保护",
                                     f"{flash_reason}，触发 {cooldown_min} 分钟冷却")
