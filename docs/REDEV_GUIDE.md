@@ -58,8 +58,8 @@
 | `exchange/` | `manager.py` ccxt REST、`ws_market.py` ccxt.pro 行情+增量指标（按 ts 去重）、`paper.py` 纸面账户（FIFO）、`symbols.py` **统一 symbol 解析**（`parse_symbol`，禁 `split("/")`） |
 | `indicators/` | `technical.py`（增量/单点）与 `vectorized.py`（批量/回测）——同一指标两实现必须同口径（ddof、暖机语义） |
 | `strategies/` | 6 内置：dual_ma / grid / price_action / rl_adaptive / factor_signal / meta_controller + `_DYNAMIC` 动态策略表（AI 设计/迭代/DRL/仓库）；动态优先于内置 |
-| `factors/` | `library.py` 因子库、`mining.py`（AI 挖掘 + dynamic_composite 滚动 IC 合成）、`analysis.py` 安检门（IC/ICIR/换手）、`model_factor.py`（监督 MLP + walk-forward）、`cross_section.py`（横截面因子，品种<5 出 warning） |
-| `ai/` | `client.py`（重试/限速/JSON 稳健解析/扩容封顶 8000）、`prompts.py`（动态 schema 注入）、`schemas.py`（JSON Schema，`additionalProperties:false`）、`validator.py`（NaN/Inf/bool 拦截）、`market_analyst.py`、`optimizer.py`、`strategy_designer.py`、`iteration.py`、`evals.py`（提示词 golden set 评测） |
+| `factors/` | `library.py` 因子库、`mining.py`（AI 挖掘 + dynamic_composite 滚动 IC 合成）、`analysis.py` 安检门（IC/ICIR/换手）、`lab.py`（**AI因子实验室体系 · 加密口径**：L1 模板库 / L0–L3 分级验证 / 净额铁律 7×24×365 / 登记表与多重检验 / 冗余正交化 / 入池决策）、`model_factor.py`（监督 MLP + walk-forward）（横截面功能已移除） |
+| `ai/` | `client.py`（重试/限速/JSON 稳健解析/扩容封顶 8000/**多模型档案调用链与失败回退**）、`profile.py`（模型档案注册表：CRUD/密钥分离/按功能路由/回退顺序，见 `docs/AI多模型档案.md`）、`prompts.py`（动态 schema 注入）、`schemas.py`（JSON Schema，`additionalProperties:false`）、`validator.py`（NaN/Inf/bool 拦截）、`market_analyst.py`、`optimizer.py`、`strategy_designer.py`、`iteration.py`、`evals.py`（提示词 golden set 评测） |
 | `drl/` | `agent.py`（PPO：熵正则符号/GAE 分段）、`env.py`、`factor_env.py`（无前视 z-score + fitness 缓存）、`factor_miner.py`、`model_zoo.py`（版本化模型仓库，≤10 版，flat 兼容）、`evolve_engine.py`（两条训练管线：factor_miner/strategy_drl + 回退/OOS 门/跨标门/增量门；元策略训练已于 2026-09-28 移除）、`pine_export.py`（Actor→Pine v5） |
 | `backtest/` | `_matching.py` **撮合单一事实来源**、`engine.py` 事件驱动、`fast_engine.py` 向量化、`metrics.py`（含 benchmark 键）、`overfit.py`（walk-forward + CSCV PBO）、`cost_scan.py`、`portfolio.py`（组合回测，研究层）、`binance_history.py`（data.binance.vision 月度 zip）、`kline_store.py`（K 线本地库） |
 | `engine/` | `trading_engine.py`（调度中枢，三把锁）、`risk.py`（检查带顶层兜底 + cooldown/人工解除）、`order_manager.py`（限价单生命周期/对账）、`portfolio.py`、`protective_stop.py`（服务端兜底止损） |
@@ -111,7 +111,7 @@
 | C2 | validator 放行 NaN/Inf/bool | `_is_number` 带 `math.isfinite`，bool 显式拦截（json.loads 接受 NaN！） | AI 返回 NaN 参数会直接进交易链路 | `test_validator_nan.py` |
 | C3 | http client 按 `id(loop)` 永久缓存 | `WeakKeyDictionary` + worker `finally` 里 `aclose()` | 每个后台任务泄漏一个客户端 | 长跑内存曲线 |
 | C4 | 删 AI 参数验证门 | `ai_optimize_validate=true`：AI 参数先回测+过拟合校验（walk-forward/PBO），不过则不应用 | 没有门=AI 可以把策略改成过拟合参数直接实盘 | `/api/ai/auto-optimize` 日志有 validate 环节 |
-| C5 | max_tokens 扩容不封顶 | 扩容封顶 `_MAX_TOKEN_CAP=8000` 且首次扩容后写回 base_body | DeepSeek 上限 8192，曾扩容重试自毁 | `test_ai_guards.py` |
+| C5 | max_tokens 扩容不封顶 | **2026-10 起机制整体移除**：不再发送 temperature/max_tokens（参数交给供应商默认值）。曾用"扩容封顶 8000 + 写回 base_body"兜底 | 预设值反而把推理型模型逼到"预算烧在思考上、正文为空"（实测 deepseek-v4-flash），且掩盖真实病因 | `test_prompt_evals.py::test_ai_feature_param_presets_stay_removed` |
 | C6 | schema 随意放开 | `ai/schemas.py` 全部 `additionalProperties:false`；`ai_use_json_schema` 默认关 + 400 自动回退 | 放开=AI 可注入未定义字段；默认关是因部分模型不支持 | `test_prompt_evals.py` |
 | C7 | market_analyst 持久化缺 ts/source | 补程序时间戳 `ts`（短时反手防线依赖）+ `source=auto` 标记 | 缺 ts 曾使反手防线失效 | `test_ai_guards.py` |
 

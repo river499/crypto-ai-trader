@@ -59,10 +59,10 @@
 | C15 | check_js 回退路径加显式 WARN | L0 | ✅ 保留 | E11（本轮第2轮） |
 | C16 | FactorExecutor `_parse_expr` 加 `lru_cache(256)` | L1 | ✅ 保留 | E12（本轮第2轮） |
 | C17 | `auto_optimize`/`iterate_strategy` 提取公共 worker 基础设施 | L0 | ✅ 保留 | E13（本轮第2轮） |
-| C18 | 推理模型(o1/R1)跳过 temperature 参数（传了 400/忽略） | L1 | ✅ | E14 |
+| C18 | 推理模型(o1/R1)跳过 temperature 参数（传了 400/忽略） | L1 | ⛔ 已被取代（2026-10：不再发送 temperature，无需按模型名判断） | E14 |
 | C19 | DRL hidden 默认 64→32（15维输入过参数化+Pine权重4倍） | L1 | ✅ | E15 |
 | C20 | AI 迭代结果后端生成 pine_code（与前端模板同源） | L1 | ✅ | E16 |
-| C21 | strategy_design/iterate token 12000（Pine 代码更长） | L0 | ✅ | E14 |
+| C21 | strategy_design/iterate token 12000（Pine 代码更长） | L0 | ⛔ 已被取代（2026-10：不再发送 max_tokens，输出长度交给模型端） | E14 |
 | C23 | DRL 奖励塑形三项（dd_penalty/losing_penalty/trend_align）前端默认关闭+配置缺失 | L1 | ✅ | E17 |
 | C24 | 回测结果列表整行 select 拉取大 JSON 列（equity_curve/trades 每行几十~上百 KB）再丢弃 | L1 | ✅ 保留 | E18（本轮） |
 | C25 | `factor_ic_table` 在事件循环上同步执行（/usage、/mine，26 因子 × 全量相关 ≈ 50-130ms 阻塞） | L1 | ✅ 保留 | E19（本轮） |

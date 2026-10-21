@@ -217,7 +217,7 @@ async def clear_cooldown(self) -> None:
 
 ---
 
-## 🟡 10. 因子库扩展（横截面/微观结构）
+## 🟡 10. 因子库扩展（微观结构/新因子）
 
 **目标文件**：`factors/library.py`、`factors/analysis.py`、`indicators/technical.py`（新增）
 
