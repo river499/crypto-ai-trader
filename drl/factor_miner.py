@@ -879,7 +879,21 @@ def train_factor_miner(df: pd.DataFrame, mat: Optional[pd.DataFrame] = None,
              float(history[-1]["best_fitness"]), position_ratio,
              f"{decay:+.4f}" if not decay_reason else f"n/a({decay_reason})",
              meta["val_rank_ic"], meta["oos_rank_ic"],
-             "" if not decay_reason else f"；{decay_reason}")
+             "" if not decay_reason else f"；{decay_reason}",
+             # 2026-10 修复：格式串末尾的 oos 段（`；oos_ret=%s（%s；oos_gross=%s
+             # oos_turnover=%s%s）`）此前**没有对应实参** —— 占位符 17 个、实参只有 12 个。
+             # 于是这条 log.info 在任何真正格式化该 record 的场景（生产 setup_logging 装的
+             # INFO handler、pytest 的 live log/caplog）都会抛
+             # `TypeError: not enough arguments for format string`，把因子挖掘轮的收尾摘要打崩。
+             # 实证：全量测试里 37 个 factor_miner/recency 用例因此失败，且**只在"前面有测试
+             # 先装了 INFO handler"的顺序下复现**（单文件、-k factor 子集都通过）——
+             # `pytest ...::test_meta_and_history_contract_unchanged --log-cli-level=INFO`
+             # 即可 1 个用例稳定复现。补齐 5 个实参，口径与上面的
+             # val_gross/val_cost/val_net/decay_reason 一致。
+             meta["oos_ret"], meta["oos_ret_basis"],
+             "n/a" if meta["oos_gross"] is None else f"{meta['oos_gross']:.3e}",
+             "n/a" if meta["oos_turnover"] is None else f"{meta['oos_turnover']:.4f}",
+             "" if not meta["oos_ret_reason"] else f"；{meta['oos_ret_reason']}")
     # 稳健选择摘要（一行）：口径/子窗/胜出者/边际/决定 + 旧口径会选谁
     _rs = meta["robust_select"]
     _wsub = ",".join(f"{x:+.3f}" for x in _rs["winner_sub_scores"]) or "n/a"

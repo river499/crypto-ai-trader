@@ -94,7 +94,15 @@ def _warn_strategy_forced_once(requested: bool) -> None:
 # 注意：本开关只管**生产循环跑不跑**。`drl/factor_miner.py` 的训练逻辑与
 # `_train_factor_miner_once()` 本体一律不改（复检/实验仍可直接调用），已部署组合
 # 因子的**推理**路径（factor_signal 策略消费、/factor/deploy）也不经过这里。
-FACTOR_TRAINING_ENABLED = False  # 因子挖掘循环已停用（三周期实测无边缘）；改回 True 即恢复
+#
+# ⚠️ 2026-10-19 用户拍板「受控恢复」（战役阶段三，选项A）：
+#   本常量已改回 True，但**封存结论不撤销**——见 docs/结项-因子挖掘路线封存说明-2026-10-13.md：
+#   该路线 2026-10-13 经 9 份证据文档判定"因子池+PPO 选择器在现有成本口径下无可部署
+#   边缘"（9.2 年 OOS 中位 −74.6%、DSR≈0）。本次恢复是**受控实验性运行**：
+#   · 部署仍必须过强门（evolve_rules._oos_gate_passed 的 oos_ret>0 + PBO/DSR 稽查）；
+#   · 状态/日志会明示"封存结论 + 实验性"，不要把本循环的产出当成已证明的 edge；
+#   · 随时可改回 False（一行回退，配置面/接口均不能改本常量）。
+FACTOR_TRAINING_ENABLED = True  # 2026-10-19 受控恢复（封存结论见 docs/结项-...；改回 False 即回退）
 
 # 软件强制关闭因子挖掘时对外的统一话术（status / API 报错共用，避免两处措辞漂移）
 FACTOR_DISABLED_REASON = ("因子挖掘已强制关闭（引擎层软件强制：15m/1h/4h 三周期实测"
@@ -1216,6 +1224,18 @@ class EvolveEngine(EvolveObservationsMixin):
         """
         from strategies.factor_signal import FactorSignalStrategy
         name = self._combo_strategy_name(symbol)
+        # 2026-10 周期一致性硬门（部署门）：训练/验证周期必须与实盘配置的周期一致。
+        # 取证：evolve_combo_ETH_USDT `base_timeframe=15m` 而 live_trading_config
+        # `timeframe=5m` —— 实盘跑了 6 周的是一个**从未被验证过的变体**（策略在 15m 上
+        # 训练/验证，5m 上运行）。这类"周期漂移"不会报错，只会静默地让样本外证据失效，
+        # 因此在部署源头直接拒绝，而不是等实盘时才发现。
+        _tf = self._effective_timeframe()
+        _live_tf = await self._live_timeframe_for(symbol)
+        if _live_tf and _live_tf != _tf:
+            raise RuntimeError(
+                f"周期不一致：策略在 {_tf} 上训练/验证，而实盘配置为 {_live_tf} —— "
+                f"部署等于把未经验证的变体接进实盘，已拒绝。"
+                f"请先把实盘周期改为 {_tf}，或按 {_live_tf} 重新训练")
         prev = get_dynamic(name)
         prev_version = 0
         if prev and prev.get("version"):
@@ -1251,6 +1271,7 @@ class EvolveEngine(EvolveObservationsMixin):
             "evolve_meta": {
                 "fitness": (meta or {}).get("fitness"),
                 "oos_report": report,
+                "oos_ret": (meta or {}).get("oos_ret"),
                 "selected_factors": (meta or {}).get("selected_factors", []),
                 "deployed_at": time.time(),
                 "round_no": (meta or {}).get("round_no"),
@@ -1262,6 +1283,23 @@ class EvolveEngine(EvolveObservationsMixin):
         log.info("[evolve] 进化组合因子策略 %s %s 已部署（%d 个因子）",
                  name, version, len(weights))
         return {"name": name, "version": version, "spec": spec}
+
+    async def _live_timeframe_for(self, symbol: str) -> Optional[str]:
+        """实盘已武装该标的时的配置周期；未武装/非 live 返回 None（部署门用）。
+
+        读取失败/键缺失一律返回 None（宁可少拦一次也不要让 KV 异常把训练循环打断）；
+        真正的周期不一致由部署门在 `_deploy_factor_strategy` 里显式拒绝并给出指引。
+        """
+        try:
+            mode = await self.db.kv_get("trading_mode", "paper")
+            if mode != "live":
+                return None
+            cfg = await self.db.kv_json_get("live_trading_config") or {}
+            if str(cfg.get("symbol") or "") != symbol:
+                return None
+            return str(cfg.get("timeframe") or "")
+        except Exception:  # noqa: BLE001
+            return None
 
     async def _refresh_factor_strategy_backtest(self, name: str, symbol: str,
                                                 df, version: str) -> None:
@@ -1312,12 +1350,116 @@ class EvolveEngine(EvolveObservationsMixin):
                 log.info("[evolve] %s 回测摘要已刷新: %s", name, summary)
             else:
                 log.debug("[evolve] %s %s 回测摘要过期（当前部署非本轮），丢弃", name, version)
+            # 2026-10 策略可信度硬门③：顺手跑 PBO/DSR 过拟合检测（同一份 df、同一个
+            # 后台任务，不增加部署延迟）。判定过拟合 ⇒ 已部署策略降级为草稿。
+            await self._assess_combo_overfit(name, symbol, df, version, spec)
         except Exception as e:  # noqa: BLE001
             if _owned_now():
                 self._factor_miner_status["combo_backtest_error"] = f"回测摘要失败: {e}"
                 log.warning("[evolve] %s 回测摘要失败: %s", name, e)
             else:
                 log.debug("[evolve] %s %s 回测失败但部署已换代，丢弃错误", name, version)
+
+    async def _assess_combo_overfit(self, name: str, symbol: str, df, version: str,
+                                    spec: dict) -> None:
+        """部署后 PBO/DSR 过拟合检测（2026-10 策略可信度硬门③）。
+
+        背景（audit）：进化部署链此前完全没有 PBO/DSR —— `evolve_meta.backtest`
+        恒为 null，"PBO/DSR 只接进了 AI 设计路径"。这里复用
+        `backtest/overfit.detect_overfit`，挂在**已有的后台回测任务**上，不增加
+        部署延迟、不阻塞训练循环。
+
+        语义（刻意保守，避免误伤）：
+        - 有证据且判过拟合（PBO>0.5 或 DSR<0.5）⇒ 把已部署策略**降级为草稿**
+          （spec 打 `overfit_suspected` + 落 `evolve_meta.backtest` 证据），
+          发通知 + CRITICAL 告警（草稿仍可人工启用）。
+        - 证据缺失/超时/异常 ⇒ 只记 `combo_overfit_error`，**不动状态**。
+        规模由 drl.evolve_rules 的 _PBO_* 模块常量约束（PBO 需多候选×多折回测，CPU 较重）。
+        """
+        from drl import evolve_rules as _er
+        if not bool(getattr(_er, "_PBO_GATE_ENABLED", True)):
+            return
+        try:
+            from backtest import overfit as _of
+            from drl.evolve_rules import overfit_gate_failed
+
+            _bars = int(getattr(_er, "_PBO_BARS", 800) or 0)
+            d = df
+            if _bars > 0 and d is not None and len(d) > _bars:
+                d = d.iloc[-_bars:]
+            if d is None or len(d) < 300:
+                self._factor_miner_status["combo_overfit_error"] = \
+                    "数据不足（<300 根），跳过过拟合检测"
+                return
+            cfg = _of.OverfitConfig(
+                symbol=symbol, timeframe=self._effective_timeframe(),
+                n_folds=3,
+                cscv_splits=int(getattr(_er, "_PBO_SPLITS", 4) or 0))
+            _prev_cand = _of._PBO_CANDIDATES
+            try:
+                _of._PBO_CANDIDATES = max(
+                    4, int(getattr(_er, "_PBO_CANDIDATES", 10) or 10))
+                rep = await asyncio.wait_for(
+                    asyncio.to_thread(_of.detect_overfit, d, name,
+                                      dict(spec.get("params") or {}), cfg),
+                    timeout=float(getattr(_er, "_PBO_TIMEOUT_SEC", 180.0) or 180.0))
+            finally:
+                _of._PBO_CANDIDATES = _prev_cand
+
+            ev = {"pbo": float(rep.pbo),
+                  "dsr": (None if rep.dsr is None else float(rep.dsr)),
+                  "verdict": rep.verdict, "score": float(rep.score),
+                  "at": time.time()}
+            self._factor_miner_status["combo_overfit"] = ev
+            self._factor_miner_status["combo_overfit_error"] = ""
+            log.info("[evolve] %s PBO/DSR 检测完成: pbo=%.2f dsr=%s verdict=%s",
+                     name, ev["pbo"], ev["dsr"], ev["verdict"])
+
+            # 证据落进 spec（可审计；策略仓库/就绪检查可读），并据此决定是否降级
+            cur = get_dynamic(name) or {}
+            if not cur or str(cur.get("version") or "") != str(version):
+                log.debug("[evolve] %s 过拟合证据过期（当前部署非本轮），丢弃", name)
+                return
+            em = dict(cur.get("evolve_meta") or {})
+            em["backtest"] = ev
+            cur["evolve_meta"] = em
+            failed, why = overfit_gate_failed(ev["pbo"], ev["dsr"])
+            if not failed:
+                register_dynamic(name, cur)
+                await self._upsert_ai_strategy(name, cur)
+                return
+            cur["overfit_suspected"] = True
+            # 注册表此前已把 status 烧成 "active"（首次注册时归一化写入），
+            # 只加标记不会触发重新归一化 —— 显式降级 + 用共享规则算原因
+            # （与 ai/strategy_designer.mark_status 同语义：草稿可人工启用）。
+            from strategies import _draft_reason_from_flags as _drf
+            cur["status"] = "draft"
+            cur["draft_reason"] = _drf(cur) or why
+            register_dynamic(name, cur)
+            await self._upsert_ai_strategy(name, cur)
+            log.warning("[evolve] %s 未通过 PBO/DSR 过拟合检测，已降级为草稿: %s",
+                        name, why)
+            try:
+                from core.notify import notify
+                await notify(self.db, "进化引擎：策略降级为草稿",
+                             f"{name} {why}（已自动标记为草稿，可人工复核后启用）")
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                _mon = getattr(self, "monitor", None)
+                if _mon is not None:
+                    _mon.alert("CRITICAL", "strategy_overfit_draft",
+                               f"{name} 未通过 PBO/DSR 过拟合检测，已降级为草稿：{why}",
+                               key=name)
+            except Exception:  # noqa: BLE001
+                pass
+        except asyncio.TimeoutError:
+            self._factor_miner_status["combo_overfit_error"] = \
+                "过拟合检测超时（未测得，不降级）"
+            log.warning("[evolve] %s PBO/DSR 检测超时（未降级）", name)
+        except Exception as e:  # noqa: BLE001
+            self._factor_miner_status["combo_overfit_error"] = f"过拟合检测失败: {e}"
+            log.warning("[evolve] %s PBO/DSR 检测失败: %s", name, e)
 
     def _compute_combo_factor_health(self, df, weights: dict) -> dict:
         """已部署组合因子的近期 IC 健康度（第3项完善：IC 衰变监控/上线质检）。
@@ -2039,6 +2181,13 @@ class EvolveEngine(EvolveObservationsMixin):
         out["enabled"] = bool(FACTOR_TRAINING_ENABLED)
         out["disabled_reason"] = ("" if FACTOR_TRAINING_ENABLED
                                   else FACTOR_DISABLED_REASON)
+        if FACTOR_TRAINING_ENABLED:
+            # 2026-10-19 受控恢复横幅（封存结论不撤销，见选项A决策）：
+            # 前端据此把本管线标注为"实验性"，避免把无边缘路线的产出当成已证明。
+            out["route_note"] = (
+                "因子挖掘为受控实验性运行（2026-10-19 恢复）：该路线 2026-10-13 经 9 份证据"
+                "文档判定无边缘（9.2 年 OOS 中位 −74.6% / DSR≈0，docs/结项-因子挖掘路线封存"
+                "说明-2026-10-13.md）；部署仍须过 oos_ret>0 + PBO/DSR 门")
         if not FACTOR_TRAINING_ENABLED:
             out["active"] = False
             out["next_run"] = 0
@@ -2202,6 +2351,15 @@ class EvolveEngine(EvolveObservationsMixin):
             "engine_reject_downshift_after": int(getattr(settings, "engine_reject_downshift_after", 6) or 0),
             "engine_train_on_demo": bool(getattr(settings, "engine_train_on_demo", False)),
             "engine_anchor_max_fitness": float(getattr(settings, "engine_anchor_max_fitness", 50.0) or 0.0),
+            # 2026-10-19 P1 修复：费率键必须在 config_keys 里，否则 apply_config 的
+            # allowed 集合不含它们 ⇒ web 白名单放行后引擎一律"未知配置项"400
+            # （round22c 费率入库的缺口）。
+            "exchange_spot_maker_fee": float(getattr(settings, "exchange_spot_maker_fee", 0.0008)),
+            "exchange_spot_taker_fee": float(getattr(settings, "exchange_spot_taker_fee", 0.0010)),
+            "exchange_contract_maker_fee": float(getattr(settings, "exchange_contract_maker_fee", 0.0002)),
+            "exchange_contract_taker_fee": float(getattr(settings, "exchange_contract_taker_fee", 0.0005)),
+            "exchange_contract_funding_rate": float(getattr(
+                settings, "exchange_contract_funding_rate", 3.13e-06)),
             "strategy_population": bool(getattr(settings, "strategy_population", True)),
             # 训练能力参数（n_episodes/ppo_epochs，4→8→16 实验；collect_workers 并行上量）
             "strategy_n_episodes": int(getattr(settings, "strategy_n_episodes", 16) or 0),
@@ -2357,6 +2515,19 @@ class EvolveEngine(EvolveObservationsMixin):
                 if changes["strategy_enabled"] and not STRATEGY_TRAINING_ENABLED:
                     _warn_strategy_forced_once(True)
                 pending.append(("strategy_enabled", _forced, None))
+            # 2026-10-19 P1 修复：费率键入库（round22c）——web 白名单本已含 5 个
+            # 费率键，但 apply_config 的 allowed 集合此前不含它们 ⇒ API 恒 400
+            # （"面板可改"成死配置）。补上校验与落库（settings 字段 + config.yaml）。
+            _check("exchange_spot_maker_fee", "exchange_spot_maker_fee",
+                   conv=float, min_v=0.0, max_v=0.1)
+            _check("exchange_spot_taker_fee", "exchange_spot_taker_fee",
+                   conv=float, min_v=0.0, max_v=0.1)
+            _check("exchange_contract_maker_fee", "exchange_contract_maker_fee",
+                   conv=float, min_v=0.0, max_v=0.1)
+            _check("exchange_contract_taker_fee", "exchange_contract_taker_fee",
+                   conv=float, min_v=0.0, max_v=0.1)
+            _check("exchange_contract_funding_rate", "exchange_contract_funding_rate",
+                   conv=float, min_v=-0.01, max_v=0.01)
             _check("strategy_interval", "strategy_interval", "_strategy_drl_interval",
                    conv=int, min_v=1)
             _check("engine_rolling_window", "engine_rolling_window", "_rolling_window",
@@ -3202,7 +3373,9 @@ class EvolveEngine(EvolveObservationsMixin):
         # 7.0 OOS 安检门前置（Task 4）：未通过安检的因子不得成为 factor best
         # 基线，也不得发布级联因子——此前安检在 save_agent(is_best=True) 之后，
         # 被拦模型照样覆盖 best（研究最佳与部署基线混为一谈）。
-        gate_ok, gate_reason = _oos_gate_passed(result.get("report"))
+        # 2026-10：传入样本外净收益（此前 oos_ret 只被 _log_round 落库、从不参与
+        # 判定 —— 部署轮 #4874 oos_ret=-0.2312 依然通过部署并注册为 active 策略）。
+        gate_ok, gate_reason = _oos_gate_passed(result.get("report"), _fm_oos_ret(result))
         if data_source_used == "demo":
             self._factor_miner_status["oos_rejected"] = "演示数据训练，禁止级联发布"
             log.warning("[evolve] 因子挖掘使用演示数据训练，跳过最佳保存与级联发布")
@@ -3300,6 +3473,9 @@ class EvolveEngine(EvolveObservationsMixin):
                 _rep_path.write_text(_json.dumps({
                     "fitness": float(new_fitness),
                     "oos_report": result.get("report") or {},
+                    # 2026-10（自审核 M1）：手动重部署经此伴随文件还原元数据，此前不含
+                    # oos_ret ⇒ 手动重部署的 evolve_combo 一律被注册层判为草稿。
+                    "oos_ret": _fm_oos_ret(result),
                     "selected_factors": result.get("selected_factors", []),
                     "round_no": int(self._factor_miner_status.get("episode", 0)),
                     "ts": time.time(),
@@ -3392,6 +3568,11 @@ class EvolveEngine(EvolveObservationsMixin):
                     "fitness": float(new_fitness),
                     "selected_factors": result.get("selected_factors", []),
                     "round_no": self._factor_miner_status.get("episode", 0),
+                    # 2026-10：样本外净收益随部署落进 spec（evolve_meta.oos_ret），
+                    # 否则注册层无法判断"这个部署过的策略是否证明过能盈利"——
+                    # 此前 spec 只有 IC 指标，oos_ret 只躺在轮次表里，导致
+                    # `_draft_reason_from_flags` 无从下手、负期望策略以 active 身份上线。
+                    "oos_ret": _fm_oos_ret(result),
                 }
                 _dep = await self._deploy_factor_strategy(
                     symbol, _weights, result.get("report"), _meta)

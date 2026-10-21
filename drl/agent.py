@@ -1365,38 +1365,10 @@ def train_drl(df, cfg: dict, on_progress: Optional[Callable[[dict], None]] = Non
             agent.critic.lr = lr_critic_init * lr_scale
 
             # 并行收集轨迹（每个 worker 独立 rng，见 D1）
-            trajs = list(pool.map(_collect_one, [(ep, i) for i in range(n_episodes)]))
-            # 推入经验回放缓冲区（启用时）
-            if replay_buf is not None:
-                for t in trajs:
-                    replay_buf.push(t["states"], t["actions"], t["rewards"], t["old_log_probs"])
-            # 从缓冲区混合采样（启用时）或直接用当前批量
-            if replay_buf is not None and len(replay_buf) > 0:
-                mixed = replay_buf.sample(
-                    batch_size=max(len(t["states"]) for t in trajs),  # 目标批量大小 ≈ 当前最大轨迹
-                    mix_ratio=replay_mix_ratio)
-                states = mixed["states"]
-                actions = mixed["actions"]
-                rewards = mixed["rewards"]
-                old_log_probs = mixed["old_log_probs"]
-                seg_lens = mixed["segment_lengths"]
-            else:
-                states = np.concatenate([t["states"] for t in trajs])
-                actions = np.concatenate([t["actions"] for t in trajs])
-                rewards = np.concatenate([t["rewards"] for t in trajs])
-                old_log_probs = np.concatenate([t["old_log_probs"] for t in trajs])
-                seg_lens = [t["steps"] for t in trajs]
-            stats = agent.train_batch(states, actions, rewards, old_log_probs,
-                                  ppo_epochs=ppo_epochs,
-                                  mini_batch_size=min(mini_batch_size, len(states)),
-                                  segment_lengths=seg_lens,
-                                  advantage_scale=_adv_scale,
-                                  actor_grad_clip=actor_grad_clip)
-            # EMA：每轮 PPO 更新后推进平滑权重
-            if _ema_decay > 0.0:
-                agent._update_ema()
-            # 批量收益：取各轨迹收益的均值（比单条轨迹更稳）
-            total_ret = float(np.mean([t["total_ret"] for t in trajs]))
+            trajs, stats, total_ret = _collect_and_update(
+                agent, pool, _collect_one, ep, n_episodes, replay_buf,
+                replay_mix_ratio, ppo_epochs, mini_batch_size,
+                _adv_scale, actor_grad_clip, _ema_decay)
             row = {
                 "episode": ep, "total_ret": round(total_ret, 6),
                 "final_equity": round(float(np.mean([t["final_equity"] for t in trajs])), 2),
@@ -1546,20 +1518,8 @@ def train_drl(df, cfg: dict, on_progress: Optional[Callable[[dict], None]] = Non
             # 无验证轮次：保留上一轮的 _adv_scale（不重置）
             history.append(row)
 
-            if on_progress:
-                try:
-                    on_progress({
-                        "episode": ep, "episodes": episodes,
-                        "total_ret": round(total_ret, 6),
-                        "best_ret": round(max(best_train_ret, best_val_ret), 6),
-                        "val_ret": None if val_ret is None else round(val_ret, 6),
-                        "final_equity": round(row["final_equity"], 2),
-                        "epsilon": stats["epsilon"],
-                        "policy_loss": stats["policy_loss"],
-                        "elapsed_sec": round(time.time() - t0, 1),
-                    })
-                except Exception as e:  # noqa: BLE001
-                    log.warning("[drl] 进度回调异常: %s", e)
+            _emit_train_progress(on_progress, ep, episodes, total_ret,
+                               best_train_ret, best_val_ret, val_ret, row, stats, t0)
 
     # 若期间从未验证成功（异常），退回当前 agent
     finally:
@@ -1576,245 +1536,15 @@ def train_drl(df, cfg: dict, on_progress: Optional[Callable[[dict], None]] = Non
     # ============ OOS 独立评估（防过拟合核心） ============
     # 训练结束后用【完全未见过】的 oos_df 评估最优模型，与训练段对比：
     # 若训练段收益高但 OOS 大幅缩水 → 过拟合信号。OOS 段在训练/验证中从未被使用。
-    oos_report = {"enabled": False}
-    deployment_blocked = False  # D3：OOS 硬门触发后置 True（拦截 Pine 自动产出）
-    if len(oos_df) >= oos_min_bars:
-        try:
-            # P1-5：多段 OOS 评估——把 OOS 段切成连续子段，每段独立跑 greedy 取中位数，
-            # 降低单段行情运气导致的评估噪声；段数=1 或数据不足时退化为单段（原逻辑）。
-            oos_segments = max(1, int(cfg.get("oos_segments", 1)))
-            seg_len = len(oos_df) // oos_segments
-            oos_rets: list = []
-            oos_pos_ratios: list = []
-            oos_equities_all: list = []
-            oos_bhs: list = []          # 同段买入持有（基准）
-            oos_turnovers: list = []    # 实收换手基数（活跃度守卫）
-            oos_segment_equities: list[list[float]] = []
-            oos_final_equities: list = []
-            if oos_segments > 1 and seg_len >= oos_min_bars:
-                for i in range(oos_segments):
-                    start = i * seg_len
-                    end = len(oos_df) if i == oos_segments - 1 else (i + 1) * seg_len
-                    seg = oos_df.iloc[start:end]
-                    seg_extra = (extra_factors_oos[start:end]
-                                 if extra_factors_oos is not None else None)
-                    seg_env = TradingEnv(seg, start_cash=float(cfg.get("start_cash", 10000.0)),
-                                         fee_rate=float(cfg.get("fee_rate", 0.001)),
-                                         vol_penalty=vol_penalty, cost_scale=1.0,
-                                         slippage=slippage,
-                                         min_trade_zone=float(cfg.get("min_trade_zone", 0.05)),
-                                         extra_factors=seg_extra,
-                                         state_window=state_window,
-                                         participation_rate=float(cfg.get("participation_rate", 0.0)),
-                                         funding_rate=float(cfg.get("funding_rate", 0.0)),
-                                         **policy_env_kwargs(cfg))
-                    seg_traj = run_episode(seg_env, lambda s: final_agent.greedy_action(s))
-                    oos_rets.append(float(seg_traj["total_ret"]))
-                    oos_bhs.append(_bh_return(seg))
-                    oos_turnovers.append(float(seg_traj.get("turnover", 0.0)))
-                    oos_pos_ratios.append(float(seg_traj["final_position_ratio"]))
-                    oos_final_equities.append(float(seg_traj["final_equity"]))
-                    seg_equities = [info.get("equity") for info in seg_traj.get("infos", [])
-                                    if info.get("equity") is not None]
-                    oos_segment_equities.append(seg_equities)
-                oos_ret = float(np.median(oos_rets))  # 中位数收益：对单段运气更稳健
-                oos_position_ratio = float(np.median(oos_pos_ratios))
-                oos_equity_final = float(np.median(oos_final_equities))
-            else:
-                oos_env = TradingEnv(oos_df, start_cash=float(cfg.get("start_cash", 10000.0)),
-                                     fee_rate=float(cfg.get("fee_rate", 0.001)),
-                                     vol_penalty=vol_penalty, cost_scale=1.0,
-                                     slippage=slippage,
-                                     min_trade_zone=float(cfg.get("min_trade_zone", 0.05)),
-                                     extra_factors=extra_factors_oos,
-                                     state_window=state_window,
-                                     participation_rate=float(cfg.get("participation_rate", 0.0)),
-                                     funding_rate=float(cfg.get("funding_rate", 0.0)),
-                                     **policy_env_kwargs(cfg))
-                oos_traj = run_episode(oos_env, lambda s: final_agent.greedy_action(s))
-                oos_ret = float(oos_traj["total_ret"])
-                oos_position_ratio = float(oos_traj["final_position_ratio"])
-                oos_equity_final = float(oos_traj["final_equity"])
-                oos_equities_all = [info.get("equity") for info in oos_traj.get("infos", [])
-                                    if info.get("equity") is not None]
-                oos_rets = [oos_ret]
-                oos_bhs = [_bh_return(oos_df)]
-                oos_turnovers = [float(oos_traj.get("turnover", 0.0))]
-                oos_pos_ratios = [oos_position_ratio]
-            if oos_segment_equities:
-                oos_equity_metrics = _aggregate_oos_segment_metrics(oos_segment_equities)
-            else:
-                oos_equity_metrics = {
-                    "sharpe": _equity_sharpe(oos_equities_all)
-                    if len(oos_equities_all) > 2 else 0.0,
-                    "max_drawdown": _equity_drawdown(oos_equities_all)
-                    if len(oos_equities_all) > 2 else 0.0,
-                }
-            # 基准相对口径（2026-10）：超额 = 模型 OOS 收益 − 同段买入持有收益。
-            # 逐段算超额取中位数（与 oos_ret 的多段中位数同构）。必须在过拟合衰减
-            # 之前算好——衰减判据也已改为超额口径（见下）。
-            # 2026-10 做空奖惩设计（评估端对齐）：做空模型基准切现金（超额=绝对收益）。
-            oos_bh_ret = 0.0 if _short_mode else (
-                float(np.median(oos_bhs)) if oos_bhs else 0.0)
-            _raw_exc_seg = ([float(a) for a in oos_rets] if _short_mode
-                            else [float(a - b) for a, b in zip(oos_rets, oos_bhs)])
-            oos_excess_segments = [round(x, 6) for x in _raw_exc_seg]
-            # 2026-10 审计修复（MED-3）：超额 = **逐段超额的中位数**——旧口径
-            # `median(段收益) − median(段基准)` 与逐段中位数不等价，可与分段门
-            # "≥2/3 子段为正"符号相反（同一数据两个门一个放行一个拦截）。
-            oos_excess = (float(np.median(_raw_exc_seg)) if _raw_exc_seg
-                          else oos_ret - oos_bh_ret)
-            oos_excess_basis = ("cash_benchmark" if _short_mode else
-                                ("segment_median" if _raw_exc_seg else "median_diff"))
-            oos_turnover = float(np.sum(oos_turnovers)) if oos_turnovers else 0.0
-            oos_active_segments = int(sum(1 for t in oos_turnovers if t > 1e-9))
-            # 训练段代表收益（用验证段 best 或训练段末收益）
-            train_ref = best_train_ret if best_train_ret > -1e8 else float(total_ret)
-            # 过拟合判断：OOS 相对"参照"的衰减（D3，语义见 _oos_decay）。
-            # 2026-10 基准相对口径：动作空间只能做多/空仓，OOS 落在熊市时**任何**
-            # 多头模型的绝对收益都是负的 ⇒ `_oos_decay(正训练段, 负OOS) = 1.0`
-            # ⇒ 硬门恒判"疑似过拟合"并把 deployment_blocked 置 True，
-            # 于是新的基准相对部署门根本没机会被问到（实测：超额 +2.4% 仍被硬门拦）。
-            # 改为在**超额**口径上判衰减：参照=验证段超额（模型没见过的段，
-            # 且同段基准可算），OOS 侧=同段超额；缺基准的老路径回退绝对口径。
-            _decay_ref = None
-            _decay_basis = "absolute"
-            if best_val_excess is not None and oos_bhs:
-                _decay_ref = float(best_val_excess)
-                _decay_basis = "excess"
-            elif oos_bhs:
-                # 做空奖惩设计：训练段参照基准同样切现金（与评估超额口径一致）
-                _decay_ref = float(train_ref - (0.0 if _short_mode else _bh_return(train_df)))
-                _decay_basis = "excess"
-            decay = _oos_decay(_decay_ref if _decay_ref is not None else train_ref,
-                               oos_excess if _decay_basis == "excess" else oos_ret)
-            # P1-7：市场状态（regime）对比——训练段 vs OOS 段波动率/趋势方向差异。
-            # 训练段趋势市 + OOS 震荡市会让任何模型显得"过拟合"，反之假通过；
-            # 此指标帮助判断 OOS 收益差异是否由行情状态剧变造成（而非模型能力）。
-            _tr = train_df["close"].pct_change().dropna()
-            _or = oos_df["close"].pct_change().dropna()
-            _train_vol = float(_tr.std()) if len(_tr) > 2 else 0.0
-            _oos_vol = float(_or.std()) if len(_or) > 2 else 0.0
-            _vol_ratio = _oos_vol / (_train_vol + 1e-12) if _train_vol > 0 else 0.0
-            _train_trend = float(train_df["close"].iloc[-1] / train_df["close"].iloc[0] - 1.0)
-            _oos_trend = float(oos_df["close"].iloc[-1] / oos_df["close"].iloc[0] - 1.0)
-            # 波动率剧变（>2.5 倍或 <0.4 倍）或趋势方向相反且都较显著 → 判定状态剧变
-            _regime_shift = bool(_vol_ratio > 2.5 or _vol_ratio < 0.4
-                                 or (_train_trend * _oos_trend < 0
-                                     and abs(_train_trend) > 0.05 and abs(_oos_trend) > 0.05))
-            oos_report = {
-                "enabled": True,
-                "oos_ret": round(oos_ret, 6),
-                "oos_rets": [round(r, 6) for r in oos_rets],  # P1-5：多段收益列表（单段时同旧口径）
-                "oos_segments": len(oos_rets),
-                "oos_ret_std": round(float(np.std(oos_rets)), 6) if len(oos_rets) > 1 else 0.0,
-                # 基准相对验收（见 _strategy_deploy_gate）：熊市里"保护住资本"应算合格，
-                # 牛市里"只会满仓躺赢"（超额 0）应被拒——旧口径只要求 oos_ret>0，
-                # 在下跌窗口里等价于"结构上不允许任何多头策略过门"（实测 452/501 轮被拒）。
-                "oos_bh_ret": round(oos_bh_ret, 6),           # 同段买入持有基准
-                "oos_excess": round(oos_excess, 6),           # 相对基准的超额（逐段中位数）
-                "oos_excess_basis": oos_excess_basis,        # segment_median/median_diff/single_segment
-                "oos_excess_segments": oos_excess_segments,   # 逐段超额（稳健性可见）
-                "oos_excess_positive_segments": int(sum(1 for x in oos_excess_segments if x > 0)),
-                # 活跃度（实收成本基数，见 TradingEnv._turnover_units）：用于识别
-                # "靠全程不交易在熊市里白拿超额"的模型——这类不该被当成会择时。
-                "oos_turnover": round(oos_turnover, 4),
-                "oos_active_segments": oos_active_segments,
-                "train_ret": round(train_ref, 6),
-                "decay": round(decay, 4),
-                # 衰减判据的口径与参照（审计可见）：excess = 相对基准的超额衰减，
-                # absolute = 旧的绝对收益衰减（缺基准字段时的回退路径）
-                "decay_basis": _decay_basis,
-                "decay_ref": (round(_decay_ref, 6) if _decay_ref is not None else None),
-                "overfit_likely": bool(decay > 0.5),  # 超额衰减过半 → 疑似过拟合
-                "oos_equity_final": round(oos_equity_final, 2),
-                "oos_position_ratio": round(oos_position_ratio, 4),
-                "oos_sharpe": round(oos_equity_metrics["sharpe"], 4),
-                "oos_max_drawdown": round(oos_equity_metrics["max_drawdown"], 4),
-                # P1-7：regime 对比
-                "train_vol": round(_train_vol, 6),
-                "oos_vol": round(_oos_vol, 6),
-                "vol_ratio": round(_vol_ratio, 3),
-                "train_trend": round(_train_trend, 4),
-                "oos_trend": round(_oos_trend, 4),
-                "regime_shift": _regime_shift,
-            }
-            # D3：OOS 硬门——样本外衰减过半视为过拟合，默认拒绝自动部署（Pine 产出）。
-            # 与 AI 策略过拟合守卫（严重过拟合即拦截）对齐，可 cfg.oos_hard_gate=False 关闭。
-            oos_hard_gate = bool(cfg.get("oos_hard_gate", True))
-            if oos_hard_gate and oos_report["overfit_likely"]:
-                oos_report["hard_rejected"] = True
-                # 原因文本必须与被判的量一致：超额口径下写"OOS 收益 vs 训练段"会
-                # 误导排查（数字与判据不是同一个东西）。
-                if _decay_basis == "excess":
-                    oos_report["reason"] = (
-                        f"样本外超额 {oos_excess:.4f} 较验证段超额 {_decay_ref:.4f} "
-                        f"衰减 {decay:.1%}，疑似过拟合，已拦截自动部署"
-                        f"（可关闭 oos_hard_gate 强制产出）")
-                else:
-                    oos_report["reason"] = (
-                        f"OOS 收益 {oos_ret:.4f} 较训练段 {train_ref:.4f} 衰减 {decay:.1%}，"
-                        f"疑似过拟合，已拦截自动部署（可关闭 oos_hard_gate 强制产出）")
-                deployment_blocked = True
-        except Exception as e:  # noqa: BLE001
-            log.warning("[drl] OOS 评估失败: %s", e)
-            oos_report = {"enabled": False}
+    oos_report, deployment_blocked = _evaluate_oos(
+        final_agent, oos_df, cfg, train_df, extra_factors_oos, oos_min_bars,
+        vol_penalty, slippage, state_window, _short_mode,
+        best_train_ret, best_val_excess, total_ret)
 
-    # DRL → Pine：与训练端同一口径（含因子 mu/sd 标准化），不可导出时给出原因说明
-    _metrics = {"train_ret": round(best_train_ret, 4),
-                "oos_ret": round(oos_report.get("oos_ret", 0.0), 4) if oos_report.get("enabled") else "-",
-                "sharpe": round(oos_report.get("oos_sharpe", 0.0), 3) if oos_report.get("enabled") else "-"}
-    # ---- 蒸馏导出（Pine 体积门 × 网络容量的长期解） ----
-    # teacher（final_agent）负责软件内实盘；若它装不进 Pine（大网络/级联因子），
-    # 蒸馏一个可导出的小网络（student）专供 TradingView 自动交易代码。
-    # 配置：
-    #   distill: 是否启用蒸馏（默认 True——体积门拦截时自动蒸馏，不静默失败）
-    #   distill_hidden: student 网络（默认 [16,16]，实测可装进 Pine）
-    #   distill_epochs / distill_lr: 蒸馏训练超参
-    # teacher 本身可导出时跳过蒸馏（向后兼容，行为不变）。
-    distill_enabled = bool(cfg.get("distill", True))
-    distill_hidden = [int(h) for h in (cfg.get("distill_hidden") or [16, 16])]
-    distill_epochs = max(10, int(cfg.get("distill_epochs", 300)))
-    distill_lr = float(cfg.get("distill_lr", 5e-3))
-    distill_agent_obj = None   # student（可导出的小网络）
-    distill_meta = None
-    if deployment_blocked:
-        pine_code, pine_note = "", (oos_report.get("reason") or "OOS 硬门判定疑似过拟合，已拦截自动部署")
-    else:
-        pine_code, pine_note = _build_drl_pine(
-            final_agent, str(cfg.get("name") or "rl_agent"),
-            factor_expression=factor_expr, factor_mu=factor_mu, factor_sd=factor_sd,
-            train_metrics=_metrics)
-        # teacher 装不进 Pine 且启用了蒸馏 → 蒸馏小网络再试导出
-        if not pine_code and distill_enabled:
-            try:
-                from .distill import distill_agent as _distill
-                from .distill import estimate_student_exportable as _can_export
-                # 单一事实源：与 distill 模块同一判据（此前内联重复实现）
-                if _can_export(final_agent, distill_hidden):
-                    log.info("[drl] teacher 装不进 Pine（%s），蒸馏小网络导出（hidden=%s）",
-                             pine_note[:60], distill_hidden)
-                    distill_agent_obj = _distill(
-                        final_agent, train_df, cfg,
-                        student_hidden=distill_hidden,
-                        epochs=distill_epochs, lr=distill_lr,
-                        seed=((int(seed) + 7) if seed is not None else 42))
-                    distill_meta = dict(getattr(distill_agent_obj, "distill_meta", {}))
-                    pine_code, pine_note = _build_drl_pine(
-                        distill_agent_obj, str(cfg.get("name") or "rl_agent"),
-                        factor_expression=factor_expr, factor_mu=factor_mu,
-                        factor_sd=factor_sd, train_metrics=_metrics)
-                    if pine_code:
-                        # 蒸馏版标记由 build_drl_pine 依据 is_distilled 自动写入
-                        # 头部（此处不再手动 replace——与模型文件重导路径同源）
-                        final_agent.distill = distill_agent_obj
-                        final_agent.distill_meta = distill_meta
-                        log.info("[drl] 蒸馏导出成功: Pine %d B（KL 收敛见日志）", len(pine_code))
-                    else:
-                        log.warning("[drl] 蒸馏后仍无法导出 Pine: %s", pine_note)
-            except Exception as e:  # noqa: BLE001
-                log.warning("[drl] 蒸馏失败（保持原不可导出状态）: %s", e)
-
+    # DRL → Pine（不可导出/被 OOS 硬门拦截时显式注明原因，供 UI 提示）
+    pine_code, pine_note, distill_agent_obj, distill_meta = _build_deployable_pine(
+        final_agent, cfg, train_df, seed, factor_expr, factor_mu, factor_sd,
+        deployment_blocked, oos_report, best_train_ret)
     result = {
         "agent": final_agent,
         "history": history,
@@ -2086,3 +1816,326 @@ def search_reward_coefficients(df, cfg: dict,
         "results": results,
         "search_space": space,
     }
+
+
+def _evaluate_oos(final_agent, oos_df, cfg, train_df, extra_factors_oos,
+                  oos_min_bars, vol_penalty, slippage, state_window,
+                  _short_mode, best_train_ret, best_val_excess, total_ret):
+    """OOS 独立评估（防过拟合核心）：用训练中【从未见过】的 oos_df 评估最优模型。
+
+    2026-10 屎山治理：从 train_drl 机械提取（行为零变化，test_drl_* 全套回归背书）。
+    返回 (oos_report, deployment_blocked)——deployment_blocked=True 拦截 Pine 自动产出。
+    """
+    oos_report = {"enabled": False}
+    deployment_blocked = False  # D3：OOS 硬门触发后置 True（拦截 Pine 自动产出）
+    if len(oos_df) >= oos_min_bars:
+        try:
+            # P1-5：多段 OOS 评估——把 OOS 段切成连续子段，每段独立跑 greedy 取中位数，
+            # 降低单段行情运气导致的评估噪声；段数=1 或数据不足时退化为单段（原逻辑）。
+            oos_segments = max(1, int(cfg.get("oos_segments", 1)))
+            seg_len = len(oos_df) // oos_segments
+            oos_rets: list = []
+            oos_pos_ratios: list = []
+            oos_equities_all: list = []
+            oos_bhs: list = []          # 同段买入持有（基准）
+            oos_turnovers: list = []    # 实收换手基数（活跃度守卫）
+            oos_segment_equities: list[list[float]] = []
+            oos_final_equities: list = []
+            if oos_segments > 1 and seg_len >= oos_min_bars:
+                for i in range(oos_segments):
+                    start = i * seg_len
+                    end = len(oos_df) if i == oos_segments - 1 else (i + 1) * seg_len
+                    seg = oos_df.iloc[start:end]
+                    seg_extra = (extra_factors_oos[start:end]
+                                 if extra_factors_oos is not None else None)
+                    seg_env = TradingEnv(seg, start_cash=float(cfg.get("start_cash", 10000.0)),
+                                         fee_rate=float(cfg.get("fee_rate", 0.001)),
+                                         vol_penalty=vol_penalty, cost_scale=1.0,
+                                         slippage=slippage,
+                                         min_trade_zone=float(cfg.get("min_trade_zone", 0.05)),
+                                         extra_factors=seg_extra,
+                                         state_window=state_window,
+                                         participation_rate=float(cfg.get("participation_rate", 0.0)),
+                                         funding_rate=float(cfg.get("funding_rate", 0.0)),
+                                         **policy_env_kwargs(cfg))
+                    seg_traj = run_episode(seg_env, lambda s: final_agent.greedy_action(s))
+                    oos_rets.append(float(seg_traj["total_ret"]))
+                    oos_bhs.append(_bh_return(seg))
+                    oos_turnovers.append(float(seg_traj.get("turnover", 0.0)))
+                    oos_pos_ratios.append(float(seg_traj["final_position_ratio"]))
+                    oos_final_equities.append(float(seg_traj["final_equity"]))
+                    seg_equities = [info.get("equity") for info in seg_traj.get("infos", [])
+                                    if info.get("equity") is not None]
+                    oos_segment_equities.append(seg_equities)
+                oos_ret = float(np.median(oos_rets))  # 中位数收益：对单段运气更稳健
+                oos_position_ratio = float(np.median(oos_pos_ratios))
+                oos_equity_final = float(np.median(oos_final_equities))
+            else:
+                oos_env = TradingEnv(oos_df, start_cash=float(cfg.get("start_cash", 10000.0)),
+                                     fee_rate=float(cfg.get("fee_rate", 0.001)),
+                                     vol_penalty=vol_penalty, cost_scale=1.0,
+                                     slippage=slippage,
+                                     min_trade_zone=float(cfg.get("min_trade_zone", 0.05)),
+                                     extra_factors=extra_factors_oos,
+                                     state_window=state_window,
+                                     participation_rate=float(cfg.get("participation_rate", 0.0)),
+                                     funding_rate=float(cfg.get("funding_rate", 0.0)),
+                                     **policy_env_kwargs(cfg))
+                oos_traj = run_episode(oos_env, lambda s: final_agent.greedy_action(s))
+                oos_ret = float(oos_traj["total_ret"])
+                oos_position_ratio = float(oos_traj["final_position_ratio"])
+                oos_equity_final = float(oos_traj["final_equity"])
+                oos_equities_all = [info.get("equity") for info in oos_traj.get("infos", [])
+                                    if info.get("equity") is not None]
+                oos_rets = [oos_ret]
+                oos_bhs = [_bh_return(oos_df)]
+                oos_turnovers = [float(oos_traj.get("turnover", 0.0))]
+                oos_pos_ratios = [oos_position_ratio]
+            if oos_segment_equities:
+                oos_equity_metrics = _aggregate_oos_segment_metrics(oos_segment_equities)
+            else:
+                oos_equity_metrics = {
+                    "sharpe": _equity_sharpe(oos_equities_all)
+                    if len(oos_equities_all) > 2 else 0.0,
+                    "max_drawdown": _equity_drawdown(oos_equities_all)
+                    if len(oos_equities_all) > 2 else 0.0,
+                }
+            # 基准相对口径（2026-10）：超额 = 模型 OOS 收益 − 同段买入持有收益。
+            # 逐段算超额取中位数（与 oos_ret 的多段中位数同构）。必须在过拟合衰减
+            # 之前算好——衰减判据也已改为超额口径（见下）。
+            # 2026-10 做空奖惩设计（评估端对齐）：做空模型基准切现金（超额=绝对收益）。
+            oos_bh_ret = 0.0 if _short_mode else (
+                float(np.median(oos_bhs)) if oos_bhs else 0.0)
+            _raw_exc_seg = ([float(a) for a in oos_rets] if _short_mode
+                            else [float(a - b) for a, b in zip(oos_rets, oos_bhs)])
+            oos_excess_segments = [round(x, 6) for x in _raw_exc_seg]
+            # 2026-10 审计修复（MED-3）：超额 = **逐段超额的中位数**——旧口径
+            # `median(段收益) − median(段基准)` 与逐段中位数不等价，可与分段门
+            # "≥2/3 子段为正"符号相反（同一数据两个门一个放行一个拦截）。
+            oos_excess = (float(np.median(_raw_exc_seg)) if _raw_exc_seg
+                          else oos_ret - oos_bh_ret)
+            oos_excess_basis = ("cash_benchmark" if _short_mode else
+                                ("segment_median" if _raw_exc_seg else "median_diff"))
+            oos_turnover = float(np.sum(oos_turnovers)) if oos_turnovers else 0.0
+            oos_active_segments = int(sum(1 for t in oos_turnovers if t > 1e-9))
+            # 训练段代表收益（用验证段 best 或训练段末收益）
+            train_ref = best_train_ret if best_train_ret > -1e8 else float(total_ret)
+            # 过拟合判断：OOS 相对"参照"的衰减（D3，语义见 _oos_decay）。
+            # 2026-10 基准相对口径：动作空间只能做多/空仓，OOS 落在熊市时**任何**
+            # 多头模型的绝对收益都是负的 ⇒ `_oos_decay(正训练段, 负OOS) = 1.0`
+            # ⇒ 硬门恒判"疑似过拟合"并把 deployment_blocked 置 True，
+            # 于是新的基准相对部署门根本没机会被问到（实测：超额 +2.4% 仍被硬门拦）。
+            # 改为在**超额**口径上判衰减：参照=验证段超额（模型没见过的段，
+            # 且同段基准可算），OOS 侧=同段超额；缺基准的老路径回退绝对口径。
+            _decay_ref = None
+            _decay_basis = "absolute"
+            if best_val_excess is not None and oos_bhs:
+                _decay_ref = float(best_val_excess)
+                _decay_basis = "excess"
+            elif oos_bhs:
+                # 做空奖惩设计：训练段参照基准同样切现金（与评估超额口径一致）
+                _decay_ref = float(train_ref - (0.0 if _short_mode else _bh_return(train_df)))
+                _decay_basis = "excess"
+            decay = _oos_decay(_decay_ref if _decay_ref is not None else train_ref,
+                               oos_excess if _decay_basis == "excess" else oos_ret)
+            # P1-7：市场状态（regime）对比——训练段 vs OOS 段波动率/趋势方向差异。
+            # 训练段趋势市 + OOS 震荡市会让任何模型显得"过拟合"，反之假通过；
+            # 此指标帮助判断 OOS 收益差异是否由行情状态剧变造成（而非模型能力）。
+            _tr = train_df["close"].pct_change().dropna()
+            _or = oos_df["close"].pct_change().dropna()
+            _train_vol = float(_tr.std()) if len(_tr) > 2 else 0.0
+            _oos_vol = float(_or.std()) if len(_or) > 2 else 0.0
+            _vol_ratio = _oos_vol / (_train_vol + 1e-12) if _train_vol > 0 else 0.0
+            _train_trend = float(train_df["close"].iloc[-1] / train_df["close"].iloc[0] - 1.0)
+            _oos_trend = float(oos_df["close"].iloc[-1] / oos_df["close"].iloc[0] - 1.0)
+            # 波动率剧变（>2.5 倍或 <0.4 倍）或趋势方向相反且都较显著 → 判定状态剧变
+            _regime_shift = bool(_vol_ratio > 2.5 or _vol_ratio < 0.4
+                                 or (_train_trend * _oos_trend < 0
+                                     and abs(_train_trend) > 0.05 and abs(_oos_trend) > 0.05))
+            oos_report = {
+                "enabled": True,
+                "oos_ret": round(oos_ret, 6),
+                "oos_rets": [round(r, 6) for r in oos_rets],  # P1-5：多段收益列表（单段时同旧口径）
+                "oos_segments": len(oos_rets),
+                "oos_ret_std": round(float(np.std(oos_rets)), 6) if len(oos_rets) > 1 else 0.0,
+                # 基准相对验收（见 _strategy_deploy_gate）：熊市里"保护住资本"应算合格，
+                # 牛市里"只会满仓躺赢"（超额 0）应被拒——旧口径只要求 oos_ret>0，
+                # 在下跌窗口里等价于"结构上不允许任何多头策略过门"（实测 452/501 轮被拒）。
+                "oos_bh_ret": round(oos_bh_ret, 6),           # 同段买入持有基准
+                "oos_excess": round(oos_excess, 6),           # 相对基准的超额（逐段中位数）
+                "oos_excess_basis": oos_excess_basis,        # segment_median/median_diff/single_segment
+                "oos_excess_segments": oos_excess_segments,   # 逐段超额（稳健性可见）
+                "oos_excess_positive_segments": int(sum(1 for x in oos_excess_segments if x > 0)),
+                # 活跃度（实收成本基数，见 TradingEnv._turnover_units）：用于识别
+                # "靠全程不交易在熊市里白拿超额"的模型——这类不该被当成会择时。
+                "oos_turnover": round(oos_turnover, 4),
+                "oos_active_segments": oos_active_segments,
+                "train_ret": round(train_ref, 6),
+                "decay": round(decay, 4),
+                # 衰减判据的口径与参照（审计可见）：excess = 相对基准的超额衰减，
+                # absolute = 旧的绝对收益衰减（缺基准字段时的回退路径）
+                "decay_basis": _decay_basis,
+                "decay_ref": (round(_decay_ref, 6) if _decay_ref is not None else None),
+                "overfit_likely": bool(decay > 0.5),  # 超额衰减过半 → 疑似过拟合
+                "oos_equity_final": round(oos_equity_final, 2),
+                "oos_position_ratio": round(oos_position_ratio, 4),
+                "oos_sharpe": round(oos_equity_metrics["sharpe"], 4),
+                "oos_max_drawdown": round(oos_equity_metrics["max_drawdown"], 4),
+                # P1-7：regime 对比
+                "train_vol": round(_train_vol, 6),
+                "oos_vol": round(_oos_vol, 6),
+                "vol_ratio": round(_vol_ratio, 3),
+                "train_trend": round(_train_trend, 4),
+                "oos_trend": round(_oos_trend, 4),
+                "regime_shift": _regime_shift,
+            }
+            # D3：OOS 硬门——样本外衰减过半视为过拟合，默认拒绝自动部署（Pine 产出）。
+            # 与 AI 策略过拟合守卫（严重过拟合即拦截）对齐，可 cfg.oos_hard_gate=False 关闭。
+            oos_hard_gate = bool(cfg.get("oos_hard_gate", True))
+            if oos_hard_gate and oos_report["overfit_likely"]:
+                oos_report["hard_rejected"] = True
+                # 原因文本必须与被判的量一致：超额口径下写"OOS 收益 vs 训练段"会
+                # 误导排查（数字与判据不是同一个东西）。
+                if _decay_basis == "excess":
+                    oos_report["reason"] = (
+                        f"样本外超额 {oos_excess:.4f} 较验证段超额 {_decay_ref:.4f} "
+                        f"衰减 {decay:.1%}，疑似过拟合，已拦截自动部署"
+                        f"（可关闭 oos_hard_gate 强制产出）")
+                else:
+                    oos_report["reason"] = (
+                        f"OOS 收益 {oos_ret:.4f} 较训练段 {train_ref:.4f} 衰减 {decay:.1%}，"
+                        f"疑似过拟合，已拦截自动部署（可关闭 oos_hard_gate 强制产出）")
+                deployment_blocked = True
+        except Exception as e:  # noqa: BLE001
+            log.warning("[drl] OOS 评估失败: %s", e)
+            oos_report = {"enabled": False}
+    return oos_report, deployment_blocked
+
+
+def _build_deployable_pine(final_agent, cfg, train_df, seed, factor_expr,
+                           factor_mu, factor_sd, deployment_blocked,
+                           oos_report, best_train_ret):
+    """DRL → Pine：模型转 TradingView 自动交易代码（含蒸馏小网络导出）。
+
+    2026-10 屎山治理：从 train_drl 机械提取（行为零变化，test_drl_* 回归背书）。
+    OOS 硬门触发时（deployment_blocked）不产出 Pine，只给出显式原因。
+    返回 (pine_code, pine_note, distill_agent_obj, distill_meta)。
+    """
+    # DRL → Pine：与训练端同一口径（含因子 mu/sd 标准化），不可导出时给出原因说明
+    _metrics = {"train_ret": round(best_train_ret, 4),
+                "oos_ret": round(oos_report.get("oos_ret", 0.0), 4) if oos_report.get("enabled") else "-",
+                "sharpe": round(oos_report.get("oos_sharpe", 0.0), 3) if oos_report.get("enabled") else "-"}
+    # ---- 蒸馏导出（Pine 体积门 × 网络容量的长期解） ----
+    # teacher（final_agent）负责软件内实盘；若它装不进 Pine（大网络/级联因子），
+    # 蒸馏一个可导出的小网络（student）专供 TradingView 自动交易代码。
+    # 配置：
+    #   distill: 是否启用蒸馏（默认 True——体积门拦截时自动蒸馏，不静默失败）
+    #   distill_hidden: student 网络（默认 [16,16]，实测可装进 Pine）
+    #   distill_epochs / distill_lr: 蒸馏训练超参
+    # teacher 本身可导出时跳过蒸馏（向后兼容，行为不变）。
+    distill_enabled = bool(cfg.get("distill", True))
+    distill_hidden = [int(h) for h in (cfg.get("distill_hidden") or [16, 16])]
+    distill_epochs = max(10, int(cfg.get("distill_epochs", 300)))
+    distill_lr = float(cfg.get("distill_lr", 5e-3))
+    distill_agent_obj = None   # student（可导出的小网络）
+    distill_meta = None
+    if deployment_blocked:
+        pine_code, pine_note = "", (oos_report.get("reason") or "OOS 硬门判定疑似过拟合，已拦截自动部署")
+    else:
+        pine_code, pine_note = _build_drl_pine(
+            final_agent, str(cfg.get("name") or "rl_agent"),
+            factor_expression=factor_expr, factor_mu=factor_mu, factor_sd=factor_sd,
+            train_metrics=_metrics)
+        # teacher 装不进 Pine 且启用了蒸馏 → 蒸馏小网络再试导出
+        if not pine_code and distill_enabled:
+            try:
+                from .distill import distill_agent as _distill
+                from .distill import estimate_student_exportable as _can_export
+                # 单一事实源：与 distill 模块同一判据（此前内联重复实现）
+                if _can_export(final_agent, distill_hidden):
+                    log.info("[drl] teacher 装不进 Pine（%s），蒸馏小网络导出（hidden=%s）",
+                             pine_note[:60], distill_hidden)
+                    distill_agent_obj = _distill(
+                        final_agent, train_df, cfg,
+                        student_hidden=distill_hidden,
+                        epochs=distill_epochs, lr=distill_lr,
+                        seed=((int(seed) + 7) if seed is not None else 42))
+                    distill_meta = dict(getattr(distill_agent_obj, "distill_meta", {}))
+                    pine_code, pine_note = _build_drl_pine(
+                        distill_agent_obj, str(cfg.get("name") or "rl_agent"),
+                        factor_expression=factor_expr, factor_mu=factor_mu,
+                        factor_sd=factor_sd, train_metrics=_metrics)
+                    if pine_code:
+                        # 蒸馏版标记由 build_drl_pine 依据 is_distilled 自动写入
+                        # 头部（此处不再手动 replace——与模型文件重导路径同源）
+                        final_agent.distill = distill_agent_obj
+                        final_agent.distill_meta = distill_meta
+                        log.info("[drl] 蒸馏导出成功: Pine %d B（KL 收敛见日志）", len(pine_code))
+                    else:
+                        log.warning("[drl] 蒸馏后仍无法导出 Pine: %s", pine_note)
+            except Exception as e:  # noqa: BLE001
+                log.warning("[drl] 蒸馏失败（保持原不可导出状态）: %s", e)
+
+    return pine_code, pine_note, distill_agent_obj, distill_meta
+
+
+def _emit_train_progress(on_progress, ep, episodes, total_ret, best_train_ret,
+                          best_val_ret, val_ret, row, stats, t0):
+    """训练进度回调（from train_drl 主循环提取，行为零变化；回调异常只告警不中断）。"""
+    if on_progress:
+        try:
+            on_progress({
+                "episode": ep, "episodes": episodes,
+                "total_ret": round(total_ret, 6),
+                "best_ret": round(max(best_train_ret, best_val_ret), 6),
+                "val_ret": None if val_ret is None else round(val_ret, 6),
+                "final_equity": round(row["final_equity"], 2),
+                "epsilon": stats["epsilon"],
+                "policy_loss": stats["policy_loss"],
+                "elapsed_sec": round(time.time() - t0, 1),
+            })
+        except Exception as e:  # noqa: BLE001
+            log.warning("[drl] 进度回调异常: %s", e)
+
+
+def _collect_and_update(agent, pool, _collect_one, ep, n_episodes, replay_buf,
+                         replay_mix_ratio, ppo_epochs, mini_batch_size,
+                         _adv_scale, actor_grad_clip, _ema_decay):
+    """主循环单轮：并行收集轨迹 → 回放混合采样 → PPO 多轮 mini-batch 更新 → EMA 推进。
+
+    2026-10 屎山治理：从 train_drl 主循环机械提取（行为零变化，test_drl_* 回归背书）。
+    返回 (trajs, stats, total_ret)。副作用：replay_buf 追加样本、agent 权重与 EMA 更新。
+    """
+    trajs = list(pool.map(_collect_one, [(ep, i) for i in range(n_episodes)]))
+    # 推入经验回放缓冲区（启用时）
+    if replay_buf is not None:
+        for t in trajs:
+            replay_buf.push(t["states"], t["actions"], t["rewards"], t["old_log_probs"])
+    # 从缓冲区混合采样（启用时）或直接用当前批量
+    if replay_buf is not None and len(replay_buf) > 0:
+        mixed = replay_buf.sample(
+            batch_size=max(len(t["states"]) for t in trajs),  # 目标批量大小 ≈ 当前最大轨迹
+            mix_ratio=replay_mix_ratio)
+        states = mixed["states"]
+        actions = mixed["actions"]
+        rewards = mixed["rewards"]
+        old_log_probs = mixed["old_log_probs"]
+        seg_lens = mixed["segment_lengths"]
+    else:
+        states = np.concatenate([t["states"] for t in trajs])
+        actions = np.concatenate([t["actions"] for t in trajs])
+        rewards = np.concatenate([t["rewards"] for t in trajs])
+        old_log_probs = np.concatenate([t["old_log_probs"] for t in trajs])
+        seg_lens = [t["steps"] for t in trajs]
+    stats = agent.train_batch(states, actions, rewards, old_log_probs,
+                          ppo_epochs=ppo_epochs,
+                          mini_batch_size=min(mini_batch_size, len(states)),
+                          segment_lengths=seg_lens,
+                          advantage_scale=_adv_scale,
+                          actor_grad_clip=actor_grad_clip)
+    # EMA：每轮 PPO 更新后推进平滑权重
+    if _ema_decay > 0.0:
+        agent._update_ema()
+    # 批量收益：取各轨迹收益的均值（比单条轨迹更稳）
+    total_ret = float(np.mean([t["total_ret"] for t in trajs]))
+    return trajs, stats, total_ret

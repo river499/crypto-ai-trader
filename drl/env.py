@@ -444,7 +444,13 @@ class TradingEnv:
                         qty_delta = max(qty_delta, -max_delta, -vol_cap)
             # D2：成本率 = 手续费 + 滑点（与回测/纸面 paper_slippage 同口径）。
             # 滑点按成交额比例计（买卖对称，近似实际滑点成本），默认 0 向后兼容。
-            unit_cost = self.fee_rate * self.cost_scale + self.slippage
+            # 纵深防御（2026-10）：unit_cost 必须非负。HTTP 侧（TrainIn）已加 ge=0 约束，
+            # 但直接构造环境的研究脚本 / 训练循环仍可能传负值 —— 负 unit_cost 会让
+            # `cost = |Δqty|*price*unit_cost` 变成**收入**，且 -1 时 461 行的除数
+            # (1+unit_cost) 归零 → numpy 得 inf → 现金约束失效（实测恒价往返
+            # fee_rate=-0.05 时 10000→11052.63）。与 web/api/backtest.py 的
+            # `_safe_slip` / `_order_fee_rate` 同一纵深防御口径。
+            unit_cost = max(0.0, self.fee_rate * self.cost_scale + self.slippage)
             # P0-BUGFIX（成本被退还）：现货语义下买入数量必须夹到现金可支付范围
             # （成交额 + 费用 ≤ 现金），与回测 _execute_fill 的
             # `qty = min(qty, cash / (fill_price * (1 + fee_rate)))` 同构。
