@@ -13,6 +13,13 @@ import re
 
 from indicators.technical import SR_MIN_TOUCHES, SR_WINDOW
 
+# R3（第 49 批）：**AI 产出的来源标识集合**。
+# 设计路径写的是 `created_by="ai"`（见 ai/strategy_designer.py），而读取侧此前比的是
+# `"ai_design"` —— 一个**从不存在的取值** ⇒ 兜底句对老记录**从未生效**（死分支）。
+# 两个都收（历史库里可能有 ai_design），并保留 `source`/`ai_designed` 两个旧字段兜底。
+# 取值集中在这里，避免"写一处、判另一处"再次漂移。
+_AI_AUTHORED_SOURCES = frozenset({"ai", "ai_design"})
+
 
 # 图表成交标记块：按真实持仓变化（而非策略信号变量）画买卖点，
 # 因此覆盖止损/止盈/关键位离场/分批调仓等全部成交路径。
@@ -61,7 +68,22 @@ def resolve_pine(spec: dict) -> tuple[str, str]:
     code = (spec.get("pine_code") or "").strip()
     if code:
         # 库里老记录可能存的是零标记代码：读取侧兜底补齐，买卖点要求立刻生效
-        return ensure_trade_markers(code), ""
+        code = ensure_trade_markers(code)
+        # R3：**有代码也要把 note 带出去**。写入侧会给"非模板执行器 + AI 手写 Pine"
+        # 附免责说明（买卖点与引擎行为无对应保证），此前这里无条件丢掉 note ⇒
+        # 详情页/列表页都看不到这句提醒，用户会把那段代码当成策略的真实逻辑。
+        note = (spec.get("pine_note") or "").strip()
+        if note:
+            return code, note
+        # 修复前设计的记录（note 为空）在读取侧兜底补一句。按来源区分：进化/DRL
+        # 产物的 Pine 是**从模型导出**的，与策略天然对应，不能套这句话。
+        executor = spec.get("executor") or "price_action"
+        if (executor not in PINE_TEMPLATE_EXECUTORS
+                and (spec.get("created_by") in _AI_AUTHORED_SOURCES
+                     or spec.get("source") == "ai" or spec.get("ai_designed"))):
+            return code, (f"AI 手写的图表代码：执行器 {executor} 没有逐参数同源的 Pine 模板，"
+                          f"其买卖点与引擎实际行为没有对应保证（仅供人工参考）")
+        return code, ""
     executor = spec.get("executor") or "price_action"
     if executor in PINE_TEMPLATE_EXECUTORS:
         try:
@@ -79,6 +101,7 @@ PINE_PARAM_TYPES = {
     "rsiOB": ("rsi_ob", float),
     "slPct": ("stop_loss_pct", float), "tpPct": ("take_profit_pct", float),
     "useSRStop": ("use_sr_stop", bool), "sizePct": ("size_pct", float),
+    "useShort": ("use_short", bool),
 }
 
 
@@ -103,13 +126,20 @@ def parse_pine_params(code: str) -> dict:
                 params[key] = cast(raw)
             except ValueError:
                 continue
-    # 仓位：本软件导出为 default_qty_value=<size_pct*100>
-    m = re.search(r'default_qty_value=([\d.]+)', code)
-    if m:
-        try:
-            params["size_pct"] = round(float(m.group(1)) / 100.0, 4)
-        except ValueError:
-            pass
+    # 仓位：本软件导出为 default_qty_value=<size_pct*100>，**仅在 qty_type 为
+    # percent_of_equity 时**它才是百分比。R3：此前无条件读 default_qty_value ⇒
+    #   default_qty_type=strategy.fixed, default_qty_value=1 → size_pct=0.01（1 张合约被当成 1%）
+    #   default_qty_type=strategy.cash,  default_qty_value=1000 → size_pct=10.0
+    # 而设计通道里 **Pine 优先**（design() 用 pine_params 覆盖 JSON 参数，且 size_pct 的
+    # schema 上限是 1.0 ⇒ 10.0 会被夹成 1.0 = **满仓**）—— 一段正常的固定手数 Pine
+    # 会静默改掉仓位。现在只认约定口径，其余一律不臆测（JSON 的值保持权威）。
+    if "default_qty_type=strategy.percent_of_equity" in code:
+        m = re.search(r'default_qty_value=([\d.]+)', code)
+        if m:
+            try:
+                params["size_pct"] = round(float(m.group(1)) / 100.0, 4)
+            except ValueError:
+                pass
     return params
 
 
@@ -147,6 +177,12 @@ def check_pine_consistency(code: str, executor: str, params: dict) -> dict:
         # mode 不走 PINE_PARAM_TYPES（parse_pine_params 单独解析 input.string），单独认声明
         if re.search(r"mode\s*=\s*input\.string\(", code):
             declared.add("mode")
+        # 仓位不走 input：约定是 `default_qty_value=<size_pct*100>`（见 parse_pine_params
+        # 与上面那条 note）。R3：此前把 size_pct 当普通参数要求 input 名为 sizePct ⇒
+        # **本模块模板自己的输出**都过不了这条检查，于是一份正确实现仓位的 Pine
+        # 会被标成"一致性缺口"（假告警，用户在策略详情里看到的就是它）。
+        if "default_qty_type=strategy.percent_of_equity" in code:
+            declared.add("size_pct")
         for k in (params or {}):
             if k not in declared:
                 missing.append(f"params.{k} 无对应 input 声明")
@@ -158,6 +194,7 @@ _PA_DEFAULTS = {
     "mode": "breakout", "breakout_pct": 0.001,
     "volume_confirm": 1.2, "rsi_ob": 72, "stop_loss_pct": 0.02,
     "take_profit_pct": 0.04, "use_sr_stop": True, "size_pct": 0.5,
+    "use_short": True,
 }
 
 
@@ -200,6 +237,7 @@ def build_price_action_pine(spec: dict) -> str:
     push(f'slPct       = input.float({_pn(P["stop_loss_pct"])}, "止损比例", step=0.001)')
     push(f'tpPct       = input.float({_pn(P["take_profit_pct"])}, "止盈比例", step=0.001)')
     push(f'useSRStop   = input.bool({"true" if P["use_sr_stop"] else "false"}, "止损参考关键位")')
+    push(f'useShort    = input.bool({"true" if P.get("use_short", True) else "false"}, "允许做空（合约）")')
     push('')
     push('// ───── ② 关键位：摆动高低点 + 触碰计数 ─────')
     push('// 口径与本地回测/实盘执行器同源（indicators.technical 引擎常量），故不作 input：')

@@ -137,15 +137,23 @@ def get_by_key(key: str) -> dict | None:
     return None
 
 
+_log = __import__("logging").getLogger(__name__)
+
+
 def register_repository_strategies() -> list[str]:
-    """把仓库中的模板注册为可用策略（复用 price_action 执行器或原生策略）。"""
+    """把仓库中的模板注册为可用策略（复用 price_action 执行器或原生策略）。
+
+    R3（第 51 批）：**返回值必须判定**。此前无论注册成功与否都把名字 append 进返回值 ——
+    调用方（引擎启动日志 / 前端列表）于是看到"已注册"的假象，而注册表里根本没有它。
+    现在只报真正注册成功的，失败大声记一条 warning（模板是静态数据，失败=真问题）。
+    """
     from . import register_dynamic, _REGISTRY
     registered = []
     for t in REPOSITORY:
         name = t["name"]
         if name in _REGISTRY:
             continue  # 原生内置策略已有
-        register_dynamic(name, {
+        if not register_dynamic(name, {
             "name": name,
             "title": t["title"],
             "description": t["description"],
@@ -153,6 +161,9 @@ def register_repository_strategies() -> list[str]:
             "params": dict(t["default_params"]),
             "risk_tips": t["risk_tips"],
             "created_by": "repository",
-        })
+        }):
+            _log.warning("[strategies] 仓库模板 %s 注册被拒（执行器/参数结构非法），未纳入列表",
+                         name)
+            continue
         registered.append(name)
     return registered

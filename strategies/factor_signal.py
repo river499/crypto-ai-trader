@@ -46,26 +46,76 @@ class FactorSignalStrategy(Strategy):
         "min_hold_bars": 0,         # 最短持仓K线数（压换手；0=旧行为不限）
         "expression": "",           # factor="custom" 时的因子表达式（沙箱白名单）
         "combo_spec": "",           # factor="combo" 时的因子组合 JSON（{key: 权重}，来自 RL 挖掘）
+        # 2026-10-19 全局做空契约：默认允许做空（zhold 模式 z<0 开空），
+        # 可单策略关闭；实际下单还需全局 contract_short 放行（core.contract.allow_short）
+        "use_short": True,
     }
     param_schema = {
         "factor": {"type": "str", "choices": ["mom_ma10", "mom_ma30", "macd_hist", "rsi_osc", "vol_break", "bb_pos", "custom", "combo"],
                    "label": "因子"},
         "mode": {"type": "str", "choices": ["trend", "reversal", "zhold"], "label": "模式(顺势/反转/z符号持续持仓)"},
-        "buy_threshold": {"type": "float", "min": -100.0, "max": 100.0, "label": "买入阈值"},
-        "sell_threshold": {"type": "float", "min": -100.0, "max": 100.0, "label": "卖出阈值"},
+        # R3：条件参数统一用 `applies_when` 声明（提示词渲染器显示"仅 … 时生效"），
+        # 不再只靠 label 里的散文——两种写法并存会让"哪些参数是条件参数"无法被机械核对。
+        "buy_threshold": {"type": "float", "min": -100.0, "max": 100.0, "label": "买入阈值",
+                          "applies_when": "mode=trend 或 reversal；zhold 模式不比较阈值"},
+        "sell_threshold": {"type": "float", "min": -100.0, "max": 100.0, "label": "卖出阈值",
+                           "applies_when": "mode=trend 或 reversal；zhold 模式不比较阈值"},
         "stop_loss_pct": {"type": "float", "min": 0.001, "max": 0.2, "label": "止损比例"},
         "take_profit_pct": {"type": "float", "min": 0.001, "max": 0.5, "label": "止盈比例"},
         "size_pct": {"type": "float", "min": 0.05, "max": 1.0, "label": "下单比例"},
         "min_hold_bars": {"type": "int", "min": 0, "max": 1000, "label": "最短持仓K线数(压换手)"},
-        "expression": {"type": "str", "label": "自定义因子表达式（factor=custom 时生效）"},
-        "combo_spec": {"type": "str", "label": "RL组合因子 JSON（factor=combo 时生效，如 {\"vol_ratio\":-0.04}）"},
+        # 生效条件只在 `applies_when` 里写一次（标签不再重复，避免同一信息两处维护）
+        "expression": {"type": "str", "label": "自定义因子表达式",
+                       "applies_when": "factor=custom"},
+        "combo_spec": {"type": "str", "label": "RL组合因子 JSON（如 {\"vol_ratio\":-0.04}）",
+                       "applies_when": "factor=combo"},
         # 2026-10 多标挖因子直通修复：部署主标（combo_spec 键带标前缀时按它剥前缀，
         # 只取本标的列；不参与 UI 编辑（部署时由 spec 注入，回填展示））
         "base_symbol": {"type": "str", "label": "部署主标（组合因子按此标的剥前缀）"},
+        "use_short": {"type": "bool", "label": "允许做空（合约）"},
     }
+    # ⚠️ 刻意**不**声明静态 `param_constraints`：本执行器的阈值语义随 mode 反转 ——
+    # trend 模式要求 sell_threshold < buy_threshold（:261/:295），
+    # 而 reversal 模式恰好相反（:263/:300 是 `f < buy` 买、`f > sell` 卖）。
+    # 静态声明会在另一半模式下把**正确**的参数改坏，故改为覆写
+    # `_apply_param_constraints` 做**模式相关**的检查（见下）。
+
+    def _apply_param_constraints(self) -> None:
+        """模式相关的阈值顺序约束（覆写基类的静态声明，见上方注释）。
+
+        R3-10：AI/用户常把两个阈值填反（或按 `-100~100` 的假区间填），
+        而填反的后果不是"不出信号"就是"反向巨亏却高频成交"——**密度门只数成交笔数、
+        不看盈亏方向**，所以后者能顺利过门。本机实测（demo 1000 根、rsi_osc）：
+        `trend + buy=100/sell=-100` → 0 笔（被密度门拒）；按 RSI 真实量纲的
+        `trend + buy=65/sell=35` → 11 笔 / 收益 -8.37%（仍未达 15 笔门槛）。
+        这里按当前 mode 检查并把**反向**的填法对调，同时写进 param_warnings。
+        等值时视为合法（出厂默认 buy=sell=0.0，必须原样保留）。
+        """
+        mode = str(self.params.get("mode") or "")
+        buy = self.params.get("buy_threshold")
+        sell = self.params.get("sell_threshold")
+        if mode not in ("trend", "reversal") or buy is None or sell is None:
+            return
+        try:
+            b, s = float(buy), float(sell)
+        except (TypeError, ValueError):
+            return
+        if mode == "trend":
+            wrong, why = s > b, "trend 模式：f>buy 买、f<sell 卖，故需 卖出阈值 ≤ 买入阈值"
+        else:
+            wrong, why = b > s, "reversal 模式：f<buy 买、f>sell 卖，故需 买入阈值 ≤ 卖出阈值"
+        if not wrong:
+            return
+        self.params["buy_threshold"], self.params["sell_threshold"] = sell, buy
+        self.param_warnings.append(
+            f"{why}：收到 buy_threshold={buy!r}/sell_threshold={sell!r}，"
+            f"已自动对调为 buy_threshold={sell!r}/sell_threshold={buy!r}")
+        log.warning("[strategy] %s 阈值顺序与 mode=%s 矛盾：buy=%r/sell=%r → 已对调",
+                    self.name, mode, buy, sell)
 
     def reset(self) -> None:
         self._entry = None
+        self._short_entry = None   # 2026-10：空头止损此前恒死（开空即 _entry=None）
         self._bars_held = 0
         self._closes: list[float] = []
         self._opens: list[float] = []
@@ -266,10 +316,12 @@ class FactorSignalStrategy(Strategy):
 
         if position < 0:
             # ---- 空头持仓（contract_short 已开空）：f 转正即平空回补 ----
-            # 空头止损：价格上涨超过阈值 → 强制平空（与多头止损镜像）
-            if self._entry and price > self._entry * (1 + p["stop_loss_pct"]):
+            # 空头止损：价格上涨超过阈值 → 强制平空（与多头止损镜像）。
+            # 2026-10 修复：此前用 `self._entry`（开空成交即被 on_fill 置 None）
+            # ⇒ 空头止损分支恒死，zhold 空头只剩"z 穿零"离场、亏损无上限。
+            if self._short_entry and price > self._short_entry * (1 + p["stop_loss_pct"]):
                 return Signal(symbol, "buy", 1.0, strategy=self.name,
-                              reason=f"空头止损 {((price - self._entry) / self._entry):.2%}")
+                              reason=f"空头止损 {((price - self._short_entry) / self._short_entry):.2%}")
             if mode == "zhold":
                 if f >= 0.0 and self._bars_held >= min_hold:
                     return Signal(symbol, "buy", 1.0, strategy=self.name,
@@ -303,6 +355,24 @@ class FactorSignalStrategy(Strategy):
         return None
 
     def on_fill(self, symbol: str, side: str, price: float) -> None:
-        self._entry = price if side == "buy" else None
+        """带符号的入场价跟踪（2026-10 修复空头止损死代码）。
+
+        此前 `self._entry = price if buy else None`：开空(sell)成交即置 None，
+        空头止损分支 `if self._entry` 恒假。现在多头/空头各记各的入场价：
+        - buy：若此前持空（_short_entry 非空）⇒ 平空回补，清空头入场价；
+          否则 ⇒ 开多，记多头入场价。
+        - sell：若此前持多（_entry 非空）⇒ 平多，清多头入场价；
+          否则 ⇒ 开空，记空头入场价。
+        """
+        if side == "buy":
+            if self._short_entry is not None:
+                self._short_entry = None
+            else:
+                self._entry = price
+        else:  # sell
+            if self._entry is not None:
+                self._entry = None
+            else:
+                self._short_entry = price
         if side == "sell" or self._entry is None:
             self._bars_held = 0

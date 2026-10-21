@@ -11,11 +11,14 @@ class GridStrategy(Strategy):
         "grid_pct": 0.02,
         "qty_per_grid": 0.001,
         "max_positions": 20,
+        # 2026-10-20 全局做空：双向网格（价格上涨开空/加空，回落回补）。
+        "use_short": True,
     }
     param_schema = {
         "grid_pct": {"type": "float", "min": 0.001, "max": 0.2, "label": "网格间距"},
         "qty_per_grid": {"type": "float", "min": 0.0001, "max": 100, "label": "每档数量"},
         "max_positions": {"type": "int", "min": 1, "max": 200, "label": "最大档位数"},
+        "use_short": {"type": "bool", "label": "允许做空（合约）"},
     }
 
     def reset(self) -> None:
@@ -38,4 +41,11 @@ class GridStrategy(Strategy):
             self._base_price = price
             return Signal(symbol, "sell", qty=p["qty_per_grid"], strategy=self.name,
                           reason=f"网格卖出：价格上涨 {p['grid_pct']:.1%}")
+        # 2026-10-20 双向网格（合约）：空仓/持空时，上涨一档开空或加空；
+        # 回落一档由上面的买入分支自然回补（买入使负仓位向 0 收敛）。
+        if bool(p.get("use_short")) and price >= self._base_price * (1 + p["grid_pct"]) \
+                and -position < max_qty:
+            self._base_price = price
+            return Signal(symbol, "sell", qty=p["qty_per_grid"], strategy=self.name,
+                          reason=f"网格开空/加空：价格上涨 {p['grid_pct']:.1%}")
         return None

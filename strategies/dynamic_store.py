@@ -15,7 +15,11 @@ async def restore_from_db(db) -> int:
     """把 DB 中的动态策略 spec 恢复进内存注册表（幂等，可反复调用）。
 
     单条 spec 解析失败只跳过该条，不影响其余策略——曾因一条坏记录使整个
-    Web 服务起不来。返回成功恢复的策略数。
+    Web 服务起不来。返回**成功恢复**的策略数。
+
+    R3-16/17（本轮修复）：`register_dynamic` 现在会**校验**（executor 是否可用、
+    params 是否 dict），拒收的条目不再算进 restored，并且**逐条列出名字与原因**——
+    否则用户只会看到"策略变少了"而不知道原因（B5：不许静默失败）。
     """
     from core.database import AiStrategy
     from sqlalchemy import select
@@ -29,13 +33,23 @@ async def restore_from_db(db) -> int:
 
     import json
     count = 0
+    skipped: list[str] = []
     for r in rows:
+        name = getattr(r, "name", "?")
         try:
             spec = json.loads(r.spec_json or "{}")
             if not isinstance(spec, dict):
+                skipped.append(f"{name}（spec 不是 JSON 对象）")
                 continue
-            register_dynamic(r.name, spec)
+            if not register_dynamic(name, spec):
+                # register_dynamic 已打出具体原因（executor/params），此处只登记名字
+                skipped.append(f"{name}（校验未通过，详见上一条告警）")
+                continue
             count += 1
         except Exception as e:  # noqa: BLE001
-            log.warning("[dynamic_store] 策略 %s 恢复失败: %s", getattr(r, "name", "?"), e)
+            skipped.append(f"{name}（{type(e).__name__}: {e}）")
+            log.warning("[dynamic_store] 策略 %s 恢复失败: %s", name, e)
+    if skipped:
+        log.warning("[dynamic_store] 有 %d 条动态策略**未恢复**（已跳过，不影响其余策略与站点启动）：%s",
+                    len(skipped), "；".join(skipped))
     return count

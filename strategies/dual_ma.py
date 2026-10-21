@@ -18,8 +18,10 @@ class DualMAStrategy(Strategy):
         "risk_per_trade_pct": 0.0,
         # P1-5 ATR 止损距离：>0 时止损距离用 ATR×atr_stop_mult 而非 stop_loss_pct
         "atr_stop_mult": 0.0,
-        # 2026-10 全局做空：True 时空仓的快线下穿开空（负仓位，contract_short 配合）
-        "short_enabled": False,
+        # 2026-10 全局做空：True 时空仓的快线下穿开空（负仓位，contract_short 配合）。
+        # 2026-10-19 用户决策「全部策略默认允许做空，可单策略关闭」→ 默认 True
+        # （全局仍需 settings.contract_short/strategy_short_enabled 放行）。
+        "short_enabled": True,
     }
     param_schema = {
         "fast_period": {"type": "int", "min": 2, "max": 120, "label": "快线周期"},
@@ -29,8 +31,17 @@ class DualMAStrategy(Strategy):
         "take_profit_pct": {"type": "float", "min": 0.001, "max": 0.5, "label": "止盈比例"},
         "risk_per_trade_pct": {"type": "float", "min": 0.0, "max": 0.1, "label": "单笔风险预算%"},
         "atr_stop_mult": {"type": "float", "min": 0.0, "max": 10.0, "label": "ATR止损倍数"},
-        "short_enabled": {"type": "bool", "label": "允许开空（合约）"},
+        "short_enabled": {"type": "bool", "label": "允许做空（合约）"},
     }
+    # 跨字段语义约束（基类统一执行；违反时交换两值并记录到 param_warnings）。
+    # 快线周期必须**严格短于**慢线周期：否则双均线交叉语义整体反转——实测
+    # fast=120/slow=5 时 `fast > slow` 变成"长均线在短均线上方"（下跌趋势），
+    # 于是策略在下跌中买入；而 fast=12/slow=10 这种反转却仍能高频成交
+    # （52 笔/1000 根）**通过密度门**，只靠频率门拦不住（见
+    # .optim/bughunt/round3/lab/probe_param_sanity.py）。
+    param_constraints = (
+        ("fast_period", "slow_period", "快线周期必须小于慢线周期（否则均线交叉语义反转）"),
+    )
 
     def reset(self) -> None:
         self._prev_fast: Optional[float] = None

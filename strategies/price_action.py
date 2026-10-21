@@ -22,20 +22,30 @@ class PriceActionStrategy(Strategy):
         "take_profit_pct": 0.04,
         "use_sr_stop": True,
         "size_pct": 0.5,
+        # 2026-10-20 全局做空：阻力受阻/反弹缩量做空，空头按镜像止损止盈管理。
+        "use_short": True,
     }
     param_schema = {
         "mode": {"type": "str", "choices": ["breakout", "pullback"], "label": "入场模式(突破/回调)"},
-        "breakout_pct": {"type": "float", "min": 0.0001, "max": 0.02, "label": "突破确认幅度"},
-        "volume_confirm": {"type": "float", "min": 0.5, "max": 3.0, "label": "放量确认倍数"},
-        "rsi_ob": {"type": "float", "min": 60, "max": 90, "label": "RSI超买阈值"},
+        # R3：条件参数用 `applies_when` 声明（提示词渲染器会显示"仅 … 时生效"）。
+        # 实测：pullback 模式下改这两个参数，入场数完全不变（回调入场只有
+        # "价格在 support 上方 1% 内 + 缩量"两条），AI 无从得知就会把死旋钮当风控填。
+        "breakout_pct": {"type": "float", "min": 0.0001, "max": 0.02, "label": "突破确认幅度",
+                         "applies_when": "mode=breakout"},
+        "volume_confirm": {"type": "float", "min": 0.5, "max": 3.0,
+                           "label": "量能确认倍数（突破=放量下限；回调=缩量上限，方向相反）"},
+        "rsi_ob": {"type": "float", "min": 60, "max": 90, "label": "RSI超买阈值",
+                   "applies_when": "mode=breakout"},
         "stop_loss_pct": {"type": "float", "min": 0.001, "max": 0.1, "label": "止损比例"},
         "take_profit_pct": {"type": "float", "min": 0.001, "max": 0.3, "label": "止盈比例"},
         "use_sr_stop": {"type": "bool", "label": "止损参考关键位"},
         "size_pct": {"type": "float", "min": 0.05, "max": 1.0, "label": "下单比例"},
+        "use_short": {"type": "bool", "label": "允许做空（合约）"},
     }
 
     def reset(self) -> None:
         self._entry = None
+        self._side = ""                            # "long" / "short" / ""
         self._prev_close: Optional[float] = None  # 前一根收盘价（判断"刚突破"用）
 
     def on_candle(self, ctx: dict[str, Any]) -> Optional[Signal]:
@@ -71,6 +81,19 @@ class PriceActionStrategy(Strategy):
             self._prev_close = price
             return None
 
+        # ---- 空头持仓管理（2026-10-20 全局做空）----
+        if position < 0 and self._entry and self._side == "short":
+            chg = (self._entry - price) / self._entry      # 价格下跌为正
+            stop = self._short_stop_pct(ctx)
+            if chg <= -stop:
+                return Signal(symbol, "buy", 1.0, strategy=self.name,
+                              reason=f"空头止损 {chg:.2%}(参考关键位)")
+            if chg >= p["take_profit_pct"]:
+                return Signal(symbol, "buy", 1.0, strategy=self.name,
+                              reason=f"空头止盈 {chg:.2%}")
+            self._prev_close = price
+            return None
+
         # ---- 空仓入场 ----
         prev_close = self._prev_close
         self._prev_close = price
@@ -95,17 +118,50 @@ class PriceActionStrategy(Strategy):
             if sup and price >= sup and price <= sup * 1.01 and vol_ratio < p["volume_confirm"]:
                 return Signal(symbol, "buy", p["size_pct"], strategy=self.name,
                               reason=f"回调至支撑{sup}企稳(缩量)")
+
+        # ---- 做空入场（2026-10-20 全局做空；仅合约，受 use_short 与全局开关双重约束）----
+        if bool(p.get("use_short")):
+            res = sr.get("resistance")
+            if mode == "breakout":
+                # 阻力受阻：价格贴阻力位 + RSI 超买 → 开空（区间上沿反转）
+                if (res and price >= res * (1 - 0.002) and price <= res * 1.01
+                        and rsi > p["rsi_ob"]):
+                    return Signal(symbol, "sell", p["size_pct"], strategy=self.name,
+                                  reason=f"阻力{res}受阻(RSI {rsi:.0f})开空")
+            else:  # pullback：反弹到阻力位缩量 → 开空
+                if (res and price <= res and price >= res * 0.99
+                        and vol_ratio < p["volume_confirm"]):
+                    return Signal(symbol, "sell", p["size_pct"], strategy=self.name,
+                                  reason=f"反弹至阻力{res}缩量开空")
         return None
 
     def on_fill(self, symbol: str, side: str, price: float) -> None:
         if side == "buy":
-            self._entry = price
+            if self._side == "short":        # 平空
+                self._side, self._entry = "", None
+            else:                             # 开多 / 加多
+                self._side, self._entry = "long", price
         else:
-            self._entry = None
+            if self._side == "long":         # 平多
+                self._side, self._entry = "", None
+            else:                             # 开空 / 加空
+                self._side, self._entry = "short", price
+
+    def _short_stop_pct(self, ctx: dict[str, Any]) -> float:
+        """空头止损幅度：参考阻力位到现价的距离（与多头口径镜像）。"""
+        p = self.params
+        price = float(ctx.get("price") or 0.0)
+        sr = (ctx.get("indicators") or {}).get("sr") or {}
+        if p.get("use_sr_stop") and sr.get("resistance") and price > 0:
+            dist = abs((float(sr["resistance"]) - price) / price)
+            return min(float(p["stop_loss_pct"]), max(0.001, dist * 0.5))
+        return float(p["stop_loss_pct"])
 
     def _stop_level(self, ctx: dict[str, Any]) -> Optional[float]:
         """当前持仓的止损价位（与 on_candle 的止损计算同口径）。"""
         p = self.params
+        if ctx.get("position", 0) < 0 and self._entry:
+            return self._entry * (1.0 + self._short_stop_pct(ctx))
         if not (ctx.get("position", 0) > 0 and self._entry):
             return None
         price = ctx["price"]
@@ -126,4 +182,9 @@ class PriceActionStrategy(Strategy):
             if stop is None:
                 return None
             return {"stop": stop, "take_profit": self._entry * (1.0 + float(p["take_profit_pct"]))}
+        if ctx.get("position", 0) < 0 and self._entry:
+            stop = self._stop_level(ctx)
+            if stop is None:
+                return None
+            return {"stop": stop, "take_profit": self._entry * (1.0 - float(p["take_profit_pct"]))}
         return None
