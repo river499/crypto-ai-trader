@@ -356,7 +356,14 @@ async def _preflight(db: Database, engine) -> dict:
         except (TypeError, ValueError):
             continue
     from config.settings import settings as _s
-    lev = float(getattr(_s, "contract_leverage", 1.0) or 1.0)
+    # A-07（2026-10-21）：杠杆必须与**撮合同源**——下单 qty 放大走
+    # `order_manager`（engine/order_manager.py:97）、风控下单额估算走
+    # `risk.leverage`（engine/risk.py:662），两者都读 `core.contract.resolve_spec`；
+    # 而 `resolve_spec` 在总开关 contract_enabled=False 时把杠杆钳成 1×。
+    # 此前这里直接读 `settings.contract_leverage` ⇒ "关掉合约但留着 leverage=10"
+    # 时按 10× 估算：est/need 差 10 倍，preflight 会放行实际必被拒的配置。
+    from core.contract import resolve_spec
+    lev = float(resolve_spec(_s).leverage)
 
     equity: float | None = None
     equity_src = ""
@@ -412,10 +419,12 @@ async def _preflight(db: Database, engine) -> dict:
         need = min_order / (size_pct * lev) if (size_pct * lev) > 0 else float("inf")
         add("min_order_vs_capital", "资金与最小下单额自洽", ok,
             "" if ok else (
-                f"账户 ${equity:.2f}（{equity_src}）× 仓位 {size_pct:.0%} ≈ ${est:.2f}，"
+                f"账户 ${equity:.2f}（{equity_src}）× 仓位 {size_pct:.0%}"
+                f" × 杠杆 {lev:g}x ≈ ${est:.2f}，"
                 f"低于风控最小下单额 ${min_order:.2f} —— 每一单都会被风控拒绝"
                 "（这正是此前实盘 6 周 0 成交的直接原因）。"
-                f"二选一：① 入金到账户 ≥ ${need:.2f}（按当前仓位 {size_pct:.0%} 反推）；"
+                f"二选一：① 入金到账户 ≥ ${need:.2f}"
+                f"（按当前仓位 {size_pct:.0%} × {lev:g}x 反推）；"
                 f"② 把「最小下单额」调低到 ≤ ${est:.2f}。"
                 "另注：交易所自身也有最小下单量/最小名义额，入金时请留出余量"
                 "（不够时引擎会告警「买单低于交易所下限，跳过」）"),

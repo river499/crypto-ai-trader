@@ -34,6 +34,190 @@ _NET_ERR_MARKERS = ("timeout", "unreachable", "connection", "proxy", "network",
                     "ssleof", "reset", "temporarily", "host down", "eof")
 
 
+# ---------------------------------------------------------------------------
+# B-14（2026-10-21）：summary 与引擎/风控**同一口径**
+#
+# 历史问题（本文件的实盘分支 + engine/portfolio.py 的展示口径）：
+#   ① 实盘持仓从交易所**现货余额**推出来——做空时 base total 恒为 0 ⇒ 整个空头
+#      在资产页/浮亏里消失（同一时刻风控却按 order_manager 的带符号账本判空头）；
+#   ② `unrealized_pnl` 在实盘分支恒为 0（`avg_price=0` 硬编码）；
+#   ③ 纸面分支的成本基准用 `PaperAccount.avg_price()`——该函数只看多头 FIFO `lots`，
+#      空头的成本恒为 0.0 ⇒ 浮盈被算成 `(price-0)*qty = -市值`（实测：0.1 BTC 空头
+#      在 45000 时应为 +500，旧口径给出 -4500）；
+#   ④ equity 出现过三套式子：风控 `cash+position_value`（engine/risk.py:584）、
+#      实盘引擎 `报价币total+带符号市值`（engine/trading_engine.py:908）、
+#      本文件实盘分支 `USDT余额+现货市值`（portfolio.py:220）。
+#
+# 现在的口径（全部复用引擎既有函数/账本，不新增公式）：
+#   持仓 = 引擎账本（纸面 PaperAccount.positions，实盘 order_manager._position_book），
+#           **带符号**（空头 qty<0、side="short"）；
+#   成本 = FIFO 剩余 lots 的真实均价（纸面走 avg_entry()，空头看 short_lots）；
+#   权益 = cash + Σ(qty × 最新价)（纸面直接调 PaperAccount.positions_value()，与
+#          engine/risk.py:584、engine/trading_engine.py:858 同式）。
+# ---------------------------------------------------------------------------
+
+def _engine_symbols(engine) -> list[str]:
+    """引擎当前跟踪的标的（主标的在前；单标的场景 = [symbol]）。"""
+    symbols = [s for s in (getattr(engine, "symbols", None) or []) if s]
+    if symbols:
+        return list(dict.fromkeys(symbols))
+    sym = str(getattr(engine, "symbol", "") or "")
+    return [sym] if sym else []
+
+
+def _engine_ledger(engine) -> dict[str, tuple[float, float]]:
+    """引擎持仓账本 → {symbol: (带符号数量, FIFO 成本均价)}（空头数量为负）。
+
+    纸面：`PaperAccount.positions` + `avg_entry()`（空头取 short_lots 的加权成本）。
+    实盘：`order_manager._position_book()`（本地带符号账本 + FIFO 成本队列）。
+
+    这两处正是引擎做风控/止损/回测对账时用的同一份事实源；交易所现货余额看不到
+    空头，所以展示层必须叠加这份账本，而不是自己去猜。
+    """
+    ledger: dict[str, tuple[float, float]] = {}
+    pf = getattr(engine, "portfolio", None)
+    if pf is None:
+        return ledger
+    acct = getattr(pf, "paper_account", None) if getattr(pf, "paper", False) else None
+    if acct is not None:
+        for sym, pos in (getattr(acct, "positions", None) or {}).items():
+            qty = float(pos.get("qty") or 0.0)
+            if abs(qty) <= 1e-12:
+                continue
+            ledger[sym] = (qty, float(acct.avg_entry(sym) or 0.0))
+        return ledger
+    om = getattr(engine, "order_manager", None)
+    book = getattr(om, "_position_book", None) if om is not None else None
+    if not callable(book):
+        return ledger
+    for sym in _engine_symbols(engine):
+        try:
+            qty, entry = book(sym)
+        except Exception as e:  # noqa: BLE001  账本异常不得拖垮资产接口
+            log.debug("[portfolio] 读取 %s 引擎持仓失败: %s", sym, e)
+            continue
+        qty = float(qty or 0.0)
+        if abs(qty) <= 1e-12:
+            continue
+        ledger[sym] = (qty, float(entry or 0.0))
+    return ledger
+
+
+def _engine_last_prices(engine) -> dict[str, float]:
+    """引擎侧最近一次喂入的行情（portfolio.update_prices 维护）。"""
+    pf = getattr(engine, "portfolio", None)
+    raw = getattr(pf, "_last_prices", None) if pf is not None else None
+    out: dict[str, float] = {}
+    for sym, price in dict(raw or {}).items():
+        try:
+            px = float(price or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if px > 0:
+            out[sym] = px
+    return out
+
+
+def _position_row(symbol: str, qty: float, cost: float, price: float) -> dict:
+    """单条持仓（带符号）：空头 qty<0 且 side="short"；浮盈按真实成本算。
+
+    成本缺失（<=0，例如外部持仓未能回填）时浮盈给 0，而不是 `(price-0)*qty`
+    ——后者正是旧口径把空头浮盈算成 -市值 的根因。
+    """
+    qty = float(qty or 0.0)
+    cost = float(cost or 0.0)
+    price = float(price or 0.0) or cost
+    pnl = (price - cost) * qty if cost > 0 else 0.0
+    return {
+        "symbol": symbol,
+        "qty": round(qty, 8),
+        "side": "short" if qty < 0 else "long",
+        "avg_price": round(cost, 6),
+        "last_price": round(price, 6),
+        "value": round(qty * price, 4),
+        "unrealized_pnl": round(pnl, 4),
+    }
+
+
+def _merge_engine_positions(result: dict, engine) -> dict:
+    """实盘：把引擎带符号账本叠回交易所现货视角（空头/浮亏不再消失）。
+
+    只替换/补齐**持仓行**，不改 cash；equity 仍是 `cash + Σ(qty×最新价)`——
+    与实盘引擎自己的权益口径（报价币 total + 带符号持仓市值）同式。
+    行情优先取交易所侧 last_price，其次引擎最近喂价，最后回落到成本价。
+    """
+    if not isinstance(result, dict) or result.get("cash") is None:
+        return result
+    ledger = _engine_ledger(engine)
+    if not ledger:
+        return result
+    last = _engine_last_prices(engine)
+    rows: dict[str, dict] = {}
+    for row in result.get("positions") or []:
+        sym = row.get("symbol")
+        if sym:
+            rows[sym] = dict(row)
+    for sym, (qty, cost) in ledger.items():
+        old = rows.get(sym) or {}
+        try:
+            price = float(old.get("last_price") or 0.0)
+        except (TypeError, ValueError):
+            price = 0.0
+        price = price or last.get(sym) or cost
+        new = _position_row(sym, qty, cost, price)
+        # 交易所侧独有字段（free/used 等）保留，数量/成本/估值/方向以账本为准
+        rows[sym] = {**{k: v for k, v in old.items() if k not in new}, **new}
+    positions = list(rows.values())
+    try:
+        positions_value = sum(float(p.get("value") or 0.0) for p in positions)
+        cash = float(result.get("cash") or 0.0)
+    except (TypeError, ValueError):
+        return result
+    out = dict(result)
+    out["positions"] = positions
+    out["positions_value"] = round(positions_value, 4)
+    out["equity"] = round(cash + positions_value, 4)
+    return out
+
+
+def _engine_view(engine, snap: dict | None) -> dict:
+    """纸面/引擎快照 → summary 口径（空头计入、浮盈按真实均价、权益同源风控）。
+
+    仅当引擎持有纸面账户时重建持仓行（引擎快照本身的成本基准对空头是错的）；
+    实盘快照直接走 `_merge_engine_positions` 叠加带符号账本。
+    """
+    snap = dict(snap or {})
+    pf = getattr(engine, "portfolio", None)
+    acct = getattr(pf, "paper_account", None) if getattr(pf, "paper", False) else None
+    if acct is None:
+        # 引擎无纸面账户（实盘）：只叠加带符号账本，钱包口径仍以交易所为准
+        return _merge_engine_positions(snap, engine)
+    ledger = _engine_ledger(engine)
+    last = _engine_last_prices(engine)
+    for row in snap.get("positions") or []:      # 引擎刚算过的价可兜底
+        sym = row.get("symbol")
+        if sym and sym not in last:
+            try:
+                px = float(row.get("last_price") or 0.0)
+            except (TypeError, ValueError):
+                px = 0.0
+            if px > 0:
+                last[sym] = px
+    prices: dict[str, float] = {}
+    positions: list[dict] = []
+    for sym, (qty, cost) in ledger.items():
+        price = last.get(sym) or cost
+        prices[sym] = price
+        positions.append(_position_row(sym, qty, cost, price))
+    # 复用引擎自己的估值函数（空头为负市值）与权益式子（= engine/risk.py:584）
+    positions_value = acct.positions_value(prices)
+    cash = float(acct.cash or 0.0)
+    equity = cash + positions_value
+    return {"equity": round(equity, 4), "cash": round(cash, 4),
+            "positions_value": round(positions_value, 4), "positions": positions,
+            "source": "engine_paper"}
+
+
 def _is_transient_net_error(err: str, exc_name: str) -> bool:
     """判断异常是否为瞬时网络类（值得重试）；认证/参数类错误不重试。"""
     low = (err or "").lower()
@@ -67,12 +251,15 @@ async def summary(db=Depends(get_db), engine=Depends(get_engine)):
                 if cached is not None:
                     ttl = _LIVE_ERR_TTL if cached.get("error") else _LIVE_OK_TTL
                     if now - _live_cache["ts"] < ttl:
-                        return cached
+                        # 缓存只存"交易所原始视角"，账本叠加在缓存之外做（零网络开销）
+                        return _merge_engine_positions(cached, engine)
                 result = await _fetch_live_balance(exchange_id, api_key, secret, password)
                 _live_cache.update({"ts": now, "data": result})
-                return result
+                return _merge_engine_positions(result, engine)
         # 纸面模式：引擎内部快照（只读不落库，落库由引擎 15s 快照循环负责）
-        return await engine.portfolio.snapshot(persist=False)
+        # B-14：再统一到引擎口径——空头（负持仓）必须出现、浮盈按 FIFO 真实均价、
+        # 权益用引擎/风控同一式子（见 _engine_view 上方说明）。
+        return _engine_view(engine, await engine.portfolio.snapshot(persist=False))
     except Exception as e:  # noqa: BLE001
         log.exception("[portfolio] 获取资产失败")
         return {"equity": None, "cash": None, "positions_value": None,
