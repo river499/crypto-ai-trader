@@ -80,24 +80,41 @@ class ProtectiveStopManager:
 
     # ---------------- 主流程 ----------------
     async def sync(self, symbol: str, qty: float, entry: float,
-                   ref_price: float = 0.0) -> Optional[dict]:
-        """把兜底止损对齐到当前持仓；qty<=0 等价于撤单。返回挂单记录或 None。"""
+                   ref_price: float = 0.0, side: str = "long") -> Optional[dict]:
+        """把兜底止损对齐到当前持仓；qty<=0 等价于撤单。返回挂单记录或 None。
+
+        2026-10-20 互联修复（审计 B#15 补完）：支持 side="short"——空头要挂
+        **buy** 方向的触发单（触发价在现价**上方**）。此前只会挂 sell，空头因此
+        永远没有服务端兜底止损（_position_book 返回 0 → 直接 release）。
+        """
         if not self.enabled or self.exchange is None:
             return None
         if qty <= 0 or entry <= 0:
             await self.release(symbol)
             return None
-        trigger = self._round_trigger(symbol, entry * (1.0 - self.stop_distance()))
+        is_short = str(side or "long").lower() == "short"
+        order_side = "buy" if is_short else "sell"
+        dist = self.stop_distance()
+        trigger = self._round_trigger(
+            symbol, entry * (1.0 + dist) if is_short else entry * (1.0 - dist))
         if trigger <= 0:
             log.warning("[stop] 触发价计算异常，本轮不挂 %s: entry=%s", symbol, entry)
             return None
-        # 止损卖单触发价必须低于现价，否则挂出去立刻成交（等价于市价平仓）
-        if ref_price and trigger >= ref_price:
-            log.warning("[stop] 触发价不低于现价，跳过挂单（避免瞬时市价平仓）%s: trigger=%s price=%s",
-                        symbol, trigger, ref_price)
+        # 方向守卫：卖出止损触发价必须低于现价、买入止损必须高于现价，否则挂出去
+        # 立刻成交（等价于市价平仓）
+        if ref_price and ((not is_short and trigger >= ref_price)
+                          or (is_short and trigger <= ref_price)):
+            log.warning("[stop] 触发价方向不对，跳过挂单（避免瞬时市价平仓）%s: side=%s trigger=%s price=%s",
+                        symbol, order_side, trigger, ref_price)
             return None
         existing = self._stops.get(symbol)
-        if existing and self._aligned(existing, trigger, qty):
+        if existing and existing.get("unknown"):
+            # 2026-10-19 P1：收养查询失败留下的 unknown 标记——无法确认是否已有
+            # 存量止损，跳过补挂（防同一持仓两笔止损）。等对账/下次重启再收养。
+            log.warning("[stop] %s 存量止损状态未知（查询失败），本轮跳过补挂（防重复卖出）",
+                        symbol)
+            return existing
+        if existing and self._aligned(existing, trigger, qty, order_side):
             return existing
         if existing and not await self._cancel(symbol, existing):
             # 旧单没能撤掉就先不挂新单——两笔止损会重复卖出同一笔持仓
@@ -107,14 +124,14 @@ class ProtectiveStopManager:
         if self._is_contract(symbol):
             params["reduceOnly"] = True
         try:
-            order = await self.exchange.create_order(symbol, "market", "sell", qty, None, params)
+            order = await self.exchange.create_order(symbol, "market", order_side, qty, None, params)
         except Exception as e:  # noqa: BLE001
             log.warning("[stop] 兜底止损挂单失败（引擎软止损仍在）%s: %s", symbol, e)
             await self._publish("protective_stop_failed", symbol, trigger=trigger, qty=qty,
                                 error=str(e)[:200])
             return None
         oid = str(order.get("id") or "")
-        rec = {"id": oid, "trigger": trigger, "qty": qty}
+        rec = {"id": oid, "trigger": trigger, "qty": qty, "side": order_side}
         if oid:
             self._stops[symbol] = rec
         log.info("[stop] 服务端兜底止损已挂 %s: qty=%s trigger=%s（比引擎软止损更深）",
@@ -151,9 +168,11 @@ class ProtectiveStopManager:
         if not self.enabled or self.exchange is None:
             return None
         open_orders: list = []
+        algo_failed = False
         try:
             open_orders = list(await self.exchange.fetch_open_orders(symbol) or [])
         except Exception as e:  # noqa: BLE001
+            algo_failed = True
             log.warning("[stop] 收养查询挂单失败 %s: %s", symbol, e)
         # OKX 等交易所的兜底止损是“算法单/条件单”，不在统一 open orders 里
         # （实测 fetch_open_orders 返回 0 条）→ 必须补查，否则重启后重复挂单
@@ -162,7 +181,10 @@ class ProtectiveStopManager:
             if algo is not None:
                 open_orders += list(await algo(symbol) or [])
         except Exception as e:  # noqa: BLE001
-            log.debug("[stop] 算法单收养查询失败 %s: %s", symbol, e)
+            # 2026-10-19 P1 修复：查询失败不能只 debug —— 无法确认存量止损时
+            # 若按"没找到"处理，sync() 会补挂一笔 ⇒ 同一持仓两笔止损（重复卖出）。
+            algo_failed = True
+            log.warning("[stop] 算法单收养查询失败 %s: %s", symbol, e)
         for o in open_orders:
             cid = str(o.get("clientOrderId") or (o.get("info") or {}).get("clientOrderId") or "")
             if not cid.startswith(STOP_TAG):
@@ -177,6 +199,13 @@ class ProtectiveStopManager:
             log.info("[stop] 收养交易所侧兜底止损 %s: oid=%s trigger=%s qty=%s",
                      symbol, oid, trigger, qty)
             return rec
+        if algo_failed:
+            # 查询失败 ⇒ 无法确认是否已有存量止损：保守跳过补挂（fail-closed），
+            # 记 unknown 标记让 sync() 本轮也跳过，等对账/下次重启再收养。
+            log.error("[stop] %s 挂单查询失败，无法确认存量兜底止损；"
+                      "为防重复挂单，本轮跳过补挂（对账/下次重启再收养）", symbol)
+            self._stops[symbol] = {"id": "", "trigger": 0.0, "qty": 0.0, "unknown": True}
+            return {"unknown": True}
         return None
 
     def status(self) -> dict:
@@ -185,7 +214,12 @@ class ProtectiveStopManager:
 
     # ---------------- 内部 ----------------
     @staticmethod
-    def _aligned(existing: dict, trigger: float, qty: float) -> bool:
+    def _aligned(existing: dict, trigger: float, qty: float,
+                 order_side: str = "") -> bool:
+        # 2026-10-20：方向也必须对齐——多头翻空头时旧的 sell 单不能当作"已对齐"
+        # 复用，否则空头会挂着一张平多方向的止损单（按方向反了照样会亏）。
+        if order_side and str(existing.get("side") or "sell") != str(order_side):
+            return False
         return (abs(float(existing.get("trigger") or 0.0) - trigger) <= trigger * _TRIGGER_TOL
                 and abs(float(existing.get("qty") or 0.0) - qty) <= max(qty * _QTY_TOL, 1e-12))
 

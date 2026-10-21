@@ -17,6 +17,7 @@ from drl.evolve_engine import EvolveEngine
 from backtest.metrics import compute_metrics
 from config.settings import settings
 from core.bus import EventBus
+from core.contract import MarginSpec, allow_short, resolve_spec
 from core.database import Database
 from core.events import Event, EventType
 from exchange.manager import ExchangeManager
@@ -25,7 +26,7 @@ from exchange.symbols import base_currency, parse_symbol, quote_currency
 from exchange.ws_market import MarketDataHub
 from strategies import get_strategy, list_strategies
 from strategies.base import Signal
-from .order_manager import OrderManager
+from .order_manager import OrderManager, replay_live_ledger
 from .portfolio import PortfolioManager
 from .risk import RiskManager
 
@@ -36,6 +37,9 @@ class TradingEngine:
     def __init__(self, db: Database, bus: EventBus) -> None:
         self.db = db
         self.bus = bus
+        # 合约口径（core/contract.py 单一真源：杠杆/保证金模式/维持保证金率）。
+        # 启动时（_start_locked）会按最新 settings 重新解析并注入各执行组件。
+        self.contract_spec: MarginSpec = resolve_spec(settings)
         self.paper = settings.paper_trading
         self.running = False
         self._tasks: list[asyncio.Task] = []
@@ -55,12 +59,24 @@ class TradingEngine:
         # 待成交信号（trade_on_open 时：上一根收盘产生、待下一根开盘成交的信号）
         # 多标的：按 symbol 存 _pending_signals；单标的旧引用经 property 兼容。
 
-        self.paper_account = PaperAccount(start_cash=settings.default_start_cash) if self.paper else None
+        self.paper_account = (PaperAccount(
+            start_cash=settings.default_start_cash,
+            leverage=self.contract_spec.leverage,
+            margin_mode=self.contract_spec.margin_mode,
+            maint_margin_rate=self.contract_spec.maint_margin_rate)
+            if self.paper else None)
         self.exchange: Optional[ExchangeManager] = None
         self.hub: Optional[MarketDataHub] = None
-        self.order_manager = OrderManager(db, bus, self.paper, self.paper_account, leverage=settings.contract_leverage)
+        self.order_manager = OrderManager(db, bus, self.paper, self.paper_account,
+                                          leverage=self.contract_spec.leverage)
         self.portfolio = PortfolioManager(db, bus, self.paper, self.paper_account, None)
-        self.risk = RiskManager(db, leverage=settings.contract_leverage)
+        # 风控同样按合约口径构造：杠杆影响比例下单估值，保证金模式/维持保证金率
+        # 影响保证金占用与强平价估算（公式全部来自 core/contract.py）
+        self.risk = RiskManager(
+            db, leverage=self.contract_spec.leverage,
+            margin_mode=self.contract_spec.margin_mode,
+            maint_margin_rate=self.contract_spec.maint_margin_rate,
+            contract_short=bool(getattr(settings, "contract_short", False)))
         self.ai_client = AIClient(db, settings.model_dump())
         self.analyst = MarketAnalyst(self.ai_client, db, bus)
         self.optimizer = ParamOptimizer(self.ai_client, db)
@@ -70,7 +86,29 @@ class TradingEngine:
         # 持续进化引擎（DRL 因子挖掘 + 策略训练自动持续学习）
         self.evolve = EvolveEngine(db, bus, settings.data_dir / "models")
 
-        self.strategy = get_strategy(settings.default_strategy)
+        # R3-17（本轮修复）：**默认策略解析不得让整站起不来**。
+        # settings.default_strategy 可能指向一个动态策略（AI 设计/迭代/DRL 产物），
+        # 而它的 DB 记录可能损坏、executor 已失效（被 register_dynamic 拒收）或读取失败；
+        # 此前这里直接抛异常 ⇒ TradingEngine 构造失败 ⇒ lifespan 失败 ⇒
+        # **整个 Web UI 无法启动**（实测 get_strategy(坏名) 抛
+        # `ValueError: 动态策略 ghost_exec 的 executor 无效`）。
+        # 现在退回内置 dual_ma 并**大声告警**（引擎此时 running=False，不会自动开始交易；
+        # 用户能进站在设置页改默认策略——这正是"可用性优先、但绝不静默"的取舍）。
+        try:
+            self.strategy = get_strategy(settings.default_strategy)
+        except Exception as e:  # noqa: BLE001
+            log.error("[engine] 默认策略 %r 无法加载（%s: %s）→ 已退回内置 dual_ma。"
+                      "请到设置页把默认策略改成可用项；此前的 AI 策略记录可能已损坏或失效",
+                      settings.default_strategy, type(e).__name__, e)
+            self.strategy = get_strategy("dual_ma")
+            # 供 UI/排障读取：本次启动发生了默认策略回退
+            self.default_strategy_fallback = {
+                "configured": str(settings.default_strategy),
+                "reason": f"{type(e).__name__}: {e}",
+            }
+        # 合约口径注入（此时策略实例已就绪：做空许可要读策略参数，
+        # 纸面账户/订单管理器/风控都要看到同一个 spec）
+        self._apply_contract_spec()
         # GAP-06 多标的：symbols 列表 + 每标的独立策略实例。
         # 兼容层：self.symbol = symbols[0]（主标的），self.strategy = 主标的策略
         # （既有 40+ 处 self.symbol/self.strategy 引用全部仍指向主标的，行为不变；
@@ -80,6 +118,9 @@ class TradingEngine:
         # 每符号待成交信号（trade_on_open 时按 symbol 存）；旧单值 _pending_signal
         # 以 property 形式只读写主标的，兼容既有测试与单标的路径
         self._pending_signals: dict[str, tuple] = {}
+        # 2026-10-20 互联：上一根K线收盘时策略给出的触价保护位
+        # {symbol: {"stop": float, "take_profit": float|None}}
+        self._prot_levels: dict[str, dict] = {}
         # 信号门数学期望缓存（2026-09-22，P1-①）：同一根 K 线内多个 buy 信号
         # 复用一次 math_analysis（key=最新K线时间戳），新 K 线自动失效。
         self._math_ev_cache: dict = {}
@@ -159,6 +200,141 @@ class TradingEngine:
         if symbol == self.symbol:
             return self.strategy
         return self.strategies.get(symbol) or self.strategy
+
+    # ---------------- 合约口径（core/contract.py 单一真源） ----------------
+    def _apply_contract_spec(self) -> MarginSpec:
+        """解析并注入合约口径到各执行组件（杠杆/保证金模式/做空许可）。
+
+        一律走 `resolve_spec(settings)` / `allow_short(settings, strategy)`——
+        禁止在引擎里二次推导公式或字段（历史上杠杆/做空口径漂移过多次）。
+
+        PaperAccount / OrderManager 的 `margin_mode` 以属性注入：它们的构造函数
+        属其它模块，当前签名没有该参数；用属性注入既立即可用，也不破坏既有
+        构造调用（合约口径的唯一事实仍是本方法注入的 spec）。
+        """
+        spec = resolve_spec(settings)
+        self.contract_spec = spec
+        om = getattr(self, "order_manager", None)
+        if om is not None:
+            om.leverage = spec.leverage
+            om.margin_mode = spec.margin_mode
+            # order_manager 内部用 spec 做量纲/保证金换算：必须与引擎同一份口径
+            om.spec = spec
+            # 做空许可统一：order_manager 用 allow_short(settings, strategy) 判定，
+            # 因此必须持有**当前策略实例**（策略切换时同步，见 select_strategy）
+            om.strategy = self.strategy
+        risk = getattr(self, "risk", None)
+        if risk is not None:
+            risk.leverage = spec.leverage
+            risk.margin_mode = spec.margin_mode
+            risk.maint_margin_rate = spec.maint_margin_rate
+            risk.contract_short = bool(getattr(settings, "contract_short", False))
+            # 2026-10-20：风控与下单必须用同一做空判据（allow_short(settings, strategy)）
+            risk.strategy = self.strategy
+        pa = getattr(self, "paper_account", None)
+        if pa is not None:
+            pa.leverage = spec.leverage
+            pa.margin_mode = spec.margin_mode
+            # 纸面账户才是真正接受/拒绝负仓位的地方：策略参数（use_short/
+            # short_enabled）必须在这里生效，否则"单策略关闭做空"只是句空话
+            pa.short_enabled = allow_short(settings, self.strategy)
+        return spec
+
+    async def apply_contract_config(self, enabled=None, leverage=None, margin_mode=None,
+                                    maint_margin_rate=None, short_enabled=None,
+                                    **_ignored) -> dict:
+        """热应用合约配置（2026-10-20 互联）。
+
+        此前 POST /api/trading/contract 探测的是 **公开** pply_contract_config，
+        而引擎只提供私有 _apply_contract_spec ⇒ 运行中改杠杆/保证金模式/做空开关
+        被静默跳过（只有 settings+KV 变了），必须重启才生效。名字对不上就是断链。
+
+        入参缺省时沿用当前 settings；返回**实际生效值**供 API 回显。
+        """
+        # 总开关先行：关闭时杠杆/做空一律归一（否则 resolve_spec 仍可能读到旧杠杆）
+        if enabled is not None:
+            settings.contract_enabled = bool(enabled)
+        _on = bool(getattr(settings, "contract_enabled", False))
+        if leverage is not None:
+            settings.contract_leverage = float(leverage) if _on else 1.0
+        if margin_mode is not None:
+            settings.contract_margin_mode = str(margin_mode)
+        if maint_margin_rate is not None:
+            settings.contract_maint_margin_rate = float(maint_margin_rate)
+        if short_enabled is not None:
+            settings.contract_short = bool(short_enabled) and _on
+        elif enabled is not None:
+            settings.contract_short = bool(enabled)
+        spec = self._apply_contract_spec()
+        if not self.paper and self.exchange is not None:
+            await self._apply_exchange_leverage()
+        applied = {
+            "enabled": bool(getattr(settings, "contract_enabled", False)),
+            "leverage": spec.leverage,
+            "margin_mode": spec.margin_mode,
+            "maint_margin_rate": spec.maint_margin_rate,
+            "short_enabled": bool(getattr(settings, "contract_short", False)),
+        }
+        log.info("[engine] 合约配置已热应用: %s", applied)
+        return applied
+
+    async def _restore_contract_and_ai_state(self) -> None:
+        """启动恢复：KV 里的合约配置与 AI 接管状态（2026-10-20 互联）。
+
+        两者此前只落 KV，**重启就丢**：面板显示"已开启"，引擎却按默认现货跑。
+        """
+        try:
+            kv = await self.db.kv_json_get("contract_config", {})
+            if isinstance(kv, dict) and kv:
+                await self.apply_contract_config(
+                    enabled=kv.get("enabled"), leverage=kv.get("leverage"),
+                    margin_mode=kv.get("margin_mode"),
+                    maint_margin_rate=kv.get("maint_margin_rate"),
+                    short_enabled=kv.get("short_enabled"))
+                log.info("[engine] 已从 KV 恢复合约配置: %s", kv)
+        except Exception as e:  # noqa: BLE001
+            log.warning("[engine] 恢复合约配置失败（按 settings 运行）: %s", e)
+        try:
+            ai = await self.db.kv_json_get("ai_trading_state", {})
+            if isinstance(ai, dict) and ai.get("enabled"):
+                await self.select_strategy("ai_trader")
+                mode = str(ai.get("mode") or "auto")
+                await self.update_strategy_params({"mode": mode})
+                log.info("[engine] 已恢复 AI 全权接管: mode=%s", mode)
+        except Exception as e:  # noqa: BLE001
+            log.warning("[engine] 恢复 AI 接管状态失败: %s", e)
+
+    async def _apply_exchange_leverage(self) -> None:
+        """合约模式：把杠杆/保证金模式同步到交易所（失败只告警，绝不阻断启动）。
+
+        注意 `ExchangeManager.set_leverage` 的 `tdMode` 默认值**是 isolated**，
+        必须显式传 `{"tdMode": margin_mode}`，否则 cross 账户会在交易所侧被
+        静默切成逐仓（本地口径与交易所事实不一致，强平价全部失真）。
+        """
+        spec = self.contract_spec
+        ex = self.exchange
+        if spec is None or not spec.is_contract or ex is None:
+            return
+        if getattr(ex, "is_local_matching", False):
+            # 本地撮合交易所（simulated）：杠杆是本地账户参数，交易所侧无此概念
+            log.debug("[engine] 本地撮合交易所无需设置杠杆（%s x）", spec.leverage)
+            return
+        set_lev = getattr(ex, "set_leverage", None)
+        if not callable(set_lev):
+            log.warning("[engine] 合约模式但交易所适配器 %s 不支持 set_leverage，"
+                        "跳过交易所侧杠杆设置（本地下单仍按 %gx %s）",
+                        type(ex).__name__, spec.leverage, spec.margin_mode)
+            return
+        try:
+            await set_lev(int(round(spec.leverage)), self.symbol,
+                          {"tdMode": spec.margin_mode})
+            log.info("[engine] 已同步交易所杠杆: %s %gx tdMode=%s",
+                     self.symbol, spec.leverage, spec.margin_mode)
+        except Exception as e:  # noqa: BLE001  设杠杆失败只是"交易所侧口径不同"，
+            # 不阻断启动：行情/风控/下单主链路仍可用，用户能看到告警并手动处理
+            log.warning("[engine] 设置交易所杠杆失败（继续启动，交易所侧杠杆可能与本地下单"
+                        "口径不一致）: symbol=%s leverage=%g tdMode=%s: %s",
+                        self.symbol, spec.leverage, spec.margin_mode, e)
 
     async def _load_live_config(self) -> None:
         """从数据库 KV 读取实盘/模拟启动配置（交易所/交易对/周期/初始资金/手续费）。"""
@@ -241,6 +417,9 @@ class TradingEngine:
             return
         await self._load_dynamic_strategies()
         await self._load_live_config()  # 读取实盘/模拟配置
+        # 合约口径：启动前按最新 settings 重新解析并注入（_load_live_config 里可能
+        # 已切换策略，做空许可要按新策略实例计算）
+        self._apply_contract_spec()
         mode = getattr(self, "trading_mode", "paper")
         # 快照启动前状态：启动失败时复位（P1-5——失败后引擎状态干净、可重试）
         saved = (self.paper, self.paper_account, self.order_manager,
@@ -258,7 +437,8 @@ class TradingEngine:
                 # OrderManager（paper 标志为 True），实盘订单会被静默撮合进纸面账户
                 self.paper_account = None
                 self.paper = False
-                self.order_manager = OrderManager(self.db, self.bus, False, None, leverage=settings.contract_leverage)
+                self.order_manager = OrderManager(self.db, self.bus, False, None,
+                                                  leverage=self.contract_spec.leverage)
                 self.order_manager.attach_exchange(self.exchange)
                 # 兜底止损的触发深度跟随策略软止损（热更新参数后自动生效）
                 self.order_manager.set_stop_pct_source(
@@ -270,6 +450,15 @@ class TradingEngine:
                 # 不再连真实交易所覆盖 self.exchange——行情仍走真实 hub，
                 # 撮合/余额/持仓全部本地模拟（曾连交易所仅展示余额，掩盖实盘状态机）
                 log.info("[engine] 模拟实盘：本地撮合（配置了真实密钥，但订单/余额均走模拟）")
+
+            # 合约口径二次注入：上面的分支可能重建了 order_manager / paper_account
+            #（live 分支走真实下单、simulated 走向本地撮合状态机），必须让新建对象
+            # 拿到同一个 spec；随后把杠杆/保证金模式同步到交易所（失败只告警）
+            self._apply_contract_spec()
+            await self._apply_exchange_leverage()
+            # 2026-10-20 互联：KV 里的合约配置 / AI 接管状态必须在启动时恢复，
+            # 否则"面板说已开启、引擎按默认跑"（重启即丢）。
+            await self._restore_contract_and_ai_state()
 
             # 预热风控的每日盈亏（跨重启恢复 + 跨日归档），引擎不再持有副本
             try:
@@ -288,8 +477,10 @@ class TradingEngine:
             self.hub = MarketDataHub(self.exchange_id, list(self.symbols), [self.timeframe], self.bus,
                                      ma_fast_period=self._ma_fast_period, ma_slow_period=self._ma_slow_period)
             self.running = True
-            # 启动时清空上一轮残留的待成交信号（跨重启不携带）
-            self._pending_signal = None
+            # 启动时清空上一轮残留的待成交信号（跨重启不携带）。
+            # 2026-10-19 P1 修复：之前用属性赋值只 pop 主标的 —— 多标的 + trade_on_open
+            # 时副标的旧信号跨 stop/start 残留，重启后以新价被执行。
+            self._pending_signals.clear()
             # 逐个收集局部列表：列表推导式中途 create_task 抛异常会丢失已建任务引用
             # （孤儿任务不被取消，下次 start 新旧任务并存重复下单）
             for name, coro in (
@@ -321,7 +512,8 @@ class TradingEngine:
             tasks = self._tasks
             self._tasks = []
             # 清空待成交信号，避免重启后误成交上一轮的信号
-            self._pending_signal = None
+            # 2026-10-19 P1 修复：全清（属性赋值只 pop 主标的，副标的会残留）
+            self._pending_signals.clear()
             for t in tasks:
                 t.cancel()
             if self.hub:
@@ -370,6 +562,18 @@ class TradingEngine:
                "degraded": b["degraded"], "bus": b["handlers"]}
         prot = getattr(self.order_manager, "protective", None)
         out["protective_stop"] = prot.status() if prot is not None else None
+        # 合约口径（2026-10 全局做空/合约交易）：**新增键**，不改任何旧键——
+        # 前端/运维据此显示当前杠杆、保证金模式、保证金占用与强平价；
+        # used_margin/liquidation_price 取风控最近一次检查的预估快照（无仓位=0/None）。
+        try:
+            spec = self.contract_spec
+            risk = getattr(self, "risk", None)
+            out["margin_mode"] = spec.margin_mode
+            out["leverage"] = spec.leverage
+            out["used_margin"] = round(float(getattr(risk, "used_margin", 0.0) or 0.0), 8)
+            out["liquidation_price"] = getattr(risk, "last_liquidation_price", None)
+        except Exception:  # noqa: BLE001  观测字段失败不影响主状态
+            pass
         # 行情新鲜度（第1项完善）：断链检测/通知/强平已由 _check_market_stale 负责，
         # 这里把判定结果暴露给 status/前端——否则"行情断流"只有日志与一次性通知，
         # 前端状态条看不到，用户重启页面后无法感知正在断流。
@@ -377,10 +581,15 @@ class TradingEngine:
         try:
             t = self._stale_threshold()
             if self.hub is not None and t > 0:
-                age = self.hub.last_kline_age(self.symbol, self.timeframe)
-                stale = bool(age == float("inf") or age > t)
+                smap = self._market_stale_map(t)
+                stale_syms = [s for s, a in smap.items()
+                              if a == float("inf") or a > t]
+                stale = bool(stale_syms)
+                pool = [smap[s] for s in stale_syms] if stale else list(smap.values())
+                worst = max(pool, key=lambda a: (a == float("inf"), a)) if pool else 0.0
                 out["market_stale"] = stale
-                out["market_stale_sec"] = -1 if age == float("inf") else int(age)
+                out["market_stale_sec"] = -1 if worst == float("inf") else int(worst)
+                out["market_stale_symbols"] = stale_syms   # 慎重包 #8：多标的也暴露
                 out["market_stale_threshold"] = int(t)
         except Exception:  # noqa: BLE001 观测字段失败不影响主状态
             pass
@@ -479,6 +688,19 @@ class TradingEngine:
                         price, symbol)
             return
 
+        # ---- 纸面/模拟：喂价强平 + 8h 资金费（2026-10-20 互联）----
+        # 此前 PaperAccount.mark_price/settle_funding 只有测试调用 ⇒ 纸面永不强平、
+        # 永不收资金费，而回测在合约语义下两者都发生（"纸面比回测好看"）。
+        if await self._paper_mark_and_funding(symbol, price):
+            return
+
+        # ---- 策略动态保护位（2026-10-20 互联）：上一根收盘算出的止损/止盈当成本根
+        # 的**触价单**检查，与回测撮合内核（backtest/_matching.py::_emit_intrabar_exit）
+        # 同口径。此前只有回测消费 protective_levels，实盘/纸面只在 on_candle 内按
+        # 收盘价判止损 ⇒ 同一策略回测/实盘的止损精度不一致（回测更"神"，实盘更迟钝）。
+        if await self._try_protective_exit(symbol, snap, price):
+            return
+
         # ---- 成交时点：trade_on_open=True 时，先在当前K线开盘成交上一根收盘产生的信号 ----
         # （与回测引擎口径一致：信号在第 i 根收盘产生、第 i+1 根开盘成交，杜绝前视）
         if self.trade_on_open and self._pending_signals.get(symbol) is not None:
@@ -513,11 +735,21 @@ class TradingEngine:
         # ---- 当前K线收盘：生成信号 ----
         position, cash_now, pos_value, entry_price = await self._current_state(symbol, price)
         # GAP-06 多标的：用该 symbol 自己的策略实例生成信号
-        signal = strategy.on_candle({
+        ctx = {
             "symbol": symbol, "price": price, "position": position,
             "cash": cash_now,
             "indicators": indicators, "timeframe": self.timeframe,
-        })
+        }
+        # 记录本根收盘后的保护位（下一根做触价判定；异常不影响交易主链路）
+        try:
+            _lv = strategy.protective_levels(ctx) or None
+            if _lv:
+                self._prot_levels[symbol] = _lv
+            else:
+                self._prot_levels.pop(symbol, None)
+        except Exception as e:  # noqa: BLE001
+            log.debug("[engine] 读取策略保护位失败（忽略）%s: %s", symbol, e)
+        signal = strategy.on_candle(ctx)
         if not signal:
             return
         if self.trade_on_open:
@@ -526,6 +758,95 @@ class TradingEngine:
             return
         # 默认（向后兼容）：当前收盘即时执行
         await self._execute_signal(signal, price, vol_ratio)
+
+    async def _paper_mark_and_funding(self, symbol: str, price: float) -> bool:
+        """纸面/模拟：喂价触发强平 + 8h 资金费。返回 True = 已强平（本根不再交易）。
+
+        与回测同口径：强平判定走 core.contract，资金费方向走 unding_payment。
+        异常只记 debug —— 展示层能力不得打断真实下单链路。
+        """
+        pa = getattr(self, "paper_account", None)
+        if not (self.paper and pa is not None):
+            return False
+        try:
+            liq = pa.mark_price(symbol, price)
+            if liq:
+                self._prot_levels.pop(symbol, None)
+                log.warning("[engine] %s 纸面强平：qty=%s @ %s（保证金不足）",
+                            symbol, liq.get("qty"), liq.get("price"))
+                mon = getattr(self, "monitor", None)
+                if mon is not None:
+                    try:
+                        mon.alert("CRITICAL", "paper_liquidation",
+                                  f"{symbol} 保证金不足被强平 @ {liq.get('price')}",
+                                  key=f"liq:{symbol}")
+                    except Exception:  # noqa: BLE001
+                        pass
+                return True
+            rate = float(getattr(settings, "exchange_contract_funding_rate", 3.13e-06) or 0.0)
+            if rate:
+                paid = pa.settle_funding(rate, {symbol: price})
+                if paid:
+                    log.info("[engine] %s 纸面资金费结算：%+.6f（正=支付）", symbol, paid)
+        except Exception as e:  # noqa: BLE001
+            log.debug("[engine] 纸面强平/资金费接入失败（忽略）: %s", e)
+        return False
+
+    async def _try_protective_exit(self, symbol: str, snap: dict, price: float) -> bool:
+        """按策略保护位做**盘中触价**判定；触发则以触价位平仓并返回 True。
+
+        与回测同口径：多头看 low <= stop / high >= take_profit，空头镜像。
+        平仓走 ypass_risk=True——最需要离场时不能被冷却/频率/亏损上限拦住。
+        """
+        levels = self._prot_levels.get(symbol) or {}
+        if not levels:
+            return False
+        candles = snap.get("candles") or []
+        if not candles:
+            return False
+        try:
+            high = float(candles[-1][2])
+            low = float(candles[-1][3])
+        except (TypeError, ValueError, IndexError):
+            return False
+        if not (math.isfinite(high) and math.isfinite(low)) or high <= 0 or low <= 0:
+            return False
+        qty = await self._signed_position_now(symbol)
+        if abs(qty) <= 1e-12:
+            self._prot_levels.pop(symbol, None)
+            return False
+        stop = levels.get("stop")
+        tp = levels.get("take_profit")
+        if stop:
+            hit = (low <= float(stop)) if qty > 0 else (high >= float(stop))
+            if hit:
+                await self._close_at_protective(symbol, qty, float(stop), "策略保护止损（盘中触价）")
+                return True
+        if tp:
+            hit = (high >= float(tp)) if qty > 0 else (low <= float(tp))
+            if hit:
+                await self._close_at_protective(symbol, qty, float(tp), "策略保护止盈（盘中触价）")
+                return True
+        return False
+
+    async def _signed_position_now(self, symbol: str) -> float:
+        """当前带符号持仓（纸面取账户，实盘取本地账本）。"""
+        if self.paper and self.paper_account:
+            return float(self.paper_account.positions.get(symbol, {}).get("qty", 0.0) or 0.0)
+        try:
+            return float(self.order_manager._signed_position(symbol))
+        except Exception:  # noqa: BLE001
+            return 0.0
+
+    async def _close_at_protective(self, symbol: str, qty: float, level: float,
+                                   reason: str) -> None:
+        """以保护位价格平掉当前仓位（符号决定买卖方向）。"""
+        side = "sell" if qty > 0 else "buy"
+        sig = Signal(symbol=symbol, side=side, size_pct=1.0, strategy="protective",
+                     reason=reason, confidence=1.0)
+        self._prot_levels.pop(symbol, None)
+        log.info("[engine] %s %s（qty=%s @ %s）", symbol, reason, round(qty, 8), level)
+        await self._execute_signal(sig, level, 1.0, bypass_risk=True)
 
     async def _current_state(self, symbol: str, price: float) -> tuple[float, float, float, Optional[float]]:
         """计算当前持仓/现金/持仓价值/策略入场价（成交与信号生成共用，保持同口径）。
@@ -546,9 +867,45 @@ class TradingEngine:
             # 实盘：用真实余额参与风控，避免 0 余额导致仓位上限恒拦截买入
             bal = await self._live_balance_cached()
             base, quote, _settle = parse_symbol(symbol)
-            position = float(bal.get(base, {}).get("total", 0.0) or 0.0)
+            bal_base_total = float(bal.get(base, {}).get("total", 0.0) or 0.0)
+            # 2026-10-19（慎重包 #2）：实盘持仓事实源统一到**本地带符号账本**
+            # （order_manager._live_signed，成交/回灌/重启回放共同维护）——
+            # 此前用交易所 base total：做空时交易所 total=0 ⇒ 空头对风控/止损/
+            # 策略完全隐身；现货里账本与交易所微差（外部交易/漏回灌）也会让
+            # 卖出定量与风控判定各看一个数。
+            # 账本为零时"收养"交易所余额（外部/重启中途持仓的启动口径），并留痕。
+            signed = self.order_manager._signed_position(symbol)
+            if abs(signed) > 1e-12:
+                position = signed
+                if abs(bal_base_total) > 1e-12:
+                    _desync = abs(bal_base_total - signed) / max(abs(signed), 1e-12)
+                    if _desync > 0.05:
+                        log.debug("[engine] %s 持仓口径分歧：账本=%s 交易所=%s（%s），"
+                                  "以账本为准（差异交给每日对账）",
+                                  symbol, round(signed, 6), round(bal_base_total, 6),
+                                  f"{_desync:.1%}")
+            elif bal_base_total > 0:
+                position = bal_base_total
+                log.info("[engine] %s 本地账本为空但交易所持有 %s（外部/历史持仓），"
+                         "按交易所余额收养为当前持仓", symbol, bal_base_total)
+                # 2026-10-19 P1 修复：收养必须**写回带符号账本**——否则平掉这笔
+                # 持仓后 _apply_signed 以 prev=0 记账，得到 -qty 幽灵空头（风控按
+                # 空头走、回补会建出系统看不见的真实多头）。
+                try:
+                    self.order_manager._live_signed[symbol] = bal_base_total
+                except Exception as _e:  # noqa: BLE001
+                    log.warning("[engine] %s 收养写回账本失败: %s", symbol, _e)
+            else:
+                position = 0.0
             cash_now = float(bal.get(quote, {}).get("free", 0.0) or 0.0)
             pos_value = position * price
+            # 2026-10 修复（基数）_paper_equity 此前只在 paper 分支更新，实盘恒为
+            # settings.default_start_cash ⇒ AI 复盘的总收益/回撤/净利相对错误基数计算
+            # （实盘配置 start_cash=5000 而默认 10000 时，收益率被系统性低估一半）。
+            # 2026-10-18（自审核 L3）：权益用**报价币 total**（含挂单锁定），
+            # 此前用 free 现金 + 持仓市值 ⇒ 有挂单/锁仓时低估真实权益。
+            _quote_total = float(bal.get(quote, {}).get("total", 0.0) or 0.0)
+            self._paper_equity = _quote_total + pos_value
         # 策略入口价属性名不统一：price_action/rl_adaptive 用 _entry，dual_ma 用 _entry_price，两者都兼容。
         # GAP-06 多标的：取该 symbol 自己的策略实例（曾取主标的的入场价，
         # 副标的风控"止损预估亏损"用错成本基）
@@ -594,6 +951,31 @@ class TradingEngine:
             "kind": "position_state_restored", "symbol": symbol, "qty": qty, "entry": entry,
             "ts": time.strftime("%Y-%m-%d %H:%M:%S")}, source="engine"))
 
+    async def _alert_risk_block(self, signal, reason: str) -> None:
+        """风控拦截进告警中心（仅在**未被去重**时额外推送一次通知）。
+
+        2026-10 修复：`RISK_BLOCKED` 事件此前**全仓无订阅者**（只有 EventType 定义 +
+        两处 publish + 测试），拦截原因只落日志文件 —— 界面/手机端都看不到，用户把
+        "每一单都被风控拒"误判为"策略不交易/软件坏了"，一个"$1 本金 vs $10 最小下单额"
+        的配置矛盾因此拖了 6 周才被发现。这里统一进 AlertMonitor（自带 5 分钟同键去重
+        与 suppressed 计数），并只在首次（未去重）时推送通知，避免每根 K 线都推。
+        """
+        try:
+            rec = self.monitor.alert(
+                "WARNING", "risk_blocked",
+                f"{signal.side} {signal.symbol} 被风控拦截：{reason}",
+                key=f"{signal.symbol}:{signal.side}:{reason[:40]}")
+        except Exception:  # noqa: BLE001  告警不得影响交易主链路
+            return
+        if rec is None:
+            return  # 5 分钟内同键已报过（suppressed 已计数，不重复推送）
+        try:
+            from core.notify import notify
+            await notify(self.db, "风控拦截",
+                         f"{signal.symbol} {signal.side}：{reason}")
+        except Exception:  # noqa: BLE001  通道未配置/网络异常均静默
+            pass
+
     async def _execute_signal(self, signal, exec_price: float, vol_ratio: float,
                               bypass_risk: bool = False) -> None:
         """风控检查 → 发布 SIGNAL → 下单 → 记账（即时成交与延迟成交共用执行路径）。
@@ -619,6 +1001,10 @@ class TradingEngine:
         if not allowed:
             await self.bus.publish(Event(EventType.RISK_BLOCKED, {"signal": signal.__dict__, "reason": reason}, source="risk"))
             log.warning("[risk] 拦截信号 %s: %s", signal.side, reason)
+            # 可见化（2026-10）：RISK_BLOCKED 事件全仓无订阅者（只有定义+发布+测试），
+            # 拦截原因此前只落日志文件 → 界面/手机端看不到，用户把"每单都被风控拒"
+            # 误判成"策略不交易/软件坏了"。统一进告警中心（5 分钟同键去重 + suppressed 计数）。
+            await self._alert_risk_block(signal, reason)
             return
 
         # AI 数学期望信号门（2026-09-22，§19 落地）：风控通过后，buy 信号若
@@ -631,7 +1017,10 @@ class TradingEngine:
                     from ai.math_gate import math_ev_gate_decision as _gate
                     from ai.math_gate import math_ev_cached as _ev_cache
                     from ai.math_analysis import math_analysis as _math
-                    _snap = await self._current_snapshot()
+                    # 2026-10-19 P1 修复：按**信号标的**取快照（多标的下曾恒用主标的
+                    # 快照算 EV ⇒ 副标的用错标的的数学期望拦买）
+                    _snap = await self._current_snapshot(
+                        symbol=getattr(signal, "symbol", None) or None)
                     # P1-①：同一根 K 线内多个 buy 信号复用一次 math_analysis（缓存）
                     _ev, _hit = (_ev_cache(_snap, _math, self._math_ev_cache)
                                  if _snap else (None, False))
@@ -643,6 +1032,7 @@ class TradingEngine:
                                                      {"signal": signal.__dict__, "reason": _reason},
                                                      source="risk"))
                         log.warning("[risk] 拦截买入信号（数学期望门）: %s", _reason)
+                        await self._alert_risk_block(signal, f"数学期望门：{_reason}")
                         return
             except Exception as e:  # noqa: BLE001
                 log.warning("[engine] 数学期望信号门计算失败（放行）: %s", e)
@@ -705,11 +1095,33 @@ class TradingEngine:
         # 用错成本基，下一根 K 线就被误判成"止盈/止损"错误清仓；
         # 同时副标的自己的 _entry 永远为 None（它的止损也就不存在）。
         self._strategy_for(symbol).on_fill(symbol, side, fill["price"])
-        if side == "sell":
+        # 平仓腿判定（S2，2026-10 修复）：做空的**平仓腿是 buy**，只按 `side == "sell"`
+        # 判断会两头出错 ——
+        #   ① 开空的 sell 被当成平仓：`apply_fill` 给开空返回 cost_price=开空均价
+        #      （展示元数据），于是 pnl=(price-price)*qty-fee = **-fee**，
+        #      一笔开仓手续费被记成"已实现亏损"，污染每日盈亏与连亏冷却；
+        #   ② 平空回补的 buy 从不记账：真实已实现盈亏（开空均价−买回价）永远不进风控
+        #      ⇒ `max_daily_loss_usd` 对空头静默失效（实测漏记 205.2/210.2 ≈ 40×），
+        #      盈利的空头反而被记成亏损。
+        # 成交侧现在透传 `closed_qty`/`opened_qty`（"这一笔有多少是平仓"）。
+        # 兼容：旧调用方/旧事件不带该键时退回原行为（sell 即平仓），既有测试与
+        # 第三方发布者不受影响。
+        has_split = "closed_qty" in fill or "opened_qty" in fill
+        is_close = ((float(fill.get("closed_qty") or 0.0) > 1e-12) if has_split
+                    else (side == "sell"))
+        if is_close:
             # M1：成本基准与回测引擎对齐——FIFO 逐笔记账（_place_paper 从
-            # PaperAccount 的 lots 队列摊销，_place_live 从 _live_lots 队列
+            # PaperAccount 的 lots/short_lots 队列摊销，_place_live 从 _live_lots
             # 摊销，成交时已随 fill 返回 cost_price，与回测 lots.pop(0) 同款
             # 口径）；entry_price 仅作兜底（单点，会被最后一次买入价覆盖）
+            qty_total = float(fill.get("qty") or 0.0)
+            qty_closed = float(fill.get("closed_qty") or 0.0) if has_split else qty_total
+            if qty_closed <= 0:
+                qty_closed = qty_total
+            fee_total = float(fill.get("fee") or 0.0)
+            # 手续费按平仓量占比摊销：一单同时"平仓+开仓"时，只把属于平仓部分的手续费
+            # 计入已实现盈亏（否则平仓盈亏被整单手续费放大）
+            fee_part = fee_total * (qty_closed / qty_total) if qty_total > 1e-12 else fee_total
             cost_price = fill.get("cost_price")
             if not cost_price:
                 # 0.0 同样兜底（队列无消费/无成本参考时 FIFO 返回 0.0 / None）
@@ -718,8 +1130,11 @@ class TradingEngine:
             # 置 0 而非记 -fee，否则每日盈亏被手续费污染、连续亏损冷却误触发
             if cost_price is None:
                 pnl = 0.0
+            elif side == "buy":
+                # 平空回补：开空均价 − 买回价（与回测 cover 的 pnl 符号互为镜像）
+                pnl = (cost_price - fill["price"]) * qty_closed - fee_part
             else:
-                pnl = (fill["price"] - cost_price) * fill["qty"] - fill["fee"]
+                pnl = (fill["price"] - cost_price) * qty_closed - fee_part
             # 记录平仓盈亏给风控（连续亏损冷却判断 + 每日盈亏累计持久化）
             await self.risk.record_trade(pnl, reason)
             # 平仓盈亏回写 Trade 行：曾只累加内存/风控 KV，性能页的
@@ -789,6 +1204,43 @@ class TradingEngine:
         self._daily_reconciled_today = True  # 标记已处理（今天不再重跑）
         await self._reconcile_positions()
 
+    async def _local_positions_from_trades(self) -> dict[str, float]:
+        """从本地 Trade 账本回放各标的带符号持仓（**与交易所无关**的"本地侧"真源）。
+
+        2026-10-19（慎重包 #4 修复）：每日对账此前"本地侧"用的是
+        `_live_balance_cached()`——它读的也是交易所余额 ⇒ 对账两边**同源**，
+        恒等成立、永远发现不了真实差异（纯形式对账）。
+        现在本地侧 = Trade 表回放（与重启回放同一套 `replay_live_ledger`：FIFO +
+        带符号持仓）：应用侧记账与交易所钱包两侧各自独立，差异才有检测意义。
+        返回 {基础币: 带符号数量}（空仓/无成交返回空 dict）。
+        """
+        from sqlalchemy import select
+        from core.database import Trade
+        try:
+            async with self.db.session() as s:
+                rows = (await s.execute(
+                    select(Trade).where(Trade.exchange == "live")
+                    .order_by(Trade.ts.asc(), Trade.id.asc()))).scalars().all()
+        except Exception as e:  # noqa: BLE001
+            log.warning("[reconcile] 本地 Trade 账本读取失败，按空持仓对账: %s", e)
+            return {}
+        if not rows:
+            return {}
+        by_sym: dict[str, list] = {}
+        for r in rows:
+            try:
+                by_sym.setdefault(r.symbol, []).append(
+                    {"side": r.side, "qty": float(r.qty), "price": float(r.price)})
+            except (TypeError, ValueError, AttributeError):
+                continue
+        pos: dict[str, float] = {}
+        for sym, rs in by_sym.items():
+            _lots, signed, _last = replay_live_ledger(rs)
+            base = base_currency(sym)
+            if base and abs(float(signed)) > 1e-12:
+                pos[base] = pos.get(base, 0.0) + float(signed)
+        return pos
+
     async def _reconcile_positions(self) -> None:
         """全量对比本地持仓与交易所钱包，发布 SYSTEM 事件。"""
         try:
@@ -813,20 +1265,13 @@ class TradingEngine:
             self._daily_reconciled_today = False  # 失败改日重试
             return
 
-        # ---- 本地持仓快照 ----
+        # ---- 本地持仓快照（应用侧记账，与交易所余额相互独立） ----
         local_pos: dict[str, float] = {}
         if self.exchange and self.exchange.has_private:
-            try:
-                lb = await self._live_balance_cached()
-                for asset, qty in lb.get("total", {}).items():
-                    try:
-                        q = float(qty or 0.0)
-                        if q > 0:
-                            local_pos[asset] = q
-                    except (TypeError, ValueError):
-                        pass
-            except Exception:  # noqa: BLE001
-                pass
+            # 2026-10-19 修复（慎重包 #4）：此前用 `_live_balance_cached()`（读的也是
+            # 交易所余额）当"本地侧" ⇒ 两侧同源、对账恒等，永远发现不了真实差异。
+            # 改为 Trade 账本回放（应用侧记账），与交易所钱包各自独立才有对账意义。
+            local_pos = await self._local_positions_from_trades()
         elif self.paper and self.paper_account:
             for sym, p in self.paper_account.positions.items():
                 local_pos[base_currency(sym)] = p["qty"]
@@ -871,6 +1316,63 @@ class TradingEngine:
             from backtest.data_loader import timeframe_seconds
             return timeframe_seconds(self.timeframe) * 2
         return int(cfg)
+
+    def _market_stale_map(self, threshold: int) -> dict[str, float]:
+        """逐标的断流判定：{symbol: age_sec}（全标的，不只主标的）。
+
+        2026-10-19（慎重包 #8）：断链检测此前只查 `self.symbol`——
+        多标的模式下副标的行情断流（WS 只喂主标的/单标的订阅断开）完全无感，
+        直到风控/对账才暴露。遍历 `self.symbols`（兜底 [self.symbol]），
+        无数据返回 inf（与 hub.last_kline_age 语义一致）。
+        """
+        if self.hub is None:
+            return {}
+        syms = list(getattr(self, "symbols", None) or [self.symbol])
+        return {s: float(self.hub.last_kline_age(s, self.timeframe)) for s in syms}
+
+    def _ensure_snapshot_fresh(self, symbol: str, timeframe: str, snap: dict) -> None:
+        """设计/分析前的行情**新鲜度闸门**（与交易侧共用同一份事实源）。
+
+        R3 修复：设计通道在"同品种/周期"时直接用 hub 的缓存缓冲，
+        **从不校验新鲜度** —— 行情断流（WS 断、REST 回退也没刷）时会把
+        **几天前的K线**当成"当前行情"喂给 AI，于是设计出与当下市场无关的策略，
+        而用户以为它基于最新行情（实测：5 天前的K线直接进 AI、刷新次数 0；
+        `/analyze` 则有 1 次刷新）。
+
+        事实源与交易侧 `_check_market_stale` 完全一致：
+        `hub.last_kline_age()` + `_stale_threshold()`（`settings.max_stale_seconds`
+        为 None 时按当前周期取 2 根，0 表示显式关闭 —— 关闭时这里同样不拦截）。
+        hub 没记录时（例如指定了别的品种、或刚注入历史快照）用**快照最后一根K线的
+        开盘时间**兜底：它会随快照一起前进，能识别"缓冲停更"。
+        超阈值抛 RuntimeError（调用方映射为 400），而不是拿旧数据继续设计。
+        """
+        thr = self._stale_threshold()
+        if thr <= 0:
+            return                      # 显式关闭断流判定：与交易侧语义一致
+        age: Optional[float] = None
+        if self.hub is not None:
+            try:
+                age = float(self.hub.last_kline_age(symbol, timeframe))
+            except Exception:  # noqa: BLE001
+                age = None
+        if age is None or age == float("inf"):
+            candles = (snap or {}).get("candles") or []
+            if candles:
+                try:
+                    age = max(0.0, time.time() - int(candles[-1][0]) / 1000.0)
+                except (TypeError, ValueError, IndexError):
+                    age = None
+        if age is None or age == float("inf"):
+            log.warning("[engine] 无法判定 %s %s 的行情新鲜度，放行本次设计（请留意行情源）",
+                        symbol, timeframe)
+            return
+        if age > thr:
+            log.warning("[engine] 行情不新鲜（%s %s 已 %.0f 秒无新K线 > 阈值 %d 秒），拒绝设计",
+                        symbol, timeframe, age, thr)
+            raise RuntimeError(
+                f"行情已 {int(age)} 秒没有新K线（阈值 {thr} 秒）：为避免用陈旧行情设计出与"
+                f"当下市场无关的策略，已取消本次设计；请先恢复行情（检查行情源/网络/引擎状态）"
+                f"后重试")
 
     async def _check_portfolio_risk(self, snap: Optional[dict] = None) -> None:
         """GAP-06 组合层风控：总仓位/单标的占比/总权益独立于单标的 RiskManager。
@@ -917,25 +1419,28 @@ class TradingEngine:
         threshold = self._stale_threshold()
         if not self.hub or threshold <= 0:
             return
-        age = self.hub.last_kline_age(self.symbol, self.timeframe)
-        stale = age > threshold
-        # 无任何K线数据时 age=inf：视为断链（历史数据尚未到达）
-        if age == float("inf"):
-            stale = True
-            age_repr = -1
-        else:
-            age_repr = int(age)
+        # 2026-10-19（慎重包 #8）：逐标的判定（此前只看主标的 → 副标的断流无感）
+        stale_map = self._market_stale_map(threshold)
+        stale_syms = [s for s, a in stale_map.items()
+                      if a == float("inf") or a > threshold]
+        stale = bool(stale_syms)
+        # 代表值：断流时取最差 age（inf → -1），正常时取全标的里最差者
+        pool = [stale_map[s] for s in stale_syms] if stale else list(stale_map.values())
+        worst = max(pool, key=lambda a: (a == float("inf"), a)) if pool else 0.0
+        age_repr = -1 if worst == float("inf") else int(worst)
+        _syms_txt = "、".join(stale_syms) if stale_syms else self.symbol
         live = getattr(self, "trading_mode", "paper") == "live"
         if stale and not self._stale_alerted:
             self._stale_alerted = True
             await self.bus.publish(Event(EventType.SYSTEM, {
                 "kind": "market_stale", "symbol": self.symbol,
+                "stale_symbols": stale_syms,
                 "timeframe": self.timeframe,
                 "stale_sec": age_repr,
                 "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
             }, source="engine"))
-            log.warning("[ws] 行情断流 %ss，超过阈值 %ss%s",
-                        age_repr, threshold,
+            log.warning("[ws] 行情断流 %s：%ss 未更新（阈值 %ss）%s",
+                        _syms_txt, age_repr, threshold,
                         "（live 模式：触发自动平仓）" if live else "（非 live：仅告警）")
             closed_qty, close_err = (0.0, "")
             if live:
@@ -955,7 +1460,7 @@ class TradingEngine:
                 else:
                     tail = ""
                 await notify(self.db, "行情断流告警",
-                             f"{self.symbol} {self.timeframe} K线已 {age_repr}s 未更新"
+                             f"{_syms_txt} {self.timeframe} K线已 {age_repr}s 未更新"
                              f"（阈值 {threshold}s）" + tail)
             except Exception:  # noqa: BLE001
                 pass
@@ -992,39 +1497,124 @@ class TradingEngine:
                 pass
 
     async def _force_close_stale_position(self) -> tuple[float, str]:
-        """断连保护性平仓：真下市价单，返回 (平仓量, 错误详情)。
+        """断连保护性平仓：真下市价单，遍历全部标的，返回 (平仓量, 错误详情)。
 
         曾只 publish EventType.SIGNAL —— 全仓库无 SIGNAL 订阅者，实际不会下单，
         而告警文案已写"已触发自动平仓"，用户据此以为裸仓已受保护。
+
+        2026-10 修复（S5）：与 `close_all_positions` 同因 —— 只处理 `self.symbol`，
+        且把负仓位（空头）当"无持仓"直接返回 `(0.0, "")`：**空 err 被调用方视为成功**，
+        于是 `_stale_close_pending` 不置位、永不重试、不告警，而副标的敞口与空头
+        在断链期间完全无人处置。改为遍历全部标的，并把任一标的的失败放进 err。
         """
-        position = self._current_position_qty()
-        if position <= 0:
+        closed_total = 0.0
+        errors: list[str] = []
+        for sym in self._close_targets():
+            try:
+                if abs(self._current_position_qty(sym)) < 1e-12:
+                    continue
+            except Exception as e:  # noqa: BLE001
+                errors.append(f"{sym}: 读取持仓失败 {e}")
+                continue
+            closed, err = await self._close_position_of(sym, "交易所断连自动平仓",
+                                                        kind="stale_close",
+                                                        require_price=False)
+            if err:
+                errors.append(err)
+            else:
+                closed_total += closed
+        return closed_total, "；".join(errors)
+
+    def _close_targets(self) -> list[str]:
+        """紧急离场要覆盖的标的集合：self.symbols ∪ self.symbol（去重、保序）。
+
+        调用方可能只改了 `self.symbol` 而没同步 `self.symbols`（测试与部分运行路径如此），
+        取并集才不会漏平。
+        """
+        out: list[str] = []
+        for s in [*(self.symbols or []), self.symbol]:
+            if s and s not in out:
+                out.append(s)
+        return out
+
+    async def _close_position_of(self, sym: str, reason: str,
+                                 kind: str = "manual_close_all",
+                                 require_price: bool = True) -> tuple[float, str]:
+        """平掉**单个标的**的全部持仓（多头卖出 / 空头买回），返回 (平掉数量, 错误)。
+
+        2026-10 修复（S5）：此前两条紧急离场路径都硬编码 `self.symbol`、且以
+        `position <= 0` 当"无持仓"判据 —— 多标的（GAP-06）与做空（2026-10）之后都没跟着改：
+          * {BTC: 0.1, ETH: 2.0} 只平 BTC，却返回 ok=True/"已发送市价平仓"（≈6000 USDT 的
+            ETH 仍裸奔）；
+          * 空头 -0.1 被判"无持仓"，直接 ok=True。
+        现在按 `abs(position)` 判有无仓位、按符号决定方向（pos<0 → buy 回补），
+        并如实返回复核结果（粉尘仓没平掉 → 非空错误）。
+        """
+        pos = self._current_position_qty(sym)
+        if abs(pos) < 1e-12:
             return 0.0, ""
-        price = float((self.hub.last_price(self.symbol) if self.hub else None) or 0.0)
-        signal = Signal(self.symbol, "sell", qty=position, order_type="market",
-                        reason="交易所断连自动平仓", strategy=self.strategy.name)
+        price = float((self.hub.last_price(sym) if self.hub else None) or 0.0)
+        if require_price and price <= 0:
+            # 仅"人工一键清仓"要求有效最新价（它本就有这条既有验收：无价则取消，
+            # 让用户先确认行情而不是盲平）。**断链平仓不设此闸**——那条路径的历史语义
+            # 与契约就是"无论如何把单发出去"（tests/test_stale_market.py 明确断言
+            # 订单必须到达 order_manager），紧急离场时"没有参考价"恰恰是最需要平仓的场景。
+            return 0.0, f"{sym}: 无有效最新价，已取消平仓"
+        side = "sell" if pos > 0 else "buy"      # 空头：买回补（不再被当成"无持仓"）
+        try:
+            strat_name = self._strategy_for(sym).name
+        except Exception:  # noqa: BLE001  取策略名失败不该阻断平仓
+            strat_name = self.strategy.name
+        signal = Signal(sym, side, qty=abs(pos), order_type="market",
+                        reason=reason, strategy=strat_name)
         try:
             async with self._strategy_lock:
                 await self._execute_signal(signal, price, 1.0, bypass_risk=True)
         except Exception as e:  # noqa: BLE001
-            log.exception("[engine] 断连自动平仓失败: %s", e)
+            log.exception("[engine] 平仓失败 %s: %s", sym, e)
             await self.bus.publish(Event(EventType.SYSTEM, {
-                "kind": "stale_close_failed", "symbol": self.symbol, "qty": position,
-                "detail": str(e), "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "kind": f"{kind}_failed", "symbol": sym,
+                "qty": pos, "detail": str(e),
+                "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
             }, source="engine"))
-            return 0.0, str(e)
+            return 0.0, f"{sym}: {e}"
+        # 复核：市价单可能被跳过（粉尘仓低于交易所最小下单量 → _fit_live_qty 返回 0）。
+        # 实盘证据（OKX 2026-09-18）：只买入最小额时手续费吃掉 base，持仓低于 min_amount
+        # 后平仓被拒 51020；此处必须如实告知"没平掉"，绝不能报 ok=True 让用户以为已离场。
+        remaining = pos
+        try:
+            if self.exchange and self.exchange.has_private:
+                if getattr(self.exchange, "is_local_matching", False):
+                    self._live_balance = await self._live_balance_cached()
+                else:
+                    self._live_balance = await self.exchange.fetch_balance()
+                    self._live_balance_ts = time.time()
+            remaining = self._current_position_qty(sym)
+        except Exception as e:  # noqa: BLE001
+            log.warning("[engine] 平仓后复核余额失败（按已发送处理）%s: %s", sym, e)
+        if abs(remaining) >= abs(pos) * 0.999:
+            detail = (f"{sym} 持仓未减少（{remaining}）：可能低于交易所最小下单量"
+                      f"（粉尘仓）或被拒单，请人工处理")
+            await self.bus.publish(Event(EventType.SYSTEM, {
+                "kind": f"{kind}_not_filled", "symbol": sym,
+                "qty": pos, "remaining": remaining, "detail": detail,
+                "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+            }, source="engine"))
+            return 0.0, detail
         await self.bus.publish(Event(EventType.SYSTEM, {
-            "kind": "stale_close", "symbol": self.symbol, "qty": position,
-            "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "kind": kind, "symbol": sym, "qty": pos,
+            "reason": reason, "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
         }, source="engine"))
-        return position, ""
+        return max(abs(pos) - abs(remaining), 0.0), ""
 
     async def close_all_positions(self, reason: str = "manual_close_all") -> dict:
-        """人工一键清仓（GAP-05）：按当前持仓数量市价卖出。
+        """人工一键清仓（GAP-05）：**遍历全部持仓标的**按当前持仓数量市价平掉。
 
         - 绕过风控的新开仓限制（closing 语义与断链平仓一致），但照常记账；
         - paper/simulated/live 三种模式统一走 _execute_signal；
-        - 停引擎≠清仓：本接口必须在引擎运行时调用。
+        - 停引擎≠清仓：本接口必须在引擎运行时调用；
+        - 任一标的没平掉 → `ok=False` + 明细（GAP-05 追加项："绝不报 ok=True 让用户
+          误以为已离场"）。
         """
         if not self.running:
             return {"ok": False, "closed_qty": 0.0, "detail": "引擎未运行"}
@@ -1040,64 +1630,47 @@ class TradingEngine:
                     self._live_balance_ts = time.time()
             except Exception as e:  # noqa: BLE001
                 log.warning("[engine] 清仓前刷新余额失败（按缓存/本地持仓继续）: %s", e)
-        position = self._current_position_qty()
-        if position <= 0:
-            return {"ok": True, "closed_qty": 0.0, "detail": "无持仓"}
-        price = float((self.hub.last_price(self.symbol) if self.hub else None) or 0.0)
-        if price <= 0:
-            return {"ok": False, "closed_qty": 0.0, "detail": "无有效最新价，已取消平仓"}
-        signal = Signal(self.symbol, "sell", qty=position, order_type="market",
-                        reason=reason, strategy=self.strategy.name)
-        try:
-            async with self._strategy_lock:
-                await self._execute_signal(signal, price, 1.0, bypass_risk=True)
-        except Exception as e:  # noqa: BLE001
-            log.exception("[engine] 一键清仓失败: %s", e)
-            await self.bus.publish(Event(EventType.SYSTEM, {
-                "kind": "manual_close_all_failed", "symbol": self.symbol,
-                "qty": position, "detail": str(e),
-                "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
-            }, source="engine"))
-            return {"ok": False, "closed_qty": 0.0, "detail": str(e)}
-        # 复核：市价卖单可能被跳过（粉尘仓低于交易所最小下单量 → _fit_live_qty 返回 0）。
-        # 实盘证据（OKX 2026-09-18）：只买入最小额时手续费吃掉 base，持仓低于 min_amount
-        # 后平仓被拒 51020；此处必须如实告知"没平掉"，绝不能报 ok=True 让用户以为已离场。
-        remaining = position
-        try:
-            if self.exchange and self.exchange.has_private:
-                if getattr(self.exchange, "is_local_matching", False):
-                    self._live_balance = await self._live_balance_cached()
-                else:
-                    self._live_balance = await self.exchange.fetch_balance()
-                    self._live_balance_ts = time.time()
-                remaining = self._current_position_qty()
-        except Exception as e:  # noqa: BLE001
-            log.warning("[engine] 清仓后复核余额失败（按已发送处理）: %s", e)
-        if remaining > 0 and remaining >= position * 0.999:
-            detail = (f"持仓未减少（{remaining}）：可能低于交易所最小下单量（粉尘仓）"
-                      f"或被拒单，请人工处理")
-            await self.bus.publish(Event(EventType.SYSTEM, {
-                "kind": "manual_close_all_not_filled", "symbol": self.symbol,
-                "qty": position, "remaining": remaining, "detail": detail,
-                "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
-            }, source="engine"))
-            return {"ok": False, "closed_qty": 0.0, "detail": detail}
-        await self.bus.publish(Event(EventType.SYSTEM, {
-            "kind": "manual_close_all", "symbol": self.symbol, "qty": position,
-            "reason": reason, "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
-        }, source="engine"))
-        return {"ok": True, "closed_qty": round(position - max(remaining, 0.0), 12),
-                "detail": "已发送市价平仓"}
+        closed_total = 0.0
+        failures: list[str] = []
+        per_symbol: list[dict] = []
+        for sym in self._close_targets():
+            try:
+                before = self._current_position_qty(sym)
+            except Exception as e:  # noqa: BLE001
+                failures.append(f"{sym}: 读取持仓失败 {e}")
+                continue
+            if abs(before) < 1e-12:
+                continue
+            closed, err = await self._close_position_of(sym, reason)
+            per_symbol.append({"symbol": sym, "qty": abs(before),
+                               "closed": round(closed, 12), "error": err})
+            if err:
+                failures.append(err)
+            else:
+                closed_total += closed
+        if failures:
+            return {"ok": False, "closed_qty": round(closed_total, 12),
+                    "detail": "；".join(failures), "symbols": per_symbol}
+        if not per_symbol:
+            return {"ok": True, "closed_qty": 0.0, "detail": "无持仓", "symbols": []}
+        return {"ok": True, "closed_qty": round(closed_total, 12),
+                "detail": "已发送市价平仓", "symbols": per_symbol}
 
     def _current_position_qty(self, symbol: str = "") -> float:
-        """返回当前持仓数量（供断链平仓/组合风控使用）。
+        """返回当前持仓数量（供断链平仓/组合风控/无保护持仓告警使用）。
 
         GAP-06：多标的时按 symbol 取（缺省 = 主标的，向后兼容）。
+        2026-10-19 P1 修复：与 `_current_state` 统一事实源——优先本地带符号账本
+        （做空时交易所 base total=0，此前空头被当成"无持仓"，断链强平/清仓/
+        无保护告警全部跳过）。账本为空时才回退交易所余额。
         """
         symbol = symbol or self.symbol
         if self.paper and self.paper_account:
             return self.paper_account.positions.get(symbol, {}).get("qty", 0.0)
         if self.exchange and self.exchange.has_private:
+            signed = self.order_manager._signed_position(symbol)
+            if abs(signed) > 1e-12:
+                return float(signed)
             bal = self._live_balance if hasattr(self, "_live_balance") else {}
             base = base_currency(symbol)
             return float(bal.get(base, {}).get("total", 0.0)) if bal else 0.0
@@ -1117,6 +1690,14 @@ class TradingEngine:
                     # 自动行情解读：受开关控制
                     auto_on = (await self.db.kv_get("ai_auto_analysis_enabled", "1")) != "0"
                     if auto_on and now - self._last_analysis >= settings.ai_market_analysis_interval:
+                        # 2026-10：自动分析也带**大一级周期关键位**（与手动 /ai/analyze
+                        # 同口径；ai.market_sr 内部有 TTL 缓存，定时轮询不重复发网络）。
+                        # 失败静默降级：大周期是增强，绝不能拖死自动解读。
+                        try:
+                            from ai.market_sr import attach_htf_sr
+                            await attach_htf_sr(self, snap, timeout=15.0)
+                        except Exception as _e:  # noqa: BLE001
+                            log.debug("[engine] 自动分析大周期关键位附加失败（忽略）: %s", _e)
                         # 注入真实持仓（曾恒传 0/空，提示词持仓死数据）
                         pos, _recent = await self._analysis_context(snap)
                         # safe_analyze 签名 (snap, position)——recent_trades 仅 analyze
@@ -1178,20 +1759,26 @@ class TradingEngine:
             await asyncio.sleep(30)
 
     # ---------------- AI 策略工坊 ----------------
-    async def _current_snapshot(self) -> Optional[dict]:
+    async def _current_snapshot(self, symbol: Optional[str] = None,
+                                timeframe: Optional[str] = None) -> Optional[dict]:
         """取当前行情快照（含 S/R 与价格行为）。
 
         数据源优先级：
         1. WebSocket hub 快照（引擎运行时）
         2. Binance 官方 .vision 数据域（国内可直连，无需代理）
         3. ccxt REST（带代理）
+
+        2026-10-19（P1 修复）：symbol/timeframe 可选 —— 多标的模式下
+        `_math_ev_gate` 等按信号标的取快照，此前恒取主标的快照（副标的用错 EV）。
         """
+        sym = symbol or self.symbol
+        tf = timeframe or self.timeframe
         if self.hub:
-            snap = self.hub.snapshot(self.symbol, self.timeframe)
+            snap = self.hub.snapshot(sym, tf)
             if snap:
                 return snap
         # 优先用国内可直连的 Binance .vision 数据域（已验证无需代理）
-        ohlcv = await self._fetch_vision_ohlcv(limit=150)
+        ohlcv = await self._fetch_vision_ohlcv(limit=150, symbol=sym, timeframe=tf)
         if ohlcv is None:
             # 兜底：ccxt REST（自动走本地代理）
             try:
@@ -1199,7 +1786,7 @@ class TradingEngine:
                 mgr = ExchangeManager(self.exchange_id)
                 await mgr.start()
                 try:
-                    ohlcv = await mgr.fetch_ohlcv(self.symbol, self.timeframe, limit=120)
+                    ohlcv = await mgr.fetch_ohlcv(sym, tf, limit=120)
                 finally:
                     await mgr.close()
             except Exception as e:
@@ -1210,7 +1797,7 @@ class TradingEngine:
         from indicators.technical import compute_latest
         ohlcv = [list(c) for c in ohlcv]
         ind = compute_latest(ohlcv)
-        return {"symbol": self.symbol, "timeframe": self.timeframe, "candles": ohlcv,
+        return {"symbol": sym, "timeframe": tf, "candles": ohlcv,
                 "closes": [c[4] for c in ohlcv], "indicators": ind}
 
     async def _fetch_vision_ohlcv(self, limit: int = 150, symbol: Optional[str] = None,
@@ -1362,6 +1949,13 @@ class TradingEngine:
                         continue
                     if spec.get("based_on") not in (based_on, base):
                         continue
+                    if spec.get("name") == based_on:
+                        # R3-19 修复：**排除"当前正在被迭代的这份策略自己"**。
+                        # 它自己的 based_on 也是基础名，因此会被当成"前代记录"喂回 AI ——
+                        # AI 看到的是"自己"，既挤掉了真正的历史代次，也会被误导成
+                        # "上一代就是这么做的"（实测：迭代 dual_ma_v2 时 v2 自身出现在
+                        # 前代列表里，且 `_previous_iterations` 的结果直接进提示词）。
+                        continue
                     out.append({
                         "name": spec.get("name", ""),
                         "version": spec.get("version", ""),
@@ -1431,9 +2025,18 @@ class TradingEngine:
                 snap = {"symbol": use_symbol, "timeframe": use_tf, "candles": ohlcv,
                         "closes": [c[4] for c in ohlcv], "indicators": compute_latest(ohlcv)}
             else:
-                log.warning("[engine] 指定品种 %s/%s 拉取失败，回退引擎当前快照", use_symbol, use_tf)
+                # R3 修复（F3）：**不再静默回退引擎主标的**。此前拉取失败就继续用引擎
+                # 当前快照（例如 BTC/USDT 1h），而 guard_candles 仍按 use_symbol 拉，
+                # 于是"标签=主标的、数据=用户指定品种"，密度门照标签报告、策略照样注册
+                # ——用户以为在设计 ETH/USDT 5m，拿到的却是 BTC/USDT 1h 的结论。
+                # 宁可明确失败（调用方映射为 400），也不要给出标的不符的设计。
+                raise RuntimeError(
+                    f"无法获取 {use_symbol} {use_tf} 的历史K线，已取消本次设计"
+                    "（不会退回当前引擎品种：那会设计出与你所选品种无关的策略）")
         trades = await self._recent_trades(50)
         backtests = await self._recent_backtests(3)
+        # R3：设计前先过行情新鲜度闸门（见 _ensure_snapshot_fresh）——陈旧行情不得进 AI
+        self._ensure_snapshot_fresh(use_symbol, use_tf, snap)
         guard_candles = await self._fetch_history_ohlcv(self.GUARD_CANDLES, symbol=use_symbol,
                                                         timeframe=use_tf) \
             or snap.get("candles", [])
@@ -1510,10 +2113,21 @@ class TradingEngine:
             from backtest.fast_engine import run_backtest_fast
 
             def _run(params: dict, data=None) -> dict | None:
+                # 2026-10-20 互联修复（审计 B#24）：参数验证回测必须与**实盘同一合约口径**。
+                # 此前固定现货（leverage=1/contract_short=False），等于"用现货多头验证
+                # 10x 双向实盘"——保证金/强平/资金费全没参与评估。
+                from core.contract import resolve_spec
+                _spec = getattr(self, "contract_spec", None) or resolve_spec(settings)
                 cfg = BacktestConfig(symbol=self.symbol, timeframe=self.timeframe,
                                      strategy_name=name, strategy_params=dict(params),
                                      start_cash=self.start_cash, fee_rate=self.paper_fee_rate,
-                                     slippage=self.paper_slippage)
+                                     slippage=self.paper_slippage,
+                                     leverage=_spec.leverage,
+                                     margin_mode=_spec.margin_mode,
+                                     maint_margin_rate=_spec.maint_margin_rate,
+                                     contract_short=bool(getattr(settings, "contract_short", False)),
+                                     funding_rate=float(getattr(
+                                         settings, "exchange_contract_funding_rate", 3.13e-06) or 0.0))
                 try:
                     return run_backtest_fast(data if data is not None else df, cfg,
                                              bootstrap=False)["metrics"]  # P2-13 验证门只需基础指标
@@ -1624,6 +2238,10 @@ class TradingEngine:
             # 清空待成交信号：旧策略的信号不得在新策略下成交（否则 on_fill 污染新策略状态）
             self._pending_signals.clear()
             self._ma_fast_period, self._ma_slow_period = self._strategy_ma_periods()
+            # 做空许可统一：order_manager 持有**新**策略实例（allow_short 读它的
+            # use_short/short_enabled），纸面账户 short_enabled 同步重算——
+            # 否则切换策略后"单策略关闭做空"不生效（仍沿用旧策略的许可）
+            self._apply_contract_spec()
             log.info("切换策略: %s（symbols=%s）", name, self.symbols)
             # 锁内同步（hub.set_ma_periods 非 async，无提交点）
             self._sync_hub_ma_periods()
@@ -1636,7 +2254,48 @@ class TradingEngine:
             for sym in self.symbols:
                 if sym != self.symbol:
                     self.strategies[sym].update_params(params)
+            # 2026-10-20 互联修复（审计 A#4）：热更新后同步 MA 周期到行情中枢——
+            # 否则改 dual_ma 的 fast/slow 后信号不变，界面却提示"已热更"。
+            self._ma_fast_period, self._ma_slow_period = self._strategy_ma_periods()
+            self._sync_hub_ma_periods()
             return last
+
+    async def _persist_applied_params(self, name: str, applied: dict) -> None:
+        """把热更新的参数写回该策略的 spec（**内存注册表 + DB 行**），使其重启后仍生效。
+
+        R3-13：此前热更新只改内存 —— 重启时 `restore_from_db` 按 `spec_json` 重建策略，
+        参数静默回退到设计值（实测 `breakout_pct 0.0055 → 0.003`），
+        用户/AI 刚验证并应用的改动"看着生效、重启即丢"，而界面上仍显示新值。
+
+        只对**动态策略**（AI 设计/迭代/Pine 导入产物）落库：内置策略在策略库里没有 spec 行，
+        其参数属代码默认值，改动本就不该被持久化成"策略库里的另一份事实"。
+        锁外调用（DB IO 不得阻塞 K 线主循环）；失败只告警——内存已生效，如实说明重启会回退。
+        """
+        if not applied:
+            return
+        from strategies import _DYNAMIC
+        spec = _DYNAMIC.get(name)
+        if spec is None:
+            return
+        spec["params"] = dict(applied)
+        try:
+            from core.database import AiStrategy
+            from sqlalchemy import select
+            async with self.db.session() as s:
+                row = (await s.execute(
+                    select(AiStrategy).where(AiStrategy.name == name))).scalar_one_or_none()
+                if row is None:
+                    log.warning("[engine] 动态策略 %s 无 DB 行，参数仅内存生效（重启会回退）", name)
+                    return
+                data = json.loads(row.spec_json or "{}")
+                if not isinstance(data, dict):
+                    data = {}
+                data["params"] = dict(applied)
+                row.spec_json = json.dumps(data, ensure_ascii=False)
+                await s.commit()
+            log.info("[engine] 参数已随策略落库（重启后保持）: %s %s", name, applied)
+        except Exception as e:  # noqa: BLE001
+            log.warning("[engine] 参数落库失败（本次仅内存生效，重启会回退）: %s", e)
 
     async def apply_strategy_params(self, name: str, params: dict) -> dict:
         """带策略锁应用参数——后台 AI worker 线程经 run_coroutine_threadsafe 调回主循环。
@@ -1646,20 +2305,37 @@ class TradingEngine:
         曾 get_strategy(name) 每次返回新实例，参数更新在无人引用的实例上——
         "热更新"从不生效；改为 name 与当前策略一致时直接作用于 self.strategy
         （容忍锁外策略被切换：不一致时仅记录，参数不生效但错误可见）。
+        R3-13：应用成功后**落库**（见 _persist_applied_params），否则重启即回退。
         """
         async with self._strategy_lock:
             if self.strategy.name == name:
                 applied = self.strategy.update_params(params)
+                # 2026-10-20 互联修复（审计 C#B1/B2）：多标的下**必须同步所有克隆实例**。
+                # 此前只改主标的 ⇒ AI 优化/验证门/策略仓库/AI 接管四条入口在副标的上
+                # "看着生效、实际还是旧参数"。
+                for _sym, _st in (getattr(self, "strategies", None) or {}).items():
+                    if _sym == self.symbol or getattr(_st, "name", "") != name:
+                        continue
+                    try:
+                        _st.update_params(params)
+                    except Exception as e:  # noqa: BLE001
+                        log.warning("[engine] 副标的 %s 参数热更新失败（主标的已生效）: %s", _sym, e)
                 # 参数热更新后同步 MA 周期到行情中枢（dual_ma 周期实际生效）
                 self._ma_fast_period, self._ma_slow_period = self._strategy_ma_periods()
                 self._sync_hub_ma_periods()
                 log.info("[engine] 参数热更新（主循环持锁）: %s", applied)
-                return applied
-            st = get_strategy(name)
-            applied = st.update_params(params)
-            log.warning("[engine] 参数热更新跳过（策略已切换为 %s，目标 %s）: %s",
-                        self.strategy.name, name, applied)
-            return applied
+                switched = False
+            else:
+                st = get_strategy(name)
+                applied = st.update_params(params)
+                log.warning("[engine] 参数热更新跳过（策略已切换为 %s，目标 %s）: %s",
+                            self.strategy.name, name, applied)
+                switched = True
+        # 锁外落库：一致时把它写回该策略自己的 spec；已切换时不动目标策略的库
+        # （参数没作用到正在跑的策略上，写库会制造"库里改了、实际没跑"的假象）
+        if not switched:
+            await self._persist_applied_params(name, applied)
+        return applied
 
     def list_strategies(self) -> list[dict]:
         return list_strategies()
@@ -1721,8 +2397,13 @@ class TradingEngine:
                                               slippage=self.paper_slippage,
                                               # 2026-10 全局做空+杠杆（settings 开关；默认关=现货语义）
                                               leverage=settings.contract_leverage,
-                                              short_enabled=settings.strategy_short_enabled)
-            self.order_manager = OrderManager(self.db, self.bus, True, self.paper_account, leverage=settings.contract_leverage)
+                                              short_enabled=settings.strategy_short_enabled,
+                                              # 合约口径（core/contract.py 单一真源）：
+                                              # 保证金模式/维持保证金率决定强平价与保证金占用
+                                              margin_mode=self.contract_spec.margin_mode,
+                                              maint_margin_rate=self.contract_spec.maint_margin_rate)
+            self.order_manager = OrderManager(self.db, self.bus, True, self.paper_account,
+                                              leverage=self.contract_spec.leverage)
             self.portfolio = PortfolioManager(self.db, self.bus, True, self.paper_account, None)
         # 模拟实盘：真实走 _place_live 订单状态机（本地撮合交易所）——
         # 曾与 paper 同路径（paper=True→_place_paper），实盘状态机从未被模拟演练
@@ -1737,7 +2418,8 @@ class TradingEngine:
                                                   slippage=self.paper_slippage)
             self.paper = False
             self.paper_account = None
-            self.order_manager = OrderManager(self.db, self.bus, False, None, leverage=settings.contract_leverage)
+            self.order_manager = OrderManager(self.db, self.bus, False, None,
+                                              leverage=self.contract_spec.leverage)
             self.order_manager.attach_exchange(self.exchange)
             self.order_manager.set_stop_pct_source(
                 lambda: getattr(self.strategy, "params", {}).get("stop_loss_pct"))

@@ -15,6 +15,14 @@ import time
 from dataclasses import dataclass, field
 from typing import Iterable, Optional
 
+from core.contract import (
+    CROSS,
+    DEFAULT_MAINT_MARGIN_RATE,
+    MarginSpec,
+    initial_margin,
+    liquidation_distance,
+    liquidation_price,
+)
 from core.database import Database
 
 log = logging.getLogger(__name__)
@@ -69,6 +77,16 @@ _RULE_BOUNDS = {
 class RiskManager:
     db: Database
     leverage: float = 1.0        # 2026-10 杠杆：比例下单的 order_value 估算乘此系数
+    # 2026-10-19 合约口径（由引擎用 core.contract.resolve_spec 注入，默认值=现货语义）：
+    margin_mode: str = CROSS                  # cross=全仓 / isolated=逐仓
+    maint_margin_rate: float = DEFAULT_MAINT_MARGIN_RATE
+    contract_short: bool = False              # 合约账户允许做空（即使杠杆=1 也按合约口径风控）
+    # 两道合约闸门（仅合约模式生效；可被 engines/设置覆盖）
+    max_margin_ratio: float = 0.8             # 初始保证金占用 / 权益 的上限
+    min_liq_distance: float = 0.03            # 开仓后强平价距现价的最小距离（3%）
+    # 最近一次风控检查的合约快照（status/前端展示；现货或无仓位时保持 0/None）
+    _last_used_margin: float = 0.0
+    _last_liquidation_price: Optional[float] = None
     # default_factory 而非 None 默认：声明即 list，mypy 试点可覆盖本文件，
     # __post_init__ 仍保留 None 兜底（外部显式传 None 时不炸）
     _recent_pnls: list[dict] = field(default_factory=list)  # 最近平仓盈亏记录 [{ts, pnl, reason}]
@@ -102,7 +120,62 @@ class RiskManager:
             self._recent_pnls = []
         if self._price_history is None:
             self._price_history = []
+        # 合约闸门阈值防呆：NaN/Inf/越界一律回落安全默认。
+        # （NaN 参与比较恒为 False ⇒ 闸门会静默失效，与"配置错误必须拒单"相反）
+        try:
+            ratio = float(self.max_margin_ratio)
+        except (TypeError, ValueError):
+            ratio = 0.8
+        self.max_margin_ratio = ratio if math.isfinite(ratio) and 0.0 < ratio <= 1.0 else 0.8
+        try:
+            dist = float(self.min_liq_distance)
+        except (TypeError, ValueError):
+            dist = 0.03
+        self.min_liq_distance = dist if math.isfinite(dist) and 0.0 <= dist < 1.0 else 0.03
         # 每日盈亏在引擎启动时通过 get_daily_pnl() 异步加载（DB 是 async 接口）
+
+    # ---------------- 合约口径（core/contract.py 单一真源） ----------------
+    @property
+    def contract_spec(self) -> MarginSpec:
+        """本风控实例用于计算的合约口径（杠杆/保证金模式/维持保证金率）。"""
+        return MarginSpec(leverage=self.leverage, margin_mode=self.margin_mode,
+                          maint_margin_rate=self.maint_margin_rate)
+
+    @property
+    def used_margin(self) -> float:
+        """最近一次检查估算的初始保证金占用（开仓后，含本单；供 status 展示）。"""
+        return float(self._last_used_margin)
+
+    @property
+    def last_liquidation_price(self) -> Optional[float]:
+        """最近一次检查估算的强平价（现货/无杠杆/空仓为 None）。"""
+        return self._last_liquidation_price
+
+    def _short_allowed(self) -> bool:
+        """做空许可（2026-10-20 互联修复）：与下单路径**同一判据**。
+
+        此前风控只看 settings.contract_short，而下单走
+        llow_short(settings, strategy)（含旧字段 strategy_short_enabled 与策略
+        use_short）⇒ 旧配置下**真开空**、但保证金占用/强平距离两道闸门整体短路。
+        """
+        from config.settings import settings
+        from core.contract import allow_short
+        # 取"或"：任一侧说允许做空就**开启**合约闸门——闸门多开是保守的，
+        # 而此前的分裂（闸门关、下单却真开空）才是危险方向。
+        if bool(getattr(self, "contract_short", False)):
+            return True
+        try:
+            return bool(allow_short(settings, getattr(self, "strategy", None)))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _is_contract_mode(self) -> bool:
+        """是否合约口径：杠杆>1 / 逐仓 / 允许做空——任一成立即按合约风控。
+
+        现货（leverage==1 且 contract_short=False 且非逐仓）返回 False，
+        所有合约闸门短路，行为与改造前逐位一致。
+        """
+        return self.contract_spec.is_contract or self._short_allowed()
 
     async def _rollover(self, today: str) -> None:
         """跨日归档：昨日累计写回 KV，今日清零。
@@ -488,6 +561,59 @@ class RiskManager:
         self._flash_cooldown_until = time.time() + cooldown_min * 60
         return cooldown_min
 
+    def _contract_guards(self, signal, price: float, cash: float,
+                         position_value: float, order_value: float,
+                         closing: bool) -> Optional[str]:
+        """合约模式的两道闸门（返回拒单原因；None=放行）。
+
+        1. **保证金占用上限**：`(已用初始保证金 + 本单初始保证金) / 权益`
+           不得超过 `max_margin_ratio`（默认 0.8）。公式全部来自 core/contract.py。
+        2. **强平距离下限**：按开仓后的仓位预估强平价，若距现价
+           < `min_liq_distance`（默认 3%）则拒单 —— 高杠杆下"一开仓就在强平线
+           边上"的单子不该成交（回测/实盘口径一致）。
+
+        只在**新开仓**上校验：`closing=True`（平多/平空回补）直接放行，否则
+        止损单会被"占用超限/距离过近"拦住，仓位裸奔。
+        现货语义（leverage==1 且 contract_short=False）短路返回 None，与改造前
+        逐位一致（reason/放行结论都不变）。
+        """
+        if closing:
+            return None
+        if not self._is_contract_mode():
+            return None
+        equity = float(cash or 0.0) + float(position_value or 0.0)
+        price = float(price or 0.0)
+        if equity <= 0.0 or price <= 0.0:
+            # 权益/价格非法时不在此重复判定：既有"仓位上限/最小金额"等规则负责拒单
+            return None
+        spec = self.contract_spec
+
+        # ---- 1) 保证金占用上限（初始保证金口径，单一真源） ----
+        used = initial_margin(abs(float(position_value or 0.0)), spec)
+        add = initial_margin(abs(float(order_value or 0.0)), spec)
+        projected = used + add
+        self._last_used_margin = projected
+        ratio = projected / equity
+        if ratio > self.max_margin_ratio:
+            return (
+                f"保证金占用 {ratio:.1%} 超过上限 {self.max_margin_ratio:.0%}"
+                f"（已用 ${used:.2f} + 本单 ${add:.2f} = ${projected:.2f}"
+                f" / 权益 ${equity:.2f}；{spec.leverage:g}x {spec.margin_mode}）")
+
+        # ---- 2) 开仓后强平距离下限 ----
+        notional_after = abs(float(position_value or 0.0)) + float(order_value or 0.0)
+        direction = 1.0 if signal.side == "buy" else -1.0
+        qty_after = direction * notional_after / price
+        liq = liquidation_price(price, qty_after, equity, spec)
+        self._last_liquidation_price = liq
+        dist = liquidation_distance(price, liq)
+        if dist is not None and dist < self.min_liq_distance:
+            return (
+                f"强平距离仅 {dist:.2%} < 下限 {self.min_liq_distance:.0%}"
+                f"（预估强平价 ${liq:.2f} vs 现价 ${price:.2f}；"
+                f"{spec.leverage:g}x {spec.margin_mode}）")
+        return None
+
     async def _check(self, signal, price: float, cash: float, position_value: float,
                      daily_pnl: float, trade_times: Iterable[float], entry_price: Optional[float],
                      vol_ratio: float = 1.0) -> tuple[bool, str]:
@@ -524,6 +650,17 @@ class RiskManager:
             # 2026-10 修复：比例下单估算乘杠杆——否则杠杆下单时 pos-cap/最低金额
             # 均按未放大金额判定，仓位上限最多可被突破 lev×
             order_value = cash * float(signal.size_pct or 0.5) * self.leverage
+        if closing:
+            # 2026-10 修复（S4）：**平仓腿的估算值必须按持仓夹住**。
+            # 撮合端的平仓/回补量被 |position| 封顶（`_resolve_qty`/`_resolve_live_qty`
+            # 已与回测 `_matching` 对齐），但这里的比例估算用的是 cash×size_pct×lev ——
+            # 空头回补时现金里含着开空收到的 proceeds，估算值可达实际回补额的 2 倍以上，
+            # 于是第 7 步的仓位上限把一次**正常止损回补**误拦（实测 position=-0.2、
+            # size_pct=1.0 → 估 order_value=19995 vs 实补 0.2×52000=10400，
+            # −10400+19995 > 8635.5 ⇒ 判"超过最大仓位比例"，持仓留在 −0.2 继续亏）。
+            # 夹住后：−10400+10400=0 ≤ 上限 ⇒ 放行；显式超量平仓（qty 超出持仓）
+            # 仍按真实 qty 走上面的分支，不受此豁免影响。
+            order_value = min(order_value, abs(position_value))
 
         loss_reason = await self._loss_cooldown_guard(closing, rules)
         if loss_reason:
@@ -568,6 +705,13 @@ class RiskManager:
         if (signal.side == "sell" and position_value <= 0
                 and abs(position_value) + order_value > (cash + position_value) * rules["max_position_pct"]):
             return False, "超过最大仓位比例（开空）"
+
+        # 8) 合约闸门（保证金占用上限 + 强平距离下限）：现货模式短路，行为不变
+        contract_reason = self._contract_guards(signal, price, cash, position_value,
+                                               order_value, closing)
+        if contract_reason:
+            log.warning("[risk] 合约闸门拦截 %s: %s", signal.side, contract_reason)
+            return False, contract_reason
 
         drop24_reason = await self._check_24h_drop_guard(closing, rules)
         if drop24_reason:
@@ -644,7 +788,12 @@ class RiskManager:
         # 刚启动的新实例会把"2 分钟跌 25%"误判为 24 小时跌幅触发冷却
         # 时间跨度取自 _price_history 元组首尾 ts（_price_history 保留 48h）——
         # 曾对 float 元素做 prices_24h[-1][0] 下标 → TypeError 风控静默失效
-        span_ok = len(prices_24h) >= 10 and (self._price_history[-1][0] - self._price_history[0][0]) >= 2 * 3600
+        # 2026-10 修复（跨度口径）：必须取 **24h 窗口自身**的首尾 ts，不能取全历史
+        # 首尾（_price_history[0]~[-1] 覆盖 48h）——断流 23h 后恢复时窗口内只有 1-2h
+        # 数据，而全历史跨度仍 ≥2h ⇒ 短窗口暴跌被误判成"24h 跌幅"触发冷却
+        # （与 5min 闪崩检测的"窗口内定位"口径对齐）。
+        span_ok = (len(prices_24h) >= 10
+                   and (self._price_history[-1][0] - self._price_history[idx24][0]) >= 2 * 3600)
         if span_ok and not closing:
             drop_24h = (prices_24h[0] - prices_24h[-1]) / prices_24h[0]
             threshold_24h = rules.get("flash_crash_24h_drop_pct", 0.25)
