@@ -115,7 +115,12 @@ def check() -> list[str]:
     ci = CI.read_text(encoding="utf-8")
     ci_compile = _capture(ci, "python -m compileall -q")
     ci_ruff = _capture(ci, "python -m ruff check")
-    redev_compile = extract_dirs(REDEV.read_text(encoding="utf-8"))
+    redev_src = REDEV.read_text(encoding="utf-8")
+    # R4（子代理扫描→复证）：契约声明「§4 编译链覆盖 CORE_DIRS+run.py」，此前扫描整篇文档 ⇒
+    # 只要文档别处（模块地图/各章）提到目录名，§4 编译链烂掉也不报（A5 净/net 整包漏掉的同类风险）。
+    # 现只取「## 4.」起始片段；找不到标记时回退整篇（并让下方 diff 暴露契约断裂）。
+    _sec4 = redev_src[redev_src.find("## 4."):] if "## 4." in redev_src else redev_src
+    redev_compile = extract_dirs(_sec4)
     va_ruff, va_compile = _verify_all_dirs()
 
     req_compile = CORE_DIRS | {"tests", "run.py"}

@@ -38,9 +38,9 @@ if str(ROOT / "scripts") not in sys.path:
 
 SCRIPT_RE = re.compile(r"<script(?P<attrs>[^>]*)>(?P<body>.*?)</script>", re.S | re.I)
 STYLE_RE = re.compile(r"<style[^>]*>(?P<body>.*?)</style>", re.S | re.I)
-STATIC_HREF_RE = re.compile(r'\b(?:href|use)\s*=\s*"#(?P<id>[A-Za-z0-9_:-]+)"')
-# 排除 Vue 动态绑定（:href / :use）
-DYNAMIC_ATTR_RE = re.compile(r':(href|use)\s*=')
+# R4（子代理扫描→复证）：动态绑定（:href=/:use=）用 (?<!:) 负断言排除——
+# 此前声明的 DYNAMIC_ATTR_RE 从未被消费（死代码），STATIC_HREF_RE 会把动态绑定误报为温标。
+STATIC_HREF_RE = re.compile(r'\b(?<!:)(?:href|use)\s*=\s*"#(?P<id>[A-Za-z0-9_:-]+)"')
 
 
 def check_css_blocks(text: str) -> list[str]:
@@ -107,7 +107,7 @@ def build_manifest() -> dict:
     # sha256 与 size_bytes 必须同基底：原实现 sha256 用 read_text 归一化文本、
     # size_bytes 用 stat() 原始字节，两者在 CRLF 工作区互不相符（清单不能作凭据）。
     norm = normalized_bytes()
-    js_errors = _check_js(text)
+    js_errors = _check_js()
     css_errors = check_css_blocks(text)
     ref_warnings = check_static_refs(text)
     scripts = sum(1 for _ in SCRIPT_RE.finditer(text))
@@ -152,7 +152,10 @@ def manifest_drift(manifest: dict) -> Optional[str]:
             f"size={manifest['size_bytes']}（重新生成: python scripts/build_frontend.py）")
 
 
-def _check_js(text: str) -> list[str]:
+def _check_js() -> list[str]:
+    # R4（子代理扫描→复证）：原 `text` 参数从未被使用、函数自行重读盘 ⇒
+    # 与调用方传入内容之间存在 TOCTOU 漂移窗（index.html 是 670KB 且被并行会话编辑）。
+    # 统一为只读一次：删掉无效参数，调用方不再传。
     from check_js import check_file
     return check_file(INDEX)
 

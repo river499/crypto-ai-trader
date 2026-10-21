@@ -30,11 +30,21 @@ B8_SKIP_PREFIX = (".venv/", "data/", ".optim/", "vendor/", "dsh-memory-setup/",
                   ".dsh-memory-setup/", "node_modules/", "tests/")
 # B8 显式豁免：这里是 parse_symbol 的家（唯一允许拆 symbol 的地方），
 # 以及非交易所 symbol 的 URL/host 解析（按文件+行豁免，理由必须属实）。
-B8_EXEMPT_FILES = {"exchange/symbols.py"}  # 解析器本体：docstring 提及历史写法 + market.split 实现
+# scripts/check_redlines.py 一并豁免：检测器本体必须把违规**模式**写成数据
+# （B8_EXEMPT_SNIPPETS 里就有这一行），否则门禁会把自己的豁免表判成违规。
+B8_EXEMPT_FILES = {"exchange/symbols.py", "scripts/check_redlines.py"}
 # (文件, 行号, 理由)
 B8_EXEMPT_LINES: list[tuple[str, int, str]] = [
-    ("net/proxy_nodes.py", 178, "URL host:port 解析（非交易所 symbol，不属于 B8 域）"),
+    ("net/proxy_nodes.py", 181, "URL host:port 解析（非交易所 symbol，不属于 B8 域）"),
 ]
+# 内容锚（与行号锚并列生效）：行号会随上方插入代码漂移——本豁免原本钉 178，某次改动
+# 在它上面插了 3 行就变成 181，门禁随即把一处**合法豁免**判成违规、`test_check_redlines.
+# test_repo_state_is_clean` 直接转红（2026-10 实测）。改成按**规范化源码**命中即放行，
+# 行号只保留供人工定位，这类漂移不再能把门禁打红。
+# 键 = 文件；值 = 该文件内允许的规范化源码行（strip + 连续空白折叠为单空格）。
+B8_EXEMPT_SNIPPETS: dict[str, tuple[str, ...]] = {
+    "net/proxy_nodes.py": ('hostpart = hostpart.split("/")[0]',),
+}
 
 
 # B8 违规模式：对 symbol 调用 split 并传分隔符字符串（含取索引的写法同样违规）
@@ -61,6 +71,9 @@ def check_b8() -> list[str]:
             continue
         for lineno, src in enumerate(text.splitlines(), 1):
             if (line, lineno) in exempt_lines:
+                continue
+            # 内容锚：与行号无关，避免上方插行把合法豁免判成违规
+            if " ".join(src.split()) in B8_EXEMPT_SNIPPETS.get(line, ()):
                 continue
             if B8_PAT.search(src):
                 issues.append(f"{line}:{lineno}: {src.strip()}")
