@@ -20,8 +20,11 @@ log = logging.getLogger(__name__)
 
 _BASE = "https://data.binance.vision/data/spot/monthly/klines"
 
-# 允许的K线周期（与币安月度文件目录一致）
-ALLOWED_TF = {"1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d", "1w"}
+# 允许的K线周期（与币安月度文件目录一致）。
+# R4（子代理扫描→复证）：此前与 data_loader._BINANCE_TF（含 3d/1M）两套白名单漂移，
+# 同一周期走 REST 可拉、走月度 zip 却报"不支持的周期"。3d/1M 币安按月文件归档，
+# 与其它周期同规则（文件名 XX-3d.zip / XX-1M.zip）。
+ALLOWED_TF = {"1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d", "3d", "1w", "1M"}
 
 
 def _norm_symbol(symbol: str) -> str:

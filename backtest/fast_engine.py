@@ -19,7 +19,7 @@ from indicators.technical import SR_MIN_TOUCHES, SR_WINDOW, support_resistance_s
 from indicators.vectorized import precompute_indicator_series
 from strategies.base import strategy_ma_periods
 
-from ._matching import forced_liquidation, needs_sr, run_matching_loop
+from ._matching import forced_liquidation, needs_sr, run_matching_loop, stamp_contract_metrics
 from .engine import research_scope
 from .metrics import finalize_metrics
 
@@ -100,7 +100,10 @@ def run_backtest_fast(df: pd.DataFrame, cfg, on_progress: ProgressCB = None,
     # GAP-04：与事件引擎同口径的乐观执行提示（限价全成交/无限流动性/无资金费率）
     if (getattr(cfg, "limit_order_model", "none") == "none"
             and not getattr(cfg, "participation_rate", 0.0)
-            and not getattr(cfg, "funding_rate", 0.0)):
+            and not getattr(cfg, "funding_rate", 0.0)
+            and not getattr(cfg, "funding_series", None)):
+        # R4（子代理扫描→复证）：事件引擎的同口径告警含 funding_series 检查，
+        # 向量引擎此前漏了 ⇒ 提供真实资金费序列时两引擎告警行为不一致（仅文案层面）。
         log.warning(
             "[backtest] 当前为乐观执行口径（limit_order_model=none / participation_rate=0 / "
             "funding_rate=0）——回测收益可能高于实盘；实盘就绪请参考 "
@@ -198,6 +201,8 @@ def run_backtest_fast(df: pd.DataFrame, cfg, on_progress: ProgressCB = None,
                                traded_notional=stats["traded_notional"],
                                total_fees=stats["total_fees"],
                                bootstrap=bootstrap)
+    # 2026-10 合约统计（强平/拒单/保证金占用/资金费）：与事件引擎同口径的纯增量键
+    stamp_contract_metrics(metrics, result)
     return {"metrics": metrics, "equity_curve": equity_curve,
             "trades": trades, "symbol": cfg.symbol, "timeframe": cfg.timeframe,
             "strategy": cfg.strategy_name, "params": strategy.params,

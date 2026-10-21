@@ -111,8 +111,12 @@ def run_cost_scan(df: pd.DataFrame, cfg: CostScanConfig,
             if fm == 1.0 and sm == 1.0:
                 base_metrics = m
 
-    # 敏感性：基准 vs 最极端组合（fee 5x + slip 5x）
-    worst = next((r for r in rows if r["fee_mult"] >= 5 and r["slip_mult"] >= 5), None)
+    # 敏感性：基准 vs **最极端**组合（费用×滑点乘积最大）。
+    # R4-F（子代理扫描 → 主代理复证）：此前写死 `fee_mult>=5 and slip_mult>=5` ——
+    # API 允许任意正倍数：不含恰 5 的档位时 worst_ret 缺失（gap01 把它当 0.0 误判 FAIL），
+    # 含 5 但存在 >5 的档时又取到非最大组合（'worst' 名不副实）。
+    worst = max(rows, key=lambda r: (r.get("fee_mult") or 0) * (r.get("slip_mult") or 0)) \
+        if rows else None
     sensitivity = {}
     if base_metrics:
         base_ret = float(base_metrics.get("total_return", 0.0) or 0.0)

@@ -13,6 +13,13 @@ from typing import Any, Callable, Optional
 import numpy as np
 import pandas as pd
 
+from core.contract import (
+    funding_payment,
+    initial_margin,
+    is_liquidated,
+    liquidation_price,
+    MarginSpec,
+)
 from indicators.vectorized import snapshot_at
 from strategies.base import Signal, Strategy
 
@@ -20,6 +27,14 @@ log = logging.getLogger(__name__)
 
 # 限价单挂单最多尝试的K线数（超时取消）
 _LIMIT_MAX_TRIES = 3
+
+# 保证金校验的相对容差：全仓 all-in 时"初始保证金 == 可用权益"是合法边界，
+# 但 qty=equity×lev/price 再乘回 price 会有末位浮点误差（10000 vs 10000.000000000002），
+# 不加容差会把合法的满仓单误判为保证金不足。
+_MARGIN_EPS = 1e-9
+
+#: 合约统计键（写进回测 metrics；现货语义下全为 0，属于纯增量）
+CONTRACT_METRIC_KEYS = ("liquidations", "rejected_margin", "margin_used_peak", "funding_paid")
 
 
 def _order_fee_rate(cfg, sig: Signal) -> float:
@@ -43,6 +58,80 @@ def _safe_slip(cfg) -> float:
     """P0-BUGFIX：内核层非负滑点夹取——负滑点会让买入成交价低于市价（凭空生钱），
     卖出成交价高于市价。API 层已用 ge=0 拦截，此处为纵深防御。"""
     return max(float(getattr(cfg, "slippage", 0.0) or 0.0), 0.0)
+
+
+def _margin_spec(cfg) -> MarginSpec:
+    """从回测配置解析合约口径（**唯一入口**，字段缺失/非法时退化为现货语义）。
+
+    只做字段搬运与兜底，不在内核里复制任何保证金/强平公式——那些全在
+    core/contract.py（跨模块单一真源）。
+    """
+    return MarginSpec(
+        leverage=float(getattr(cfg, "leverage", 1.0) or 1.0),
+        margin_mode=str(getattr(cfg, "margin_mode", "cross") or "cross"),
+        maint_margin_rate=float(getattr(cfg, "maint_margin_rate", 0.005) or 0.005),
+    )
+
+
+def _contract_enabled(cfg, spec: MarginSpec) -> bool:
+    """是否启用合约口径（保证金/强平）。
+
+    现货语义（leverage==1 且 contract_short==False）必须**完全关闭**，这是向后
+    兼容硬要求：任何额外校验都可能改变既有回测结果（逐位一致）。
+    """
+    return bool(spec.is_contract or getattr(cfg, "contract_short", False))
+
+
+def _reject_margin(counters: Optional[dict]) -> None:
+    if counters is not None:
+        counters["rejected_margin"] = int(counters.get("rejected_margin", 0)) + 1
+
+
+def _margin_allows(cfg, spec: MarginSpec, counters: Optional[dict], *,
+                   cash: float, position: float, fill_price: float,
+                   add_qty: float) -> bool:
+    """开仓/加仓的保证金校验：初始保证金 ≤ 可用权益，且可用权益必须为正。
+
+    仅用于**放大敞口**的方向（买开多 / 卖开空）；平仓侧永不受限（否则亏损仓位
+    会被锁死无法止损）。保证金额度来自 core.contract.initial_margin，
+    可用权益 = cash + position×fill_price（成交时点的账户权益）。
+    """
+    if not _contract_enabled(cfg, spec):
+        return True
+    equity = float(cash) + float(position) * float(fill_price)
+    if equity <= 0:
+        # 负/零可用权益一律禁止开仓（禁止"借钱补仓"把账户做成负权益）
+        _reject_margin(counters)
+        return False
+    notional = abs(float(position) + float(add_qty)) * float(fill_price)
+    required = initial_margin(notional, spec)
+    if required > equity * (1.0 + _MARGIN_EPS):
+        _reject_margin(counters)
+        return False
+    return True
+
+
+def _avg_entry(lots: list[tuple[float, float, int]]) -> Optional[float]:
+    """FIFO lots 的加权平均建仓价；无仓位返回 None。"""
+    total_qty = sum(float(q) for q, _p, _i in lots)
+    if total_qty <= 0:
+        return None
+    return sum(float(q) * float(p) for q, p, _i in lots) / total_qty
+
+
+def stamp_contract_metrics(metrics: dict, result: dict) -> dict:
+    """把共享撮合内核的合约统计写进 metrics（事件引擎/向量引擎共用，口径一致）。
+
+    这些键是**纯增量**：现货语义（leverage==1 且 contract_short==False）下恒为 0，
+    既有键名/数值一律不变（向后兼容硬要求）。
+    """
+    for k in CONTRACT_METRIC_KEYS:
+        v = result.get(k, 0.0)
+        if k in ("liquidations", "rejected_margin"):
+            metrics[k] = int(v or 0)
+        else:
+            metrics[k] = round(float(v or 0.0), 6)
+    return metrics
 
 
 def _limit_fill_ratio(cfg, sig: Signal, low: float, high: float) -> tuple[float, float]:
@@ -77,7 +166,8 @@ def _execute_fill(cfg, sig: Signal, fill_price: float, symbol: str,
                   record_buy_trade: bool, bar_volume: float = 0.0,
                   entry_i: int = -1, exit_i: int = -1,
                   stats: Optional[dict] = None,
-                  ref_price: Optional[float] = None) -> tuple[bool, float, float, Optional[dict]]:
+                  ref_price: Optional[float] = None,
+                  counters: Optional[dict] = None) -> tuple[bool, float, float, Optional[dict]]:
     """执行一笔成交（买入/卖出）。返回 (filled, cash, position, trade_for_progress)。
 
     - filled: 是否实际成交（供 on_fill 回调与进度展示）
@@ -90,6 +180,8 @@ def _execute_fill(cfg, sig: Signal, fill_price: float, symbol: str,
     - stats: 可选统计累加器（P1-6）：stats["traded_notional"] 累计成交额、
       stats["total_fees"] 累计手续费。与 record_buy_trade 无关，保证 engine
       （不记录买单）也能统计换手与成本。
+    - counters: 可选合约统计累加器（2026-10）：开仓/加仓保证金不足时累加
+      counters["rejected_margin"] 并拒绝该笔（现货语义下永不触发）。
     """
     filled = False
     trade_for_progress: Optional[dict] = None
@@ -130,12 +222,15 @@ def _execute_fill(cfg, sig: Signal, fill_price: float, symbol: str,
             trade_for_progress = {
                 "ts": ts, "symbol": symbol, "side": "buy", "price": round(fill_price, 6),
                 "qty": round(qty, 8), "fee": round(fee, 6), "pnl": round(pnl, 6),
+                "close_short": True,  # R4-D：显式标记平空，否则指标层无法把它与普通买单区分
                 "reason": sig.reason, "entry_i": first_entry_i if first_entry_i >= 0 else max(entry_i, 0),
                 "exit_i": max(exit_i, 0),
                 "slippage": round((fill_price - ref_price) / ref_price, 6) if ref_price else None,
             }
             trades.append(trade_for_progress)
-        elif cash > 0:
+        elif cash > 0 or (float(getattr(cfg, "leverage", 1.0) or 1.0) > 1.0 and sig.qty):
+            # R4-G：杠杆模式（lev>1）且显式 qty 时允许现金负债加仓（借入买入，见下方注释）；
+            # 无显式 qty 时 qty 由现金×杠杆算出，现金<=0 自然为负 ⇒ 下方 `if qty > 0` 兜底不成交。
             if sig.qty:
                 qty = sig.qty
             else:
@@ -153,7 +248,13 @@ def _execute_fill(cfg, sig: Signal, fill_price: float, symbol: str,
                 qty = min(qty, cash / (fill_price * (1 + fee_rate)))
             # 杠杆（lev>1）：跳过现金上限＝允许现金负债（借入买入，研究口径）。
             # equity=cash+position×price 恒等于 初始现金+P&L，最终权益仍正确；
-            # 保证金追缴/爆仓建模属实盘核算，见 engine/ 合约改造。
+            # 保证金追缴/爆仓建模见下方强平段（2026-10 已接入 core/contract.py）。
+            # 2026-10 合约保证金：买开/加多属于放大敞口，必须先校验初始保证金；
+            # 不足则整笔拒绝（现金/仓位/lots 均不变），计入 rejected_margin。
+            if qty > 0 and not _margin_allows(
+                    cfg, _margin_spec(cfg), counters, cash=cash, position=position,
+                    fill_price=fill_price, add_qty=qty):
+                return False, cash, position, None
             if qty > 0:
                 cost = qty * fill_price
                 fee = cost * fee_rate
@@ -206,6 +307,12 @@ def _execute_fill(cfg, sig: Signal, fill_price: float, symbol: str,
             participation = getattr(cfg, "participation_rate", 0.0) or 0.0
             if participation > 0 and bar_volume > 0:
                 qty = min(qty, bar_volume * participation)
+            # 2026-10 合约保证金：卖开空同样要先校验初始保证金（现货语义下跳过，
+            # 保持旧行为逐位不变）；不足则整笔拒绝并计入 rejected_margin。
+            if qty > 0 and not _margin_allows(
+                    cfg, _margin_spec(cfg), counters, cash=cash, position=position,
+                    fill_price=fill_price, add_qty=-qty):
+                return False, cash, position, None
             proceeds = qty * fill_price
             fee = proceeds * fee_rate
             cash += proceeds - fee  # 卖出收现金（保证金）
@@ -312,6 +419,14 @@ def run_matching_loop(
             _fund_arr = None
     # P1-6 换手/成本统计（_execute_fill 内部无条件累计，与 record_buy_trade 无关）
     stats: dict = {"traded_notional": 0.0, "total_fees": 0.0}
+    # 2026-10 合约口径：保证金/强平/资金费全部走 core/contract.py（单一真源）。
+    # 现货语义（leverage==1 且 contract_short==False）下 _contract_enabled 为假，
+    # 所有新增分支都不执行 ⇒ 输出与改造前逐位一致。
+    spec = _margin_spec(cfg)
+    counters: dict = {"liquidations": 0, "rejected_margin": 0,
+                      "margin_used_peak": 0.0, "funding_paid": 0.0}
+    _contract = _contract_enabled(cfg, spec)
+    _liquidate_on_break = bool(getattr(cfg, "liquidate_on_break", True))
 
     def _emit_intrabar_exit(ctx: dict, trigger_price: float, reason: str,
                             bar_volume: float) -> Optional[dict]:
@@ -323,7 +438,8 @@ def run_matching_loop(
             cfg, sig, fill_price, symbol, data.index[i].isoformat(),
             cash, position, lots, trades, strategy,
             record_buy_trade=record_buy_trades, bar_volume=bar_volume,
-            entry_i=i, exit_i=i, stats=stats, ref_price=trigger_price)
+            entry_i=i, exit_i=i, stats=stats, ref_price=trigger_price,
+            counters=counters)
         if filled:
             strategy.on_fill(symbol, "sell", fill_price)
             return trade
@@ -387,18 +503,35 @@ def run_matching_loop(
                     cfg, sig, fill_price, symbol, data.index[i].isoformat(),
                     cash, position, lots, trades, strategy,
                     record_buy_trade=record_buy_trades, bar_volume=bar_volume,
-                    entry_i=i, exit_i=i, stats=stats, ref_price=ref_price)
+                    entry_i=i, exit_i=i, stats=stats, ref_price=ref_price,
+                    counters=counters)
                 # 只有实际成交才回调，避免"假成交"污染策略状态
                 if filled:
                     strategy.on_fill(symbol, sig.side, fill_price)
 
         # 1.5) P0-1 intrabar 止损/止盈触价：持仓中且策略声明保护位时，
         #      用当前K线 high/low 判断是否盘中触及（收盘价判断会漏掉盘中触发）。
-        if intrabar_stops and position > 0 and not pending_signal:
+        # 2026-10 A1 前视修复：保护位必须只由**第 i 根开盘前已知**的信息决定。
+        # 此前这里传的是当根 price_close=closes[i] 与 snapshot_at(series, i)——两者都要等
+        # 第 i 根**收盘**才存在——却拿去和同为第 i 根、但盘中早已发生的 lows[i]/highs[i]
+        # 比较并以该价位成交 ⇒「盘中触价」的成交与否/成交价含当根收盘信息。实证：
+        # 同一根 open=100/high=110/low=99.45 下只改 close（101 → 109.5），
+        # 前者盘中成交 @99.50495、后者完全不触发；price_action 的
+        # sr_dist=(price-support)/price 直接吃当根收盘。
+        # 改为传第 i-1 根的收盘/极值/指标快照（第 i 根开盘前即已知）。
+        # 触发判据仍用当根 lows[i]/highs[i]（盘中路径本身是因果的），
+        # 成交价仍由触价位决定（_emit_intrabar_exit 不使用 ctx 的价格）。
+        _pending_sell = pending_signal is not None and getattr(
+            pending_signal, "side", "") == "sell"
+        if intrabar_stops and position > 0 and not _pending_sell and i > 0:
+            # R4-G：挂单在途**不再整体禁用**保护性止损 —— 只有"平仓侧"挂单（sell）才跳过，
+            # 加仓买单挂单不应当让现有持仓的保护位在崩盘K线上失效（此前 not pending_signal
+            # 一刀切：任何挂单（含与持仓无关的买单）都让止损止盈停摆至多 _LIMIT_MAX_TRIES 根）。
             ctx_now = {
-                "symbol": symbol, "price": price_close, "position": position,
-                "cash": cash, "indicators": ind, "timeframe": cfg.timeframe,
-                "high": float(highs[i]), "low": float(lows[i]),
+                "symbol": symbol, "price": float(closes[i - 1]), "position": position,
+                "cash": cash, "indicators": snapshot_at(series, i - 1),
+                "timeframe": cfg.timeframe,
+                "high": float(highs[i - 1]), "low": float(lows[i - 1]),
             }
             try:
                 levels = strategy.protective_levels(ctx_now)
@@ -412,6 +545,43 @@ def run_matching_loop(
                     trade_for_progress = _emit_intrabar_exit(ctx_now, float(stop), "盘中触价止损", bar_volume)
                 elif take_profit is not None and float(highs[i]) >= float(take_profit):
                     trade_for_progress = _emit_intrabar_exit(ctx_now, float(take_profit), "盘中触价止盈", bar_volume)
+
+        # 1.6) 2026-10 合约强平（成交后、按当根 high/low 判定）。
+        # 口径：强平价唯一由 core/contract.liquidation_price 计算——注意该函数的
+        # 公式是 `cash + qty*(p-entry) = |qty|*p*mmr`，其 `cash` 参数是**建仓时点
+        # 的账户权益**（`cash + position*entry`），不是本内核的现金余额（后者已扣除
+        # 建仓成本）。传错口径会让全仓强平价落到开仓价上方（开仓即爆仓），
+        # 这里统一换算后再传，禁止在本地另写一套公式。
+        # 逐仓/全仓、方向（多 low<=liq / 空 high>=liq）判定也走 contract.is_liquidated。
+        if _contract and _liquidate_on_break and position != 0 and lots:
+            _entry = _avg_entry(lots)
+            if _entry:
+                _equity_at_entry = cash + position * _entry
+                _liq = liquidation_price(_entry, position, _equity_at_entry, spec)
+                _touch = float(lows[i]) if position > 0 else float(highs[i])
+                if _liq is not None and is_liquidated(_touch, position, _liq):
+                    _side = "sell" if position > 0 else "buy"
+                    _liq_sig = Signal(symbol, _side, qty=abs(position),
+                                      strategy=strategy.name, reason="liquidation")
+                    _liq_filled, cash, position, _liq_trade = _execute_fill(
+                        cfg, _liq_sig, float(_liq), symbol, data.index[i].isoformat(),
+                        cash, position, lots, trades, strategy,
+                        record_buy_trade=record_buy_trades, bar_volume=bar_volume,
+                        entry_i=i, exit_i=i, stats=stats, ref_price=float(_liq),
+                        counters=counters)
+                    if _liq_filled:
+                        counters["liquidations"] = int(counters["liquidations"]) + 1
+                        trade_for_progress = _liq_trade
+                        strategy.on_fill(symbol, _side, float(_liq))
+
+        # 1.7) 保证金占用峰值（仅合约口径；现货语义恒为 0，不引入行为差异）。
+        # 用初始保证金口径（notional/leverage）按持仓均价计——与开仓校验同源。
+        if _contract and position != 0 and lots:
+            _entry_px = _avg_entry(lots)
+            if _entry_px:
+                _margin_used = initial_margin(abs(position) * _entry_px, spec)
+                if _margin_used > counters["margin_used_peak"]:
+                    counters["margin_used_peak"] = _margin_used
 
         # 2) 当前K线收盘后计算新信号（指标已由 snapshot_at 取预计算快照，O(1)）
         ctx = {
@@ -429,14 +599,22 @@ def run_matching_loop(
         # 15m 即约 32× 超收；② 空头对称计费（OKX 正资金费=多头付、空头收），
         # 此前 `position > 0` 只对多头收费、空头完全豁免。方向按持仓符号。
         _rate_now = float(_fund_arr[i]) if _fund_arr is not None else funding_rate
+        # R4-E（子代理扫描 → 主代理复证）：持仓清空时空窗 ⇒ 计时器复位，
+        # 否则重开仓首根 K 线会按旧（清仓前）时间戳一次性补收整个空窗期资金费。
+        if position == 0:
+            _last_fund_ts = None
         if (funding_rate or _fund_arr is not None) and position != 0:
             _bar_ts = data.index[i]
             if _last_fund_ts is None:
                 _last_fund_ts = _bar_ts
             elif (_bar_ts - _last_fund_ts).total_seconds() >= 28800.0:
                 _rate_used = float(_fund_arr[i]) if _fund_arr is not None else funding_rate
-                fund = abs(position) * price_close * _rate_used
-                cash -= fund if position > 0 else -fund
+                # 2026-10 合约化：资金费方向+金额的唯一真源是 core/contract.funding_payment
+                # （正=支付→多头付、空头收；负费率反向）。返回值语义就是"正=从账户付出"，
+                # 因此 cash 直接减去即可；本地不再保留第二套正负号规则。
+                fund = funding_payment(abs(position) * price_close, _rate_used, position)
+                cash -= fund
+                counters["funding_paid"] += fund  # 正=累计付出，负=累计收取
                 if position > 0 and fund > 0:
                     stats["total_fees"] += fund  # 空头收进/负费率不计费用
                 _last_fund_ts = _bar_ts
@@ -458,6 +636,11 @@ def run_matching_loop(
         "trades": trades,
         "traded_notional": round(stats["traded_notional"], 6),
         "total_fees": round(stats["total_fees"], 6),
+        # 2026-10 合约统计（现货语义下恒为 0；由 stamp_contract_metrics 写进 metrics）
+        "liquidations": int(counters["liquidations"]),
+        "rejected_margin": int(counters["rejected_margin"]),
+        "margin_used_peak": round(float(counters["margin_used_peak"]), 6),
+        "funding_paid": round(float(counters["funding_paid"]), 6),
     }
 
 
@@ -488,8 +671,31 @@ def forced_liquidation(*, data: pd.DataFrame, cfg, closes: np.ndarray,
             "entry_i": first_entry_i if first_entry_i >= 0 else len(closes) - 1,
             "exit_i": len(closes) - 1,
         })
-        if equity_curve:
-            equity_curve[-1] = round(cash, 4)
+    elif position < 0 and lots:
+        # R4-G（子代理扫描 → 主代理复证）：空头期末强制平仓缺失——
+        # 此前只平多头：contract_short 期末仍持空者不产生平仓成交、期末权益
+        # 也不扣回补成本/滑点，与多头不对称（做空策略研究口径偏乐观）。
+        fill_price = float(closes[-1]) * (1 + _safe_slip(cfg))
+        qty = -position
+        cost = qty * fill_price
+        fee = cost * _order_fee_rate(cfg, Signal("", "buy"))
+        proceeds = sum(lq * lp for lq, lp, _li in lots)
+        first_entry_i = min((li for _lq, _lp, li in lots), default=-1)
+        pnl = proceeds - cost - fee
+        cash -= cost + fee
+        if stats is not None:
+            stats["traded_notional"] += cost
+            stats["total_fees"] += fee
+        trades.append({
+            "ts": data.index[-1].isoformat(), "symbol": cfg.symbol, "side": "buy",
+            "price": round(fill_price, 6), "qty": round(qty, 8),
+            "fee": round(fee, 6), "pnl": round(pnl, 6),
+            "close_short": True, "reason": "期末强制平仓（空头）",
+            "entry_i": first_entry_i if first_entry_i >= 0 else len(closes) - 1,
+            "exit_i": len(closes) - 1,
+        })
+    if equity_curve:
+        equity_curve[-1] = round(cash, 4)
     return cash
 
 
@@ -500,8 +706,22 @@ def needs_sr(name: str, strategy) -> bool:
     AI 设计策略的 executor 可能是 price_action，但策略名是动态名。
     元控制器还要看它托管的子策略池：price_action 缺 sr/pa 时突破/回调判据
     恒不成立，作为子策略会静默产出零信号。
+
+    R3 修复（P0）：`getattr(strategy, "executor", name)` 的 fallback 曾长期是**唯一**
+    生效路径（全仓库没人给实例赋 executor）⇒ 动态名的 price_action 策略被判 False
+    ⇒ 撮合循环不注入 sr/pa ⇒ 回测恒 0 成交，而实盘经 ws_market 快照恒带 sr/pa、
+    照样下单（回测与实盘口径分叉）。
+    现在 `strategies.get_strategy` 会挂 `executor`；这里再兜一层——实例没带该属性时
+    **按名字回查注册表**，避免任何一个工厂漏设就让路由静默失效。
     """
-    executor = getattr(strategy, "executor", name)
+    executor = getattr(strategy, "executor", None)
+    if not executor:
+        try:
+            from strategies import get_dynamic
+            spec = get_dynamic(name) or {}
+        except Exception:  # noqa: BLE001  兜底查询失败不该影响回测主流程
+            spec = {}
+        executor = spec.get("executor") or name
     if executor == "price_action":
         return True
     return "price_action" in (getattr(strategy, "managed_executors", None) or [])

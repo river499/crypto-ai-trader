@@ -28,7 +28,9 @@ def run_param_grid(df, cfg, grid: Optional[dict[str, list]] = None) -> list[dict
         cfg2 = copy.copy(cfg)
         cfg2.strategy_params = {**(cfg.strategy_params or {}), **params}
         try:
-            r = run_backtest_fast(df, cfg2)
+            # R4（子代理扫描→复证）：网格只消费基础指标，跳过 1000 次 block bootstrap
+            # 重采样（fast_engine 文档同口径），数百组合时省可观时间。
+            r = run_backtest_fast(df, cfg2, bootstrap=False)
             metrics = (r or {}).get("metrics", {})
         except Exception as e:  # noqa: BLE001
             log.warning("[grid] 参数组合 %s 回测失败: %s", params, e)

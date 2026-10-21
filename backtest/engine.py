@@ -16,7 +16,7 @@ from indicators.technical import SR_MIN_TOUCHES, SR_WINDOW, price_action_feature
 from indicators.vectorized import precompute_indicator_series
 from strategies.base import strategy_ma_periods
 
-from ._matching import forced_liquidation, needs_sr, run_matching_loop
+from ._matching import forced_liquidation, needs_sr, run_matching_loop, stamp_contract_metrics
 from .metrics import finalize_metrics
 
 log = logging.getLogger(__name__)
@@ -67,14 +67,22 @@ class BacktestConfig:
     # P1-9 数据清洗模式："mark"=标记不清洗（默认，保留真实行情）| "replace"=旧行为
     cleaning_mode: str = "mark"
     # 2026-10 合约/杠杆支持：leverage=1（默认，现货）；>1 时买入名义仓位
-    # 按 cash×size_pct×leverage 计算（研究口径：等比例放大净收益占比，不建模
-    # 保证金追缴/爆仓——实盘合约需在交易内核单独实现，见 engine/ 合约改造）。
+    # 按 cash×size_pct×leverage 计算（研究口径）。保证金校验/强平/资金费已在
+    # 共享撮合内核按 core/contract.py 实现（2026-10 合约化，见下方 margin_mode 等字段）。
     leverage: float = 1.0
     # 2026-10 合约做空：True 时 position==0 的 sell 信号开空（负仓位）、
     # position<0 的 buy 信号平空（FIFO 反向摊销）。默认 False 保持现货语义
     # （sell=平多、position 恒 ≥0）。equity=cash+position×price 对负仓位天然
     # 正确（价格涨空头亏，自动扣 equity）。
     contract_short: bool = False
+    # ---- 2026-10 合约口径（保证金/强平）：公式的唯一真源是 core/contract.py ----
+    # 保证金模式："cross"（全仓，用账户权益解强平价）| "isolated"（逐仓，只看该仓）
+    margin_mode: str = "cross"
+    # 维持保证金率（OKX USDT 本位永续低杠杆档 0.5%）
+    maint_margin_rate: float = 0.005
+    # 强平建模开关：True（默认）=high/low 触及强平价即强制平仓；
+    # False=关闭，用于"有无强平"的对照实验（研究口径，不影响现货语义）
+    liquidate_on_break: bool = True
 
 
 @research_scope
@@ -158,6 +166,8 @@ def run_backtest(df: pd.DataFrame, cfg: BacktestConfig,
                                traded_notional=stats["traded_notional"],
                                total_fees=stats["total_fees"],
                                bootstrap=bootstrap)
+    # 2026-10 合约统计（强平/拒单/保证金占用/资金费）：现货语义下全为 0 的纯增量键
+    stamp_contract_metrics(metrics, result)
     return {"metrics": metrics, "equity_curve": equity_curve,
             "trades": trades, "symbol": cfg.symbol, "timeframe": cfg.timeframe,
             "strategy": cfg.strategy_name, "params": strategy.params,

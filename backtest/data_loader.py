@@ -36,6 +36,27 @@ def timeframe_seconds(timeframe: str) -> int:
     return _TF_SECONDS.get(timeframe, 3600)
 
 
+# 标准周期阶梯（升序）——AI 分析"大一级周期"按此取档
+_TF_LADDER = ("1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h",
+              "12h", "1d", "3d", "1w", "1M")
+
+
+def higher_timeframe(timeframe: str) -> str:
+    """返回 AI 行情分析用的**大一级周期**（2026-10-18 用户口径：用 30m / 1h 档）。
+
+    - 当前周期 1m/3m/5m/15m ⇒ 30m（"半小时"）；
+    - 30m ⇒ 1h（"1小时"）；
+    - ≥1h 仍按标准阶梯升一级（1h→2h→4h→…→1M）。
+    未知周期按 1h 起算；已是最大周期则原样返回（调用方据此跳过）。
+    """
+    if timeframe in ("1m", "3m", "5m", "15m"):
+        return "30m"
+    if timeframe == "30m":
+        return "1h"
+    idx = _TF_LADDER.index(timeframe) if timeframe in _TF_LADDER else _TF_LADDER.index("1h")
+    return _TF_LADDER[min(idx + 1, len(_TF_LADDER) - 1)]
+
+
 def _binance_symbol(symbol: str) -> str:
     return symbol.upper().replace("-", "").replace("/", "")
 
@@ -115,6 +136,29 @@ def _to_df(rows: list) -> pd.DataFrame:
     return df[~df.index.duplicated(keep="last")].sort_index()
 
 
+def _parse_ts(col) -> pd.Series:
+    """把 CSV 时间列解析为 UTC datetime（**显式定分辨率**，不做隐式单位推断）。
+
+    2026-10 修复：原实现是 `pd.to_datetime(col, utc=True).astype("int64") // 10**6`，
+    隐含假设"astype(int64) 得到的是纳秒"。实际 pandas 3.x 下：
+      * 字符串解析 → datetime64[us]（astype → 微秒，//1e6 得**秒**）
+      * 整数解析   → datetime64[ns]（整数被当作纳秒）
+    两者再经 `_to_df` 的 `unit="ms"` 解读，**没有任何一种写法能往返**——
+    实测 2024-01-01 的 ISO 字符串变成 1970-01-20、整数秒塌成 1970-01-01 且只剩 1 行。
+    下游后果（价格数值不受影响，所以"看起来正常"）：
+      ① CSV 回测的资金费恒为 0（相邻 bar 只差 3.6 秒，永不到 8h 结算门槛）；
+      ② cfg.start/end 过滤成空集，只报"数据不足 60 根"，误导排查；
+      ③ 成交时间戳在 UI/DB 里显示 1970。
+    整数列按量级嗅探 s/ms/us/ns。
+    """
+    if pd.api.types.is_numeric_dtype(col):
+        v = pd.to_numeric(col, errors="coerce").dropna()
+        mag = float(v.abs().max()) if len(v) else 0.0
+        unit = "ns" if mag >= 1e17 else "us" if mag >= 1e14 else "ms" if mag >= 1e11 else "s"
+        return pd.to_datetime(col, unit=unit, utc=True)
+    return pd.to_datetime(col, utc=True)
+
+
 def load_csv(path: str) -> pd.DataFrame:
     """加载 CSV：列名支持 timestamp/open/high/low/close/volume 或 时间/开盘/最高/最低/收盘/成交量。"""
     df = pd.read_csv(path)
@@ -123,7 +167,14 @@ def load_csv(path: str) -> pd.DataFrame:
     for col in _COLUMNS:
         if col not in df.columns:
             raise ValueError(f"CSV 缺少列: {col}（需要 {_COLUMNS}）")
-    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True).astype("int64") // 10**6
+    ts = _parse_ts(df["timestamp"])
+    if getattr(ts.dt, "tz", None) is None:
+        ts = ts.dt.tz_localize("UTC")
+    else:
+        ts = ts.dt.tz_convert("UTC")
+    # 到 epoch 的**毫秒**（分辨率无关：先做时间差再整除 Timedelta，不依赖 astype 的单位）
+    df["timestamp"] = ((ts - pd.Timestamp("1970-01-01", tz="UTC"))
+                       // pd.Timedelta(milliseconds=1)).astype("int64")
     return _to_df(df[_COLUMNS].values.tolist())
 
 
@@ -361,7 +412,12 @@ def generate_demo(n: int = 2000, start_price: float = 100.0, timeframe: str = "1
     import numpy as np
     rng = np.random.default_rng(seed)
     step_s = {"1m": 60, "5m": 300, "15m": 900, "1h": 3600, "4h": 14400, "1d": 86400}.get(timeframe, 3600)
-    start_ts = int(datetime.now(timezone.utc).timestamp()) // step_s * step_s - n * step_s
+    # 2026-10 修复：start_ts 此前是**秒**，而逐根偏移用的是毫秒（i*step_s*1000），
+    # `_to_df` 又按 ms 解读 ⇒ demo 时间轴整体落在 1970 年（实测末根距 now 20710 天；
+    # §1 基线报告里的成交时间戳就是 1970-01-27）。后果：对 demo 设 start/end 必然空集，
+    # demo 上的任何时间对齐（资金费结算/时段过滤）失效。收益与夏普按 bar 计数，
+    # 故基线数值不漂移（已复跑 §1 锚点确认）。统一到毫秒。
+    start_ts = (int(datetime.now(timezone.utc).timestamp()) // step_s * step_s - n * step_s) * 1000
     rets = rng.normal(0, vol, n)
     close = start_price * np.exp(np.cumsum(rets))
     ohlc = np.column_stack([

@@ -85,8 +85,12 @@ def compute_metrics(equity: list[float], trades: list[dict], timeframe: str = "1
     ds_std = downside.std(ddof=0) if downside.size > 1 else 0.0
     sortino = float(rets.mean() / ds_std * math.sqrt(periods)) if ds_std > 1e-12 else 0.0
 
-    # 交易统计
-    pnls = [t.get("pnl", 0.0) for t in trades if t.get("side") == "sell"]
+    # 交易统计 —— R4-D：平空成交（side='buy' 但带 close_short 标记）必须计入，
+    # 否则纯做空策略的 win_rate/profit_factor/payoff/持仓时长/total_trades 全部失真归零。
+    def _is_close_or_sell(t):
+        return t.get("side") == "sell" or t.get("close_short") is True
+
+    pnls = [t.get("pnl", 0.0) for t in trades if _is_close_or_sell(t)]
     wins = [p for p in pnls if p > 0]
     losses = [p for p in pnls if p < 0]
     win_rate = len(wins) / len(pnls) if pnls else 0.0
@@ -101,7 +105,7 @@ def compute_metrics(equity: list[float], trades: list[dict], timeframe: str = "1
     avg_slippage = float(np.mean(slips)) if slips else 0.0
 
     # ---- P1-6 换手 / 持仓时长 / 成本拖累 ----
-    sells = [t for t in trades if t.get("side") == "sell"]
+    sells = [t for t in trades if _is_close_or_sell(t)]
     # 平均持仓时长（根K线）：卖单带 entry_i/exit_i（撮合内核写入）
     holding = [t["exit_i"] - t["entry_i"] for t in sells
                if t.get("entry_i") is not None and t.get("exit_i") is not None
