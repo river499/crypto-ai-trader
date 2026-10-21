@@ -474,6 +474,12 @@ class TradingEngine:
                 #（paper=False），回放逻辑天然复用（exp17）
                 await self._restore_live_position_state()
 
+            # 2026-10-21（BACKLOG C-01，P0）：纸面/模拟的持仓来自 PaperAccount，而策略实例
+            # 是新建的（_entry/_side 全空）⇒ 重启后策略当自己空仓、不为既有仓位止损。
+            # live/simulated 已由 _restore_live_position_state() 回灌，这里补 paper 分支。
+            if mode not in ("live", "simulated"):
+                await self._restore_strategy_position_context(why="启动恢复(paper)")
+
             self.hub = MarketDataHub(self.exchange_id, list(self.symbols), [self.timeframe], self.bus,
                                      ma_fast_period=self._ma_fast_period, ma_slow_period=self._ma_slow_period)
             self.running = True
@@ -862,7 +868,11 @@ class TradingEngine:
         if self.paper and self.paper_account:
             position = self.paper_account.positions.get(symbol, {}).get("qty", 0.0)
             cash_now = self.paper_account.cash
-            pos_value = self.paper_account.positions_value({symbol: price})
+            # 2026-10-21 修（BACKLOG B-12，P1）：纸面此前传**全组合**市值，而实盘传
+            # **单标的** (position*price)。多标的时风控的 closing 判定是
+            # sell and pos_value>0 ⇒ 别的标的的仓位会把它点亮，把开仓单误判成平仓，
+            # 于是冷却/频率/亏损上限**全部豁免**（静默失效）。统一为单标的带符号名义额。
+            pos_value = float(position) * float(price)
         elif self.exchange and self.exchange.has_private:
             # 实盘：用真实余额参与风控，避免 0 余额导致仓位上限恒拦截买入
             bal = await self._live_balance_cached()
@@ -1253,13 +1263,49 @@ class TradingEngine:
             bal = await self.portfolio.fetch_live_balance(api_key, secret, password)
             # 交易所钱包持仓（asset -> qty）
             exchange_pos: dict[str, float] = {}
-            for asset, qty in bal.get("total", {}).items():
+            # 2026-10-21 修（BACKLOG B-07）：**永续持仓不在钱包余额里**。
+            # 此前无论什么模式都读 bal["total"]（现货钱包）⇒ 合约模式下多空两侧
+            # 都看不见，对账恒等、永远发现不了真实差异（空头尤其为负，被 q > 0 直接丢弃）。
+            from core.contract import resolve_spec as _resolve_spec
+            _spec = _resolve_spec(settings)
+            if _spec.is_contract and getattr(self.exchange, "has_private", False):
                 try:
-                    q = float(qty or 0.0)
-                    if q > 0:
-                        exchange_pos[asset] = q
-                except (TypeError, ValueError):
-                    pass
+                    from exchange.manager import from_swap_symbol as _from_swap
+                except Exception:  # noqa: BLE001
+                    _from_swap = None
+                try:
+                    poss = await self.exchange.fetch_positions() or []
+                    for pos in poss:
+                        try:
+                            contracts = float(pos.get("contracts") or 0.0)
+                            if abs(contracts) <= 0:
+                                continue
+                            side = str(pos.get("side") or "").lower()
+                            q = -abs(contracts) if side in ("short", "sell") else abs(contracts)
+                            psym = str(pos.get("symbol") or "")
+                            spot_sym = _from_swap(psym) if _from_swap else psym
+                            cs = float(await self.exchange.contract_size(psym) or 1.0)
+                            base = base_currency(spot_sym)
+                            exchange_pos[base] = exchange_pos.get(base, 0.0) + q * cs
+                        except (TypeError, ValueError, AttributeError):
+                            continue
+                except Exception as e:  # noqa: BLE001
+                    log.warning("[reconcile] 合约持仓读取失败（本轮仅比对钱包余额）: %s", e)
+                    for asset, qty in (bal.get("total") or {}).items():
+                        try:
+                            q = float(qty or 0.0)
+                            if abs(q) > 0:
+                                exchange_pos[asset] = q
+                        except (TypeError, ValueError):
+                            pass
+            else:
+                for asset, qty in bal.get("total", {}).items():
+                    try:
+                        q = float(qty or 0.0)
+                        if abs(q) > 0:      # 带符号保留（现货不会出现负数，但不再无谓丢弃）
+                            exchange_pos[asset] = q
+                    except (TypeError, ValueError):
+                        pass
         except Exception as e:  # noqa: BLE001
             log.warning("[reconcile] 每日对账失败（交易所不可达，改日重试）: %s", e)
             self._daily_reconciled_today = False  # 失败改日重试
@@ -2224,6 +2270,50 @@ class TradingEngine:
         except Exception as e:  # noqa: BLE001
             log.warning("[engine] 同步行情中枢 MA 周期失败（继续使用旧周期）: %s", e)
 
+    def _position_snapshot(self, symbol: str) -> tuple[float, float]:
+        """某标的的 (带符号持仓, 均价)。纸面读 PaperAccount，实盘读 FIFO 账本。"""
+        pa = getattr(self, "paper_account", None)
+        if self.paper and pa is not None:
+            return float(pa.position_qty(symbol)), float(pa.avg_entry(symbol) or 0.0)
+        om = getattr(self, "order_manager", None)
+        if om is None:
+            return 0.0, 0.0
+        qty, entry = om._position_book(symbol)      # 空头为负、空头均价由空头队列给出
+        return float(qty), float(entry or 0.0)
+
+    async def _restore_strategy_position_context(self, why: str = "") -> int:
+        """把**已存在的持仓**回灌给策略实例（BACKLOG C-01，P0）。
+
+        现象：select_strategy 用全新克隆，策略内部 _entry/_side/_last_px 全空，
+        而引擎仍持着仓 ⇒ 新策略当自己空仓：既不为既有仓位止损/止盈，还可能再开一笔。
+        做法：只调**接口方法 on_fill**（Strategies 的公开钩子），不碰任何私有字段，
+        因此对所有策略（含第三方/自定义）都成立。
+        返回成功回灌的标的数。
+        """
+        restored = 0
+        for sym in list(getattr(self, "symbols", []) or []):
+            st = (getattr(self, "strategies", None) or {}).get(sym)
+            if st is None:
+                continue
+            try:
+                qty, entry = self._position_snapshot(sym)
+            except Exception as e:  # noqa: BLE001
+                log.warning("[engine] 读取 %s 持仓快照失败，跳过上下文回灌: %s", sym, e)
+                continue
+            if abs(qty) <= 1e-12 or entry <= 0:
+                continue
+            side = "buy" if qty > 0 else "sell"
+            try:
+                st.on_fill(sym, side, entry)
+                restored += 1
+                log.info("[engine] %s 持仓上下文已回灌给 %s：%s qty=%s entry=%s%s",
+                         sym, getattr(st, "name", "?"), side, round(qty, 8),
+                         round(entry, 6), f"（{why}）" if why else "")
+            except Exception as e:  # noqa: BLE001
+                log.warning("[engine] %s 持仓上下文回灌失败（策略 %s）: %s",
+                            sym, getattr(st, "name", "?"), e)
+        return restored
+
     async def select_strategy(self, name: str) -> dict:
         async with self._strategy_lock:
             new_strat = get_strategy(name)
@@ -2245,7 +2335,11 @@ class TradingEngine:
             log.info("切换策略: %s（symbols=%s）", name, self.symbols)
             # 锁内同步（hub.set_ma_periods 非 async，无提交点）
             self._sync_hub_ma_periods()
-            return {"name": name, "params": self.strategy.params, "symbols": self.symbols}
+            # 2026-10-21（BACKLOG C-01，P0）：把已有持仓回灌给新策略，
+            # 否则新策略当自己空仓——既不为既有仓位止损，还可能再开一笔。
+            restored = await self._restore_strategy_position_context(why=f"切换策略→{name}")
+            return {"name": name, "params": self.strategy.params, "symbols": self.symbols,
+                    "position_context_restored": restored}
 
     async def update_strategy_params(self, params: dict) -> dict:
         async with self._strategy_lock:

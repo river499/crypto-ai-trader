@@ -56,6 +56,16 @@ class AlertRecord:
         }, ensure_ascii=False)
 
 
+def _last_price(engine, symbol: str) -> float:
+    """尽力取现价（仅用于止损方向校验）；取不到返回 0.0，调用方退回不判方向。"""
+    try:
+        hub = getattr(engine, "hub", None)
+        p = hub.last_price(symbol) if hub is not None else None
+        return float(p or 0.0)
+    except Exception:  # noqa: BLE001  # 现价不可得不得影响巡检
+        return 0.0
+
+
 class AlertMonitor:
     """告警收集/去重/落盘/发布。线程与协程内均可调用 alert()（落盘是同步小写入）。"""
 
@@ -224,25 +234,62 @@ class AlertMonitor:
                        threshold=int(thr))
 
     async def _check_position(self, engine) -> None:
-        """无保护持仓：有仓位但没有兜底止损（实盘最危险的静默状态）。"""
+        """无保护持仓：有仓位但没有兜底止损（实盘最危险的静默状态）。
+
+        2026-10-21 B-06 修复：原先用 `if pos <= 0: return` 早退，把空头（负持仓）
+        当成"无持仓"直接跳过 ⇒ 空头裸奔永远不告警。2026-10-20 起全策略支持做空
+        （order_manager 用带符号账本，空头为负），空头是常态，必须纳入保护检查：
+        - 有无仓位按**绝对值**判定（abs(pos) > 0）；
+        - 止损是否"真在保护"按多空区分方向：多头触发价应在现价**下方**、空头在
+          现价**上方**（方向反了等于挂单立即成交，不构成保护）。
+        触发价缺失/未知（收养失败留下的 unknown 记录）或拿不到现价时无法判方向，
+        退回"存在即保护"——不因信息缺失制造 CRITICAL 噪音。
+        """
         try:
             pos = float(engine._current_position_qty())
         except Exception:  # noqa: BLE001
             return
-        if pos <= 0:
+        if abs(pos) <= 0.0:  # 多头正数 / 空头负数都算有持仓
             return
         om = getattr(engine, "order_manager", None)
         ps = getattr(om, "protective", None) if om else None
         if ps is None:
             return
         try:
-            has_stop = bool(ps.status().get("stops"))
+            stops = ps.status().get("stops") or {}
         except Exception:  # noqa: BLE001
             return
-        if not has_stop and getattr(engine, "trading_mode", "") == "live":
+        protected = bool(stops) and self._stop_protects(stops, engine, pos)
+        if not protected and getattr(engine, "trading_mode", "") == "live":
             self.alert(CRITICAL, "position_unprotected",
                        f"持仓无兜底止损：{engine.symbol} 持仓 {pos}",
-                       key=engine.symbol, qty=pos)
+                       key=engine.symbol, qty=pos,
+                       side="short" if pos < 0 else "long")
+
+    @staticmethod
+    def _stop_protects(stops: dict, engine, pos: float) -> bool:
+        """止损记录是否真的保护这笔持仓（方向校验；信息不足时按"保护"处理）。
+
+        多空方向不同：多头止损触发价必须**低于**现价，空头必须**高于**现价。
+        无本方标的记录 / trigger 缺失或 <=0 / 记录标 unknown / 现价不可得
+        → 无法判方向，保持旧语义（有记录即视为有保护）。
+        """
+        symbol = getattr(engine, "symbol", "")
+        rec = stops.get(symbol) if isinstance(stops, dict) else None
+        if not isinstance(rec, dict):
+            return True
+        if rec.get("unknown"):
+            return True
+        try:
+            trigger = float(rec.get("trigger") or 0.0)
+        except (TypeError, ValueError):
+            return True
+        if trigger <= 0:
+            return True
+        price = _last_price(engine, symbol)
+        if price <= 0:
+            return True
+        return trigger < price if pos > 0 else trigger > price
 
     async def _check_risk(self, engine) -> None:
         """风控熔断状态播报（冷却中属于需人工关注）。"""
