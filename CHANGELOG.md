@@ -220,6 +220,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/
 - 前端：AI→模式显示「弃权（置信不足）」，并补上 **95% 置信区间**与**基线来源**
   （多数类/随机）展示。
 
+### Added — maker 实测「前置条件自检」端点（2026-10-22）
+- 新增 GET /api/exchanges/maker-probe/precheck：**只读**（fetch_balance + fetch_ticker +
+  交易对规格），报出余额/盘口/最小下单量/最小金额，以及**还差多少 USDT**。
+  实测：需 0.8183 USDT（1e-05 BTC × 81825.2），可用 0.7545 ⇒ 差 0.0638 USDT。
+- 余额不足时**明确跳过**而不是硬塞（交易所会拒单）——这正是安全阈值的作用。
+
+### Fixed — 交易所端点原始异常逃逸成 500（2026-10-22）
+- mgr.start() 失败（代理不可达 / 密钥环境不符 50101）时异常逃出 ⇒ FastAPI 统一 500，
+  **丢掉可读提示**。现在单独捕获 ⇒ 502 + 「testnet 需模拟盘 key + 可用代理线路」等说明。
+- 4 处 inally: await mgr.close() 加固：close 失败**不得掩盖**真正的错误。
+- 验证：同一场景由 500 → **502 + 可读 detail**。
+
 ### Added — 门禁「定向测试」中间档（2026-10-22，P0 流程修复）
 - **起因**：本轮真实事故 —— 在 `backtest/fast_engine.py` 插入 helper 时锚点取
   `def run_backtest_fast(`，helper 被插到 `@research_scope` **装饰器之后**

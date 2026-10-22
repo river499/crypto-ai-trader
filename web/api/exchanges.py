@@ -79,7 +79,11 @@ async def test_exchange(body: ExchangeCredIn, db: Database = Depends(get_db)):
             )
         raise HTTPException(status_code=502, detail=f"连接失败: {err}")
     finally:
-        await mgr.close()
+        # close 失败不得掩盖真正的错误（否则清晰的 4xx/5xx 提示被吞成 500）
+        try:
+            await mgr.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 class ContractIn(BaseModel):
@@ -192,6 +196,72 @@ async def key_environment(exchange: str = "okx", db: Database = Depends(get_db))
     return {"ok": True, **out}
 
 
+@router.get("/maker-probe/precheck")
+async def maker_probe_precheck(exchange: str = "okx", symbol: str = "BTC/USDT",
+                                db: Database = Depends(get_db)):
+    """**实测前置条件自检**（只读：fetch_balance + fetch_ticker + 交易对规格）。
+
+    为什么需要：实测要**真的挂单**，交易所有最小下单量/最小金额约束。
+    余额不够时探测会被拒单 ⇒ 与其在探测时失败，不如先告诉用户
+    "还差多少 USDT"。这个端点不挂单、不动钱。
+    """
+    from exchange.manager import ExchangeManager
+
+    api_key, secret, password = await _load_creds(db, exchange, testnet=True)
+    if not api_key or not secret:
+        raise HTTPException(status_code=400, detail="缺少 API Key / Secret")
+    mgr = ExchangeManager(exchange)
+    try:
+        # start() 本身也会失败（代理不可达 / 密钥环境不符 / 不支持沙箱）⇒ 必须单独捕获，
+        # 否则原始异常逃出去，FastAPI 统一变成 500（丢掉 50101 这类可读提示）。
+        try:
+            await mgr.start(api_key, secret, password, load_markets=True, testnet=True)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(status_code=502,
+                                detail=f"交易所连接失败（testnet 需模拟盘 key + 可用代理线路）: "
+                                       f"{str(e)[:200]}")
+        try:
+            bal = await mgr.fetch_balance()
+            free = (bal.get("free") or {}).get("USDT") or 0.0
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(status_code=502,
+                                detail=f"余额读取失败（testnet 需模拟盘 key）: {str(e)[:150]}")
+        try:
+            tk = await mgr.fetch_ticker(symbol)
+            bid = float(tk.get("bid") or 0)
+            ask = float(tk.get("ask") or 0)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail=f"行情读取失败: {str(e)[:150]}")
+        mkt = getattr(mgr._private, "markets", None) or {}
+        info = (mkt.get(symbol) or {}).get("limits") or {}
+        min_amt = float((info.get("amount") or {}).get("min") or 0)
+        min_cost = float((info.get("cost") or {}).get("min") or 0)
+        need_amt = max(min_amt, (min_cost / bid) if bid else 0.0)
+        need_usdt = need_amt * bid
+        return {
+            "ok": True,
+            "exchange": exchange,
+            "symbol": symbol,
+            "free_usdt": round(free, 6),
+            "bid": bid,
+            "ask": ask,
+            "min_amount": min_amt,
+            "min_cost": min_cost,
+            "need_usdt": round(need_usdt, 6),
+            "sufficient": bool(bid and free >= need_usdt),
+            "shortfall_usdt": round(max(0.0, need_usdt - free), 6),
+            "hint": ("余额足够，可直接跑实测" if (bid and free >= need_usdt) else
+                     f"余额不足：需 {need_usdt:.4f} USDT，可用 {free:.4f} USDT，"
+                     f"差 {max(0.0, need_usdt - free):.4f} USDT"),
+        }
+    finally:
+        # close 失败**不得掩盖**真正的错误（此前 50101 的清晰提示被吞成 500）
+        try:
+            await mgr.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 @router.post("/maker-probe")
 async def maker_probe(body: MakerProbeIn, db: Database = Depends(get_db)):
     """**实测**限价单的 maker 成交情况（仅 testnet 沙箱）。
@@ -227,7 +297,13 @@ async def maker_probe(body: MakerProbeIn, db: Database = Depends(get_db)):
     mgr = ExchangeManager(body.exchange)
     try:
         # 恒为 testnet=True：绝不打真单
-        await mgr.start(api_key, secret, password, testnet=True)
+        # start() 失败（代理不可达 / 密钥环境不符）⇒ 给出可读 502，而不是 500
+        try:
+            await mgr.start(api_key, secret, password, testnet=True)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(status_code=502,
+                                detail=f"交易所连接失败（testnet 需模拟盘 key + 可用代理线路）: "
+                                       f"{str(e)[:200]}")
         prober = MakerFillProber(mgr)
         r = await prober.probe(body.symbol, side=side,
                                offset_pct=float(body.offset_pct),
@@ -238,7 +314,11 @@ async def maker_probe(body: MakerProbeIn, db: Database = Depends(get_db)):
         raise HTTPException(status_code=502,
                             detail=f"maker 成交探测失败（testnet 需 OKX 模拟盘专用 key 且网络可达）: {err[:200]}")
     finally:
-        await mgr.close()
+        # close 失败不得掩盖真正的错误（否则清晰的 4xx/5xx 提示被吞成 500）
+        try:
+            await mgr.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 @router.post("/contract/query")
@@ -280,4 +360,8 @@ async def test_contract_query(body: ContractIn, db: Database = Depends(get_db)):
         hint = "（testnet 需 OKX 模拟盘专用 key）" if body.testnet else "（生产 key 需显式 testnet=False）"
         raise HTTPException(status_code=502, detail=f"合约路由验证失败{hint}: {err}")
     finally:
-        await mgr.close()
+        # close 失败不得掩盖真正的错误（否则清晰的 4xx/5xx 提示被吞成 500）
+        try:
+            await mgr.close()
+        except Exception:  # noqa: BLE001
+            pass
