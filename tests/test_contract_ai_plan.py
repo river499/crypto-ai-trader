@@ -29,10 +29,20 @@ def _df(n=400):
                          "close": close, "volume": 1000.0}, index=idx)
 
 
+def _healthy_oos(**kw):
+    """健康的样本外（锚定前推）结果。"""
+    base = dict(ok=True, folds=[], positive_folds=4, n_folds=5,
+                total_return=0.06, total_trades=30, max_drawdown=0.04,
+                funding_share=0.1)
+    base.update(kw)
+    return base
+
+
 def _res(**kw):
     base = dict(mode="martin", leverage=2.0, ret_total=0.10,
                 seg_returns=[0.05, 0.03, 0.02, 0.0], positive_segments=3,
-                worst_segment=0.0, max_drawdown=0.03, trades=40, funding_paid=0.0)
+                worst_segment=0.0, max_drawdown=0.03, trades=40, funding_paid=0.0,
+                oos=_healthy_oos())
     base.update(kw)
     return ModeResult(**base)
 
@@ -43,7 +53,45 @@ def test_all_gates_pass_for_healthy_result():
     r = _res()
     _gates(r, 3, 0.10, 8)
     assert r.passed, [g.detail for g in r.gates if not g.passed]
-    assert len(r.gates) == 5, "门槛应覆盖：正段数/回撤/样本量/收益下限/资金费占比"
+    assert len(r.gates) == 6, ("门槛应覆盖：正段数/回撤/样本量/收益下限/资金费占比"
+                               "/样本外(锚定前推)")
+
+
+def test_oos_gate_passes_with_healthy_walk_forward():
+    r = _res()
+    _gates(r, 3, 0.10, 8)
+    assert any(g.name == "oos_walk_forward" and g.passed for g in r.gates), \
+        [g.detail for g in r.gates]
+
+
+def test_oos_gate_fails_when_oos_negative():
+    """样本外总收益为负 ⇒ 不得判定为可部署（连续分段再好看也不行）。"""
+    r = _res(oos=_healthy_oos(total_return=-0.02))
+    _gates(r, 3, 0.10, 8)
+    assert not r.passed
+    assert any(g.name == "oos_walk_forward" and not g.passed for g in r.gates)
+
+
+def test_oos_gate_fails_when_too_few_folds_positive():
+    r = _res(oos=_healthy_oos(positive_folds=1, n_folds=5))
+    _gates(r, 3, 0.10, 8)
+    assert not r.passed
+    assert any(g.name == "oos_walk_forward" and not g.passed for g in r.gates)
+
+
+def test_oos_gate_fails_when_unavailable():
+    """无法评估样本外 ⇒ 不得判定为可部署（无样本外证据 ⇒ 不可部署）。"""
+    r = _res(oos={"ok": False, "reason": "数据不足", "folds": []})
+    _gates(r, 3, 0.10, 8)
+    assert not r.passed
+    assert any(g.name == "oos_walk_forward" and not g.passed for g in r.gates)
+
+
+def test_oos_gate_fails_on_drawdown():
+    r = _res(oos=_healthy_oos(max_drawdown=0.5))
+    _gates(r, 3, 0.10, 8)
+    assert not r.passed
+    assert any(g.name == "oos_walk_forward" and not g.passed for g in r.gates)
 
 
 def test_positive_segments_gate_fails_when_too_few():

@@ -58,6 +58,8 @@ class ModeResult:
     max_drawdown: float = 0.0
     trades: int = 0
     funding_paid: float = 0.0
+    #: 锚定滚动前推的样本外结果（2026-10-22 新增，见 `_walk_forward`）
+    oos: dict = field(default_factory=dict)
     gates: list[DeploymentGate] = field(default_factory=list)
 
     @property
@@ -77,6 +79,7 @@ class ModeResult:
             "max_drawdown": round(self.max_drawdown, 6),
             "trades": self.trades,
             "funding_paid": round(self.funding_paid, 4),
+            "oos": self.oos,
             "gates": [{"name": g.name, "passed": g.passed, "detail": g.detail}
                       for g in self.gates],
         }
@@ -144,6 +147,61 @@ def _split(df, windows: int) -> list:
     return [df.iloc[i * seg:(i + 1) * seg] for i in range(windows)]
 
 
+def _walk_forward(df, mode: str, leverage: float, symbol: str, timeframe: str,
+                  funding, const_funding: float, folds: int = 5,
+                  min_train_frac: float = 0.3) -> dict:
+    """**锚定滚动前推**（anchored walk-forward）—— 真正的样本外证据。
+
+    为什么必须做（2026-10-22 实测）：
+    `_split` 的 N 段是**同一条市场路径的相邻切片**，在趋势行情里会**一起为正**
+    ⇒ "4/4 段为正"可能只是**窗口挑选**的假象。
+    实测 ETH/USDT martin@3×：连续分段 +14.03%（4/4 为正），
+    但**同一区间**做锚定前推只有 2/5 折为正、合计 **-3.75%**；
+    把区间拉长到全部历史更是 0/4 为正、**-53.12%**。
+
+    本函数：每折在 [0, t) 上训练、在 [t, t+len) 上**验证**（该段从未参与
+    该折的任何选择）⇒ 给出的是样本外表现，而非回看历史。
+    """
+    n = len(df)
+    if n < 400 or folds < 2:
+        return {"ok": False, "reason": "数据不足", "folds": []}
+    start = int(n * min_train_frac)
+    flen = max(1, (n - start) // folds)
+    rows: list[dict] = []
+    for i in range(folds):
+        t_end = start + i * flen
+        v_end = min(n, t_end + flen)
+        if t_end < 200 or v_end - t_end < 50:
+            break
+        tr = _run_contract(df.iloc[:t_end], mode, leverage, symbol, timeframe,
+                           funding, const_funding)
+        te = _run_contract(df.iloc[t_end:v_end], mode, leverage, symbol, timeframe,
+                           funding, const_funding)
+        rows.append({"fold": i + 1,
+                     "train_return": round(tr[0], 6),
+                     "test_return": round(te[0], 6),
+                     "test_dd": round(te[1], 6),
+                     "test_trades": te[2],
+                     "test_funding": round(te[3], 4)})
+    if not rows:
+        return {"ok": False, "reason": "可用折数不足", "folds": []}
+    pos = sum(1 for r in rows if r["test_return"] > 0)
+    total = sum(r["test_return"] for r in rows)
+    trades = sum(r["test_trades"] for r in rows)
+    max_dd = max(r["test_dd"] for r in rows)
+    fund = sum(max(r["test_funding"], 0.0) for r in rows) / 100.0
+    return {
+        "ok": True,
+        "folds": rows,
+        "positive_folds": pos,
+        "n_folds": len(rows),
+        "total_return": round(total, 6),
+        "total_trades": trades,
+        "max_drawdown": round(max_dd, 6),
+        "funding_share": round(fund / max(abs(total), 1e-9), 4),
+    }
+
+
 def _gates(res: ModeResult, min_positive_segments: int, max_dd: float,
            min_trades: int, funding_share_max: float = 0.5,
            min_total_return: float = 0.02) -> None:
@@ -182,6 +240,28 @@ def _gates(res: ModeResult, min_positive_segments: int, max_dd: float,
             f"累计 {res.funding_paid:+.2f}%、收益 {res.ret_total * 100:+.2f}%"
             "—— 资金费吃掉大部分收益 ⇒ 费率回归就由盈转亏"),
     ]
+    # 2026-10-22：新增**样本外**门槛 —— 连续分段的 N 段不是独立样本
+    # （同一条路径的相邻切片，趋势市里会一起为正）⇒ 必须有样本外证据。
+    oos = res.oos or {}
+    if oos.get("ok"):
+        need_folds = max(2, (oos["n_folds"] + 1) // 2)   # 过半折为正
+        oos_ok = (oos["positive_folds"] >= need_folds
+                  and oos["total_return"] > 0
+                  and oos["max_drawdown"] <= max_dd
+                  and oos["total_trades"] >= 8)
+        res.gates.append(DeploymentGate(
+            "oos_walk_forward",
+            oos_ok,
+            f"样本外(锚定前推) {oos['positive_folds']}/{oos['n_folds']} 折为正"
+            f"（门槛 ≥{need_folds}）、合计 {oos['total_return'] * 100:+.2f}%"
+            f"（门槛 >0）、MDD {oos['max_drawdown'] * 100:.2f}%"
+            f"（门槛 ≤{max_dd * 100:.2f}%）、{oos['total_trades']} 笔"
+            "—— 连续分段的正段不是独立样本，必须有样本外证据"))
+    else:
+        res.gates.append(DeploymentGate(
+            "oos_walk_forward", False,
+            f"样本外(锚定前推) 无法评估：{oos.get('reason', '数据不足')}"
+            "—— 无样本外证据 ⇒ 不得判定为可部署"))
 
 
 async def evaluate_contract_modes(
@@ -197,6 +277,7 @@ async def evaluate_contract_modes(
     funding_share_max: float = 0.5,
     min_total_return: float = 0.02,
     use_real_funding: bool = True,
+    oos_folds: int = 5,
 ) -> dict:
     """在**合约口径 + 真实成本**下评估各 AI 模式，给出部署建议。
 
@@ -222,6 +303,11 @@ async def evaluate_contract_modes(
             res.ret_total = sum(res.seg_returns)
             res.positive_segments = sum(1 for x in res.seg_returns if x > 0)
             res.worst_segment = min(res.seg_returns) if res.seg_returns else 0.0
+            # 2026-10-22：样本外验证（锚定滚动前推）—— 连续分段的正段不是独立样本
+            res.oos = _walk_forward(df, mode, lev, symbol, timeframe,
+                                    funding, const_funding,
+                                    folds=oos_folds) if oos_folds else {
+                "ok": False, "reason": "未启用样本外验证"}
             _gates(res, min_positive_segments, max_drawdown, min_trades,
                    funding_share_max, min_total_return)
             results.append(res)
@@ -270,6 +356,7 @@ async def evaluate_contract_modes(
             "min_trades": min_trades,
             "funding_share_max": funding_share_max,
             "min_total_return": min_total_return,
+            "oos_folds": oos_folds,
         },
         "symbol": symbol,
         "timeframe": timeframe,

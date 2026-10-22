@@ -220,6 +220,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/
 - 前端：AI→模式显示「弃权（置信不足）」，并补上 **95% 置信区间**与**基线来源**
   （多数类/随机）展示。
 
+### Fixed — 合约评估加入「样本外」门槛（第 6 条，2026-10-22）
+- 原 valuate_contract_modes 用**连续切段**评估，4 段「独立」其实是同一条市场路径的
+  相邻切片 ⇒ 趋势市里会一起为正 ⇒ **窗口挑选假象**。
+- 实测对照（ETH/USDT 1h martin@3×）：连续分段（最近 3000 根）**4/4 为正 +14.03%**，
+  但**同一区间**做锚定滚动前推只有 **2/5 为正、-3.75%**；全部历史则 0/4 为正、-53.12%。
+- 新增门槛 oos_walk_forward（锚定滚动前推：过半折样本外为正 + 样本外总收益 > 0
+  + MDD ≤ 门槛 + 样本量足够）；**无法评估样本外 ⇒ 直接判不可部署**。
+
+### Known Issues — 合约回测引擎 P0 未修（2026-10-22）
+- 合约口径复用了**现货记账**（开空 cash += proceeds）⇒ 名义本金混入 cash ⇒
+  保证金校验基准虚高 ⇒ **允许无限加空** ⇒ 权益几何爆炸。
+  实测 BTC/USDT 1h light lev=3：终值 4.27e8（+4.27e6%），而 profit_factor 仅 1.0992。
+- 完整诊断与 3 次失败尝试见 docs/research/contract-engine-p0.md。
+- 已回滚未验证的引擎改动（不留半成品）；**修复前所有合约回测结论不可信**，
+  contract_enabled 保持 false。
+
 ### Added — maker 实测「前置条件自检」端点（2026-10-22）
 - 新增 GET /api/exchanges/maker-probe/precheck：**只读**（fetch_balance + fetch_ticker +
   交易对规格），报出余额/盘口/最小下单量/最小金额，以及**还差多少 USDT**。
