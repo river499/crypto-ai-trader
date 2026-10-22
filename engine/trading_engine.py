@@ -29,6 +29,7 @@ from strategies.base import Signal
 from .order_manager import OrderManager, replay_live_ledger
 from .portfolio import PortfolioManager
 from .risk import RiskManager
+from .ai_linkage import AILinkage
 
 log = logging.getLogger(__name__)
 
@@ -57,6 +58,8 @@ l_adaptive 读 ind.get("open", price) 这类兜底，
         except (TypeError, ValueError):
             continue
     return indicators
+
+
 
 
 class TradingEngine:
@@ -196,6 +199,12 @@ class TradingEngine:
         # 成交事件：对账回灌的迟到成交（late=True）走公共记账 _record_fill；
         # 普通成交事件（即时路径已直接记账）忽略
         bus.subscribe(EventType.ORDER_FILL, self._on_order_fill)
+        # 2026-10-22（BACKLOG C-03，P1）：`AI_ANALYSIS` 此前**零订阅**——AI 每轮分析完
+        # 把结论扔进总线后什么都不发生：不落库、不参与评估、无法回看"AI 说得对不对"。
+        # 这里接上消费端：最新结论落 KV（省重复 LLM 调用）+ 与规则口径对账留痕 +
+        # 高置信度冲突告警（只提示，不改仓 —— 遵守 ADR-0004 的 AI 边界）。
+        self.ai_linkage = AILinkage(self.db, bus, getattr(self, "monitor", None))
+        bus.subscribe(EventType.AI_ANALYSIS, self.ai_linkage.on_analysis)
         # 持续进化部署后热加载当前运行实例：策略与锁均已就绪
         self.evolve.set_deployment_reload(self.reload_active_strategy_model)
 
@@ -322,7 +331,10 @@ class TradingEngine:
             log.warning("[engine] 恢复合约配置失败（按 settings 运行）: %s", e)
         try:
             ai = await self.db.kv_json_get("ai_trading_state", {})
-            if isinstance(ai, dict) and ai.get("enabled"):
+            # 2026-10-22（A-06）：用户手动选过策略 ⇒ 不得在重启时被强制切回 ai_trader
+            if isinstance(ai, dict) and ai.get("manual_override") and not ai.get("enabled"):
+                log.info("[engine] AI 接管已被手动策略覆盖（manual_override），跳过恢复")
+            elif isinstance(ai, dict) and ai.get("enabled"):
                 await self.select_strategy("ai_trader")
                 mode = str(ai.get("mode") or "auto")
                 await self.update_strategy_params({"mode": mode})

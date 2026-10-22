@@ -157,6 +157,20 @@ async def state(db=Depends(get_db), engine=Depends(get_engine)):
             "current_params": params, "engine_running": running}
 
 
+@router.get("/analysis")
+async def analysis_state(engine=Depends(get_engine)):
+    """AI 分析结论的消费端状态（2026-10-22，BACKLOG C-03）。
+
+    此前 `AI_ANALYSIS` 零订阅：AI 分析完的结论既不落库也不可回看，前端更看不到。
+    现在返回「最新结论 + AI 与规则口径的一致率 + 最近样本」——这是回答
+    "AI 到底有没有增量"的最小数据面（样本积累后可做显著性检验）。
+    """
+    link = getattr(engine, "ai_linkage", None)
+    if link is None:
+        return {"available": False, "reason": "引擎未启动或版本不支持 AI 分析消费端"}
+    return {"available": True, **link.state()}
+
+
 @router.post("/takeover")
 async def takeover(body: TakeoverIn, db=Depends(get_db), engine=Depends(get_engine)):
     """开启/关闭 AI 接管。

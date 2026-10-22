@@ -1,0 +1,184 @@
+"""AI 分析结论的**消费端**（2026-10-22，BACKLOG C-03）。
+
+问题：`EventType.AI_ANALYSIS` 全仓库有 2 处 `publish`、**0 处 `subscribe`**。
+AI 每轮分析完就把结论扔进事件总线，然后什么都不发生——分析结果既不落库（除了
+`Analysis` 表的自由文本）、也不参与任何决策、更无法回看"AI 说的对不对"。
+这是"AI 研究"最基础的一环缺失：没有留痕就没有评估。
+
+本模块做三件事（全部只读 AI 的产出，不反向驱动下单，遵守 ADR-0004 边界）：
+1. **落库**：最新结论写 KV `ai_analysis_latest`，供 API/UI 直接读，不必再花一次
+   LLM 调用；
+2. **对账**：把 AI 的 `regime` 与**规则口径**（`ai_trader._pick` 的同一套阈值）比对，
+   追加到 `ai_attribution`（有上限的环形台账）——这是"AI vs 规则"的实证基础，
+   积累到一定样本才能回答"AI 到底有没有增量"；
+3. **冲突告警**：AI 高置信度但与规则判断相左时发 WARNING（不自动改仓），让人看见
+   分歧而不是被静默吞掉。
+"""
+from __future__ import annotations
+
+import logging
+import time
+from typing import Any, Optional
+
+from core.bus import EventBus
+from core.events import Event
+
+log = logging.getLogger(__name__)
+
+LATEST_KEY = "ai_analysis_latest"
+ATTRIBUTION_KEY = "ai_attribution"
+ATTRIBUTION_CAP = 200          # 台账上限（超出丢最旧，防 KV 无限膨胀）
+
+
+def _f(v: Any, default: float = 0.0) -> float:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+class AILinkage:
+    """`AI_ANALYSIS` 的订阅者：落库 + 与规则口径对账 + 冲突告警。"""
+
+    def __init__(self, db: Any, bus: EventBus, monitor: Any = None) -> None:
+        self.db = db
+        self._bus = bus
+        self._monitor = monitor
+        self.latest: dict = {}
+        self.attribution: list[dict] = []
+        self._loaded = False
+        self._count = 0
+        self._agree = 0
+
+    # ---------------- 订阅入口 ----------------
+    async def on_analysis(self, event: Event) -> None:
+        """事件总线回调。任何异常都自吞：分析留痕不得影响交易主链路。"""
+        try:
+            payload = event.payload or {}
+            snap = payload.get("snapshot") or {}
+            result = payload.get("result") or {}
+            if not isinstance(result, dict):
+                return
+            await self.record(snap, result)
+        except Exception as e:  # noqa: BLE001
+            log.debug("[ai-link] 处理 AI_ANALYSIS 失败（忽略）: %s", e)
+
+    # ---------------- 核心 ----------------
+    async def record(self, snap: dict, result: dict) -> dict:
+        """记一条分析结论，返回落库的最新状态（也便于单测直接调用）。"""
+        await self._ensure_loaded()
+        symbol = str(snap.get("symbol") or "")
+        regime = str(result.get("regime") or result.get("market_regime") or "").lower()
+        bias = str(result.get("bias") or result.get("direction") or "").lower()
+        conf = _f(result.get("confidence"), 0.0)
+        math_ = result.get("_math") if isinstance(result.get("_math"), dict) else {}
+        ev = _f((math_ or {}).get("expected_value_pct"), 0.0)
+        plan = result.get("trade_plan") if isinstance(result.get("trade_plan"), dict) else None
+
+        rules_mode = self._rules_mode(snap)
+        ai_mode = self._regime_to_mode(regime, bias, conf)
+        agree = (rules_mode == ai_mode) if (ai_mode and rules_mode) else None
+
+        self.latest = {
+            "ts": int(time.time()), "symbol": symbol,
+            "regime": regime or None, "bias": bias or None,
+            "confidence": round(conf, 3), "expected_value_pct": round(ev, 6),
+            "ai_mode": ai_mode, "rules_mode": rules_mode, "agree": agree,
+            "trade_plan": plan,
+        }
+        self._count += 1
+        if agree:
+            self._agree += 1
+        self.attribution.append({"ts": self.latest["ts"], "symbol": symbol,
+                                 "ai_mode": ai_mode, "rules_mode": rules_mode,
+                                 "agree": agree, "conf": round(conf, 3)})
+        if len(self.attribution) > ATTRIBUTION_CAP:
+            self.attribution = self.attribution[-ATTRIBUTION_CAP:]
+
+        await self._persist()
+        if agree is False and conf >= 0.7:
+            self._alert(rules_mode, ai_mode, conf, symbol)
+        return self.latest
+
+    # ---------------- 内部 ----------------
+    def _rules_mode(self, snap: dict) -> Optional[str]:
+        """规则口径的模式判断（与 ai_trader 用同一实现，避免两套阈值）。"""
+        try:
+            from strategies import get_strategy
+            ind = snap.get("indicators") or {}
+            price = _f(snap.get("price") or ind.get("close"), 0.0)
+            if price <= 0:
+                return None
+            return str(get_strategy("ai_trader")._pick(
+                {"price": price, "indicators": ind}) or "") or None
+        except Exception as e:  # noqa: BLE001
+            log.debug("[ai-link] 规则口径不可用: %s", e)
+            return None
+
+    @staticmethod
+    def _regime_to_mode(regime: str, bias: str, conf: float) -> Optional[str]:
+        """AI 结论 → 建议模式（与 `/decide` 的映射保持一致）。"""
+        if conf < 0.4:
+            return None
+        if regime in ("range", "震荡", "盘整", "sideways", "ranging"):
+            return "light"
+        if regime in ("trend", "趋势", "单边", "trending", "breakout"):
+            return "trend"
+        if conf >= 0.55:
+            if bias in ("long", "up", "bull", "多", "看多", "short", "down", "bear", "空", "看空"):
+                return "trend"
+        return None
+
+    def _alert(self, rules_mode: Optional[str], ai_mode: Optional[str],
+               conf: float, symbol: str) -> None:
+        if self._monitor is None:
+            return
+        try:
+            self._monitor.alert(
+                "WARNING", "ai_conflict",
+                f"{symbol or '主标的'}：AI 判 {ai_mode}（置信 {conf:.2f}）"
+                f"与规则口径 {rules_mode} 冲突——不自动改模式，请人工复核",
+                key=f"ai_conflict:{symbol}")
+        except Exception as e:  # noqa: BLE001
+            log.debug("[ai-link] 冲突告警发送失败: %s", e)
+
+    async def _ensure_loaded(self) -> None:
+        """首次使用时从 KV 载入台账（跨重启累积，否则"统计"每轮清零无意义）。"""
+        if self._loaded:
+            return
+        self._loaded = True
+        try:
+            latest = await self.db.kv_json_get(LATEST_KEY, {})
+            if isinstance(latest, dict):
+                self.latest = latest
+            rows = await self.db.kv_json_get(ATTRIBUTION_KEY, [])
+            if isinstance(rows, list):
+                self.attribution = [r for r in rows if isinstance(r, dict)][-ATTRIBUTION_CAP:]
+            self._recount()
+        except Exception as e:  # noqa: BLE001
+            log.debug("[ai-link] 载入历史台账失败（从空开始）: %s", e)
+
+    def _recount(self) -> None:
+        self._count = len(self.attribution)
+        self._agree = sum(1 for r in self.attribution if r.get("agree") is True)
+
+    async def _persist(self) -> None:
+        try:
+            await self.db.kv_json_set(LATEST_KEY, self.latest)
+            await self.db.kv_json_set(ATTRIBUTION_KEY, self.attribution[-ATTRIBUTION_CAP:])
+        except Exception as e:  # noqa: BLE001
+            log.debug("[ai-link] 落库失败（内存仍可用）: %s", e)
+
+    # ---------------- 对外视图 ----------------
+    def state(self) -> dict:
+        """供 API/UI：最新结论 + 对账统计（一致率只在有可比样本时给出）。"""
+        comparable = [r for r in self.attribution if r.get("agree") is not None]
+        n = len(comparable)
+        agree_n = sum(1 for r in comparable if r.get("agree") is True)
+        return {
+            "latest": self.latest or None,
+            "samples": self._count,
+            "comparable": n,
+            "agreement": round(agree_n / n, 4) if n else None,
+            "attribution_tail": self.attribution[-10:],
+        }

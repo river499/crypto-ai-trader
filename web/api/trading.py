@@ -10,6 +10,7 @@ import asyncio
 import inspect
 import logging
 import math
+import time
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -567,10 +568,25 @@ async def strategies(engine=Depends(get_engine)):
 
 
 @router.post("/strategies/select")
-async def select_strategy(body: StrategyIn, engine=Depends(get_engine)):
+async def select_strategy(body: StrategyIn, engine=Depends(get_engine),
+                          db=Depends(get_db)):
     try:
         result = await engine.select_strategy(body.name)
-        return {"ok": True, **result}
+        # 2026-10-22（A-06，P1）：手动选策略 = **退出 AI 全权接管**。
+        # 此前不清 `ai_trading_state` ⇒ 面板仍显示"AI 已接管"，且重启时
+        # `_restore_contract_and_ai_state` 会把策略强制切回 ai_trader，
+        # 用户的手动选择被静默覆盖（preflight 检查 A、实际跑 B）。
+        cleared = False
+        try:
+            st = await db.kv_json_get("ai_trading_state", {}) or {}
+            if isinstance(st, dict) and (st.get("enabled") or not st.get("manual_override")):
+                st.update({"enabled": False, "mode": "manual", "manual_override": True,
+                           "manual_strategy": body.name, "updated_at": int(time.time())})
+                await db.kv_json_set("ai_trading_state", st)
+                cleared = True
+        except Exception as e:  # noqa: BLE001  # 清状态失败不阻断切换，但必须可见
+            log.warning("[api] 清除 AI 接管状态失败（策略已切换）: %s", e)
+        return {"ok": True, **result, "ai_takeover_cleared": cleared}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 

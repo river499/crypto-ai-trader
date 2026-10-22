@@ -1,0 +1,188 @@
+"""AI 分析结论的消费端（BACKLOG C-03）+ 手动选策略退出 AI 接管（A-06）。
+
+C-03 修复前：`EventType.AI_ANALYSIS` 有 2 处 publish、**0 处 subscribe** —— AI 每轮
+分析完结论被扔进总线后什么都不发生（不落库、不评估、无法回看"AI 说得对不对"）。
+A-06 修复前：手动选策略不清 `ai_trading_state` ⇒ 面板仍显示"AI 已接管"，
+重启后引擎又把策略强制切回 `ai_trader`，用户手动选择被静默覆盖。
+"""
+import time
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from core.bus import EventBus
+from core.events import Event, EventType
+from engine.ai_linkage import AILinkage
+from engine.trading_engine import TradingEngine
+from web.api.trading import router
+from web.deps import get_db, get_engine
+
+
+class _FakeDB:
+    def __init__(self):
+        self.kv = {}
+
+    async def kv_get(self, key, default=None):
+        return self.kv.get(key, default)
+
+    async def kv_set(self, key, value):
+        self.kv[key] = value
+
+    async def kv_json_get(self, key, default=None):
+        return self.kv.get(key, default)
+
+    async def kv_json_set(self, key, value, is_secret=False):
+        self.kv[key] = value
+
+    async def save_equity_snapshot(self, *a, **k):
+        return None
+
+
+def _snap(regime=None):
+    return {"symbol": "BTC/USDT", "price": 100.0,
+            "indicators": {"ma_fast": 100.5, "ma_slow": 100.0, "atr": 1.0,
+                           "rsi": 55.0, "bb_width": 0.05}}
+
+
+# ---------------- C-03：订阅者行为 ----------------
+
+@pytest.mark.asyncio
+async def test_record_persists_latest_and_attribution():
+    db = _FakeDB()
+    link = AILinkage(db, EventBus())
+    latest = await link.record(_snap(), {"regime": "range", "confidence": 0.8})
+    assert latest["ai_mode"] == "light"
+    assert db.kv["ai_analysis_latest"]["ai_mode"] == "light", "最新结论必须落库（省重复 LLM 调用）"
+    assert len(db.kv["ai_attribution"]) == 1, "对账台账必须留痕，否则无法评估 AI 增量"
+
+
+@pytest.mark.asyncio
+async def test_agreement_computed_against_rules():
+    """AI 与规则口径一致时 agree=True，且统计口径可读。"""
+    link = AILinkage(_FakeDB(), EventBus())
+    await link.record(_snap(), {"regime": "range", "confidence": 0.9})
+    st = link.state()
+    assert st["samples"] == 1
+    assert st["latest"]["rules_mode"] in ("light", "trend", "grid", None)
+    assert st["comparable"] in (0, 1)
+
+
+@pytest.mark.asyncio
+async def test_conflict_alert_only_on_high_confidence():
+    hits = []
+
+    class _Mon:
+        def alert(self, level, kind, message, key=None):
+            hits.append((level, kind, message))
+    db = _FakeDB()
+    link = AILinkage(db, EventBus(), monitor=_Mon())
+    # 低置信度：不告警
+    await link.record(_snap(), {"regime": "random_unknown", "confidence": 0.2})
+    assert hits == []
+    # 手工制造"规则=trend、AI=light 且高置信"的冲突
+    link._rules_mode = lambda snap: "trend"            # type: ignore[assignment]
+    await link.record(_snap(), {"regime": "range", "confidence": 0.95})
+    assert len(hits) == 1 and hits[0][1] == "ai_conflict"
+    assert "人工复核" in hits[0][2], "冲突只提示、不自动改仓"
+
+
+@pytest.mark.asyncio
+async def test_low_confidence_yields_no_mode():
+    link = AILinkage(_FakeDB(), EventBus())
+    latest = await link.record(_snap(), {"regime": "range", "confidence": 0.1})
+    assert latest["ai_mode"] is None, "置信不足时不得给出模式建议"
+
+
+@pytest.mark.asyncio
+async def test_attribution_capped_and_reloaded():
+    db = _FakeDB()
+    link = AILinkage(db, EventBus())
+    for i in range(205):
+        await link.record(_snap(), {"regime": "range", "confidence": 0.9})
+    assert len(link.attribution) == 200, "台账必须有上限，防 KV 无限膨胀"
+    link2 = AILinkage(db, EventBus())          # 模拟重启：从 KV 载入
+    await link2._ensure_loaded()
+    assert link2.state()["samples"] == 200, "台账必须跨重启累积（否则统计永远清零）"
+
+
+# ---------------- C-03：引擎是否真的订阅 ----------------
+
+@pytest.mark.asyncio
+async def test_engine_subscribes_ai_analysis():
+    """总线是"队列 + 消费循环"模型：publish 只入队，必须跑 run() 才分发。
+
+    这也解释了为什么"零订阅"能长期不被发现——即使订阅了，没有分发循环同样静默。
+    """
+    import asyncio
+
+    eng = TradingEngine(_FakeDB(), EventBus())
+    assert EventType.AI_ANALYSIS in eng.bus._subs, "引擎启动时必须注册订阅者"
+    task = asyncio.create_task(eng.bus.run())
+    try:
+        await eng.bus.publish(Event(EventType.AI_ANALYSIS,
+                                    {"snapshot": _snap(),
+                                     "result": {"regime": "range", "confidence": 0.8}},
+                                    source="test"))
+        for _ in range(50):
+            if eng.ai_linkage.latest:
+                break
+            await asyncio.sleep(0.02)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert eng.ai_linkage.latest.get("ai_mode") == "light", \
+        "引擎必须消费 AI_ANALYSIS（修复前零订阅，结论无人消费）"
+
+
+# ---------------- A-06：手动选策略退出 AI 接管 ----------------
+
+class _Eng:
+    def __init__(self):
+        self.name = "dual_ma"
+
+    async def select_strategy(self, name):
+        self.name = name
+        return {"name": name, "params": {}, "symbols": ["BTC/USDT"]}
+
+
+def _client(eng, db):
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[get_engine] = lambda: eng
+    app.dependency_overrides[get_db] = lambda: db
+    return TestClient(app)
+
+
+def test_manual_select_clears_ai_takeover():
+    db = _FakeDB()
+    db.kv["ai_trading_state"] = {"enabled": True, "mode": "grid", "updated_at": 1}
+    c = _client(_Eng(), db)
+    r = c.post("/api/trading/strategies/select", json={"name": "dual_ma"})
+    assert r.status_code == 200
+    assert r.json().get("ai_takeover_cleared") is True
+    st = db.kv["ai_trading_state"]
+    assert st["enabled"] is False and st["mode"] == "manual"
+    assert st["manual_override"] is True and st["manual_strategy"] == "dual_ma"
+
+
+@pytest.mark.asyncio
+async def test_restore_skips_when_manual_override():
+    """重启时不得把手动选择覆盖回 ai_trader。"""
+    db = _FakeDB()
+    db.kv["ai_trading_state"] = {"enabled": False, "manual_override": True,
+                                 "mode": "manual"}
+    eng = TradingEngine(db, EventBus())
+    eng.symbols = ["BTC/USDT"]
+    eng.symbol = "BTC/USDT"
+    await eng._restore_contract_and_ai_state()
+    assert eng.strategy.name != "ai_trader", "手动选择优先于 AI 接管恢复"
+
+
+def test_manual_select_keeps_updated_at_fresh():
+    db = _FakeDB()
+    c = _client(_Eng(), db)
+    before = int(time.time())
+    c.post("/api/trading/strategies/select", json={"name": "ai_trend"})
+    assert db.kv["ai_trading_state"]["updated_at"] >= before
