@@ -606,6 +606,23 @@ async def _attach_htf_sr(engine, snap: dict) -> None:
     await attach_htf_sr(engine, snap, timeout=_ANALYZE_FETCH_TIMEOUT)
 
 
+async def _record_ai_analysis(engine, snap: dict, result: dict) -> None:
+    """把 AI 结论喂给消费端（2026-10-22）。
+
+    为什么不能只依赖事件总线：`EventBus` 是"队列 + run() 循环"模型，
+    **引擎未启动时没有消费者**——而"先看 AI 解读、再决定是否启动引擎"是正常用法，
+    此时结论会静默丢失（实测 samples 恒为 0）。这里直接喂，引擎运行时总线那条路
+    也在跑，靠 `AILinkage` 的签名去重保证不双计。
+    任何异常都自吞：留痕失败不得影响解读本身。
+    """
+    try:
+        link = getattr(engine, "ai_linkage", None)
+        if link is not None and isinstance(result, dict):
+            await link.record(snap, result, source="api")
+    except Exception:  # noqa: BLE001
+        log.debug("[ai] 记录分析结论失败（忽略）", exc_info=True)
+
+
 @router.post("/analyze")
 async def analyze_now(payload: dict = {}, engine=Depends(get_engine)):
     """AI 行情解读：可选指定品种/周期，默认引擎当前品种/周期。
@@ -712,6 +729,7 @@ async def analyze_now(payload: dict = {}, engine=Depends(get_engine)):
              "data_source": snap_source, "htf": htf_info})
         _mark_degraded(cached.get("_perf"), degraded)
         log.info("[ai] 解读命中缓存（%s %s）", key[0], key[1])
+        await _record_ai_analysis(engine, snap, cached)
         return {"ok": True, "result": cached}
 
     # 上下文（持仓/近期交易）：短超时 + 失败降级，绝不因交易所抖动拖死解读
@@ -761,6 +779,7 @@ async def analyze_now(payload: dict = {}, engine=Depends(get_engine)):
             "cached": False,
         }
         _cache_put(key, result)
+        await _record_ai_analysis(engine, snap, result)
         return {"ok": True, "result": result}
     except AINotConfigured as e:
         raise HTTPException(status_code=400, detail=str(e))

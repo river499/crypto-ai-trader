@@ -49,6 +49,12 @@ class AILinkage:
         self._loaded = False
         self._count = 0
         self._agree = 0
+        # 2026-10-22：签名去重。同一次分析可能被"总线订阅"和"HTTP 端点直喂"两条路
+        # 各记一次（引擎运行时时总线消费 + 端点也喂），不去重会把样本数翻倍、
+        # 一致率失真。
+        self._last_sig: tuple | None = None
+        self._last_sig_ts: float = 0.0
+        self._dedupe_window = 5.0
 
     # ---------------- 订阅入口 ----------------
     async def on_analysis(self, event: Event) -> None:
@@ -64,7 +70,7 @@ class AILinkage:
             log.debug("[ai-link] 处理 AI_ANALYSIS 失败（忽略）: %s", e)
 
     # ---------------- 核心 ----------------
-    async def record(self, snap: dict, result: dict) -> dict:
+    async def record(self, snap: dict, result: dict, source: str = "bus") -> dict:
         """记一条分析结论，返回落库的最新状态（也便于单测直接调用）。"""
         await self._ensure_loaded()
         symbol = str(snap.get("symbol") or "")
@@ -75,6 +81,13 @@ class AILinkage:
         ev = _f((math_ or {}).get("expected_value_pct"), 0.0)
         plan = result.get("trade_plan") if isinstance(result.get("trade_plan"), dict) else None
 
+        # 签名去重（窗口 5s）：同一结论不重复入账
+        sig = (symbol, regime, bias, round(conf, 3), round(ev, 6))
+        now_ts = time.time()
+        if sig == self._last_sig and (now_ts - self._last_sig_ts) < self._dedupe_window:
+            return {**self.latest, "deduped": True}
+        self._last_sig, self._last_sig_ts = sig, now_ts
+
         rules_mode = self._rules_mode(snap)
         ai_mode = self._regime_to_mode(regime, bias, conf)
         agree = (rules_mode == ai_mode) if (ai_mode and rules_mode) else None
@@ -84,7 +97,7 @@ class AILinkage:
             "regime": regime or None, "bias": bias or None,
             "confidence": round(conf, 3), "expected_value_pct": round(ev, 6),
             "ai_mode": ai_mode, "rules_mode": rules_mode, "agree": agree,
-            "trade_plan": plan,
+            "trade_plan": plan, "source": source,
         }
         self._count += 1
         if agree:

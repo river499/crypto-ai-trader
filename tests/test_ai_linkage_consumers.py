@@ -98,8 +98,9 @@ async def test_low_confidence_yields_no_mode():
 async def test_attribution_capped_and_reloaded():
     db = _FakeDB()
     link = AILinkage(db, EventBus())
+    # 2026-10-22：必须用**不同签名**（置信度微变），否则会被签名去重合并成一条
     for i in range(205):
-        await link.record(_snap(), {"regime": "range", "confidence": 0.9})
+        await link.record(_snap(), {"regime": "range", "confidence": 0.5 + i * 0.001})
     assert len(link.attribution) == 200, "台账必须有上限，防 KV 无限膨胀"
     link2 = AILinkage(db, EventBus())          # 模拟重启：从 KV 载入
     await link2._ensure_loaded()
@@ -186,3 +187,54 @@ def test_manual_select_keeps_updated_at_fresh():
     before = int(time.time())
     c.post("/api/trading/strategies/select", json={"name": "ai_trend"})
     assert db.kv["ai_trading_state"]["updated_at"] >= before
+
+
+# ---------------- 去重 + 端点直喂（2026-10-22） ----------------
+
+@pytest.mark.asyncio
+async def test_dedupe_same_signature_within_window():
+    """同一次分析被"总线 + 端点"各喂一次时，只能计一条（否则一致率失真）。"""
+    link = AILinkage(_FakeDB(), EventBus())
+    res = {"regime": "range", "confidence": 0.8}
+    await link.record(_snap(), res, source="bus")
+    again = await link.record(_snap(), res, source="api")
+    assert again.get("deduped") is True
+    assert link.state()["samples"] == 1
+
+
+@pytest.mark.asyncio
+async def test_dedupe_expires_after_window():
+    link = AILinkage(_FakeDB(), EventBus())
+    res = {"regime": "range", "confidence": 0.8}
+    await link.record(_snap(), res)
+    link._last_sig_ts -= 10.0            # 模拟窗口过期
+    await link.record(_snap(), res)
+    assert link.state()["samples"] == 2, "超出窗口后同结论应重新记账（是两次真实分析）"
+
+
+@pytest.mark.asyncio
+async def test_endpoint_helper_records_without_bus():
+    """引擎未启动（总线不消费）时，HTTP 端点也必须把结论落下来。"""
+    from web.api.ai import _record_ai_analysis
+
+    class _Eng:
+        def __init__(self):
+            self.ai_linkage = AILinkage(_FakeDB(), EventBus())
+
+    eng = _Eng()
+    await _record_ai_analysis(eng, _snap(), {"regime": "range", "confidence": 0.8})
+    assert eng.ai_linkage.latest.get("ai_mode") == "light"
+    assert eng.ai_linkage.latest.get("source") == "api"
+
+
+@pytest.mark.asyncio
+async def test_endpoint_helper_never_raises():
+    from web.api.ai import _record_ai_analysis
+
+    class _Bad:
+        class ai_linkage:
+            @staticmethod
+            async def record(*a, **k):
+                raise RuntimeError("boom")
+
+    await _record_ai_analysis(_Bad(), _snap(), {"regime": "range"})   # 不抛
