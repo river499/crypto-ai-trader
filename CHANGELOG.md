@@ -74,6 +74,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/
 - 2267 → **2509**（+242），`ruff` 全仓库 **0 error**
 - 另修一处长期误报：`test_factor_miner_repro_from_ledger` 用 `dev == 0.0` 比浮点求和（实测差 4 ULP）→ 改 `<= 1e-12`
 
+### Added — AI 限价挂单能力（默认关闭）+ 合约真实成本重评（2026-10-22）
+- **能力**：`ai_trader` 新增 `limit_offset_pct`（0=关闭=市价，>0=开仓限价让价）。
+  实现在 `ai_trader.on_candle`（**所有 AI 模式的唯一出口**）⇒ 单点改动覆盖 4 个模式。
+  - 安全契约：**只对开仓限价**；止损/平仓/加仓一律保持市价
+    （判定用持仓状态，不解析 reason 文本）—— 避免"挂单撤不掉"造成尾部风险、
+    以及加仓时"摊薄均价"记账错位。
+  - 默认值 0 ⇒ **行为与改动前完全一致**；限价单有效期由内核 `_LIMIT_MAX_TRIES`(3根) 控制。
+  - 测试：`tests/test_ai_limit_order.py`（6 例，锁死默认关闭/只限开仓/平仓保持市价等）。
+- **实验 1｜限价挂单的真实影响**（`scripts/research_limit_and_contract.py`）：
+  - **限价在当前实现下是净损失**：趋势策略 BTC1h 市价 **+6.69%** → 0.05% **+1.31%** → 0.10% **+0.85%**
+    （趋势策略靠及时入场，让价挂单错过开仓区间）⇒ **默认保持关闭**。
+- **实验 2｜合约口径真实成本重评**（maker 0.02%/taker 0.05% + 真实资金费序列）：
+  - **策略排序与现货相反**：`ai_martin` 最好（ETH 3× **+14.19%**，资金费 **-9.20 = 收取**）、
+    `ai_grid` 最差（ETH 3× **-12.71%**）
+  - ⇒ 多空双向策略能**收取**资金费、单边策略被吃掉；
+    **上一轮"合约 3× 更差"只是现货 `ai_trend` 单边持仓的结论，不能外推全模式**。
+  - ⇒ 任何合约方案必须按真实成本**单独**评估，不能沿用现货结论。
+
+### Fixed — 参数取值非法时静默失败（2026-10-22，P1）
+- **现象**：`base.update_params` 中，取值不在 schema `choices` 内时**只**追加
+  `param_warnings`、**不打日志** ⇒ 用户设错值时界面无任何提示，实际跑默认值。
+  实测：`ai_trader` 的 `mode` 传 `"ai_light"`（合法值是 light/trend/grid/martin）
+  ⇒ 静默退回 `auto`，4 组回测结果**完全相同**，一度让人误判"限价功能没生效"。
+- **修法**：choices 分支补 `log.warning`（与"未知键"分支对齐），提示里带上合法取值集合。
+- 这正是仓库自己定义的 B5 红线「不许静默失败」的漏网分支。
+
 ### Added — 门禁「定向测试」中间档（2026-10-22，P0 流程修复）
 - **起因**：本轮真实事故 —— 在 `backtest/fast_engine.py` 插入 helper 时锚点取
   `def run_backtest_fast(`，helper 被插到 `@research_scope` **装饰器之后**

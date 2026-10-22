@@ -11,6 +11,7 @@
 """
 import argparse
 import os
+import pathlib
 import subprocess
 import sys
 from pathlib import Path
@@ -67,9 +68,32 @@ _TARGET_TEST_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 
+def _pytest_ignored_tests() -> set[str]:
+    """读取 `tests/conftest.py` 的 `collect_ignore` 名单（单一事实来源）。
+
+    ⚠️ `collect_ignore` **只在按目录收集时生效**；**显式指定文件路径**时 pytest
+    仍会导入该文件。`tests/test_ai_guards.py` 是**脚本**（模块级 `sys.exit()`），
+    被显式指定导入 ⇒ `SystemExit: 0` ⇒ pytest INTERNALERROR（exit=3）。
+    ⇒ 定向档必须排除这些"脚本式"文件。
+    """
+    import re
+    cf = ROOT / "tests" / "conftest.py"
+    if not cf.exists():
+        return set()
+    try:
+        text = cf.read_text(encoding="utf-8")
+    except OSError:
+        return set()
+    m = re.search(r"collect_ignore\s*=\s*\[(.*?)\]", text, re.S)
+    if not m:
+        return set()
+    return {x.strip().strip("'\"") for x in m.group(1).split(",") if x.strip()}
+
+
 def pick_target_tests(staged_files: list[str]) -> list[str]:
     """返回本次暂存改动应当触发的测试文件（存在才返回；空列表=不跑）。"""
     import glob
+    ignored = _pytest_ignored_tests()
     picked: set[str] = set()
     for f in staged_files:
         if not f.endswith(".py"):
@@ -79,6 +103,9 @@ def pick_target_tests(staged_files: list[str]) -> list[str]:
                 continue
             for pat in patterns:
                 picked.update(glob.glob(str(ROOT / "tests" / f"{pat}*.py")))
+    # 排除"脚本式"测试文件（conftest.collect_ignore 名单）——显式指定路径时
+    # pytest 仍会导入它们，模块级 sys.exit() 会让整个 pytest INTERNALERROR。
+    picked = {x for x in picked if pathlib.Path(x).name not in ignored}
     return sorted(picked)
 
 

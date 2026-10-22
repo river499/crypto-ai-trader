@@ -133,6 +133,14 @@ class Strategy(ABC):
                     if choices and str(v) not in choices:
                         self.param_warnings.append(
                             f"参数 {k!r} 的取值 {v!r} 不在允许集合 {choices}（已忽略）")
+                        # 2026-10-22：原先只记 param_warnings、**不打日志** ⇒ 用户设错值
+                        # （例：ai_trader 的 mode 传 "ai_light"，而合法值是
+                        # light/trend/grid/martin）时**界面无任何提示**，实际跑的是默认值。
+                        # 这正是仓库自己定义的 B5 红线「不许静默失败」的漏网分支
+                        # （未知键分支有 log.warning，choices 分支没有）。补齐。
+                        log.warning(
+                            "[strategy] %s 参数 %r 的取值 %r 不在允许集合 %s（已忽略，实际未生效）",
+                            self.name, k, v, choices)
                         continue
                     v = str(v)
                 if t == "float" and v != v:      # NaN：钳制会把它悄悄留在参数里

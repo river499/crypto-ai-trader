@@ -761,6 +761,9 @@ class AITraderStrategy(Strategy):
         "stop_pct": 0.0,
         "tp_pct": 0.0,
         "size_pct": 0.0,
+        # 限价挂单（0 = 关闭，保持市价；>0 = 开仓挂单的让价比例）
+        # 2026-10-22：只有开仓会限价化；止损/平仓/加仓一律市价（见 _apply_limit_order）
+        "limit_offset_pct": 0.0,
     }
     param_schema = {
         "mode": {"type": "str", "choices": ["auto", "light", "trend", "grid", "martin"],
@@ -773,6 +776,8 @@ class AITraderStrategy(Strategy):
                    "label": "统一止盈(0=跟随子策略)"},
         "size_pct": {"type": "float", "min": 0.0, "max": 1.0,
                      "label": "统一单次仓位(0=跟随子策略)"},
+        "limit_offset_pct": {"type": "float", "min": 0.0, "max": 0.05,
+                             "label": "开仓限价让价(0=市价)"},
     }
 
     _MAP = {"light": AILightStrategy, "trend": AITrendStrategy,
@@ -878,7 +883,35 @@ class AITraderStrategy(Strategy):
         if sig is not None:
             sig.strategy = self.name
             sig.reason = f"[{self._sub_mode}] {sig.reason}"
+            self._apply_limit_order(sig, ctx, pos)
         return sig
+
+    def _apply_limit_order(self, sig: Signal, ctx: dict, pos: float) -> None:
+        """把**开仓**信号改成限价挂单；其余情况不动（安全第一）。
+
+        为什么只限价化开仓：
+        - 止损/平仓挂限价 ⇒ 撤单不及时会把风险敞口留在场上，尾部风险不可控；
+        - 加仓挂限价 ⇒ 成交价与"摊薄均价"的记账口径会错位（引擎按成交价更新均价）。
+
+        判定用**持仓状态**（ctx.position），不解析 reason 文本（文本会变、不可靠）：
+        无仓 ⇒ 开仓（可限价）；有仓 ⇒ 平仓或加仓（保持市价）。
+        """
+        offset = _f(self.params.get("limit_offset_pct"), 0.0)
+        if offset <= 0.0:
+            return                                   # 默认：完全保持市价行为
+        if getattr(sig, "order_type", "market") == "limit":
+            return                                   # 已经是限价（子策略自己发的）
+        if abs(pos) > 1e-12:
+            return                                   # 有仓 ⇒ 平仓或加仓 ⇒ 保持市价
+        px = _f(ctx.get("price"), 0.0)
+        if px <= 0.0:
+            return
+        if sig.side == "buy":
+            sig.limit_price = px * (1.0 - offset)
+        else:
+            sig.limit_price = px * (1.0 + offset)
+        sig.order_type = "limit"
+        sig.reason = f"{sig.reason}｜限价挂单(让价{offset:.2%})"
 
     def on_fill(self, symbol: str, side: str, price: float) -> None:
         if self._sub is not None:
