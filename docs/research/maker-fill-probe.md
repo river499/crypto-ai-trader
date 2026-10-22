@@ -86,19 +86,52 @@ fill_ratio = fill_ratio * max(0.0, queue_factor)
 已写入正确槽位并保留 `bin/hy2_client_<port>.json` ⇒ 重启时
 `web/main.py` 的 `rearm_local_proxy()` 能**自动恢复**（实测：杀掉进程后 rearm 成功拉起）。
 
-## 五、当前的阻塞（外部线路，非代码问题）
+## 五、当前的阻塞：**DNS 劫持 + 境外 IP 阻断**（非代码问题）
 
-18:38 起线路中断，诊断结果：
+18:38 起线路中断。分层诊断结果（2026-10-22 19:28）：
 
-| 检查 | 结果 |
+### 5.1 逐层定位
+
+| 层 | 检查 | 结果 |
+|---|---|---|
+| 国内 | `api.agnes-ai.cn` / `github.com` | ✅ 正常（46ms / 92ms） |
+| DNS | `www.okx.com` 解析 | ❌ **被污染成 `169.254.0.2`**（黑洞地址） |
+| DNS | `aws.okx.com`（模拟盘域名） | ❌ **解析失败**（gaierror） |
+| DNS | 换 3 个 resolver（223.5.5.5 / 119.29.29.29 / 8.8.8.8） | ❌ 全部返回污染值或失败 |
+| 直连 | `www.okx.com` / `www.binance.com` | ❌ Timeout |
+| 直连 | 机场节点 IP（443 / 50000 / 20000） | ❌ 全部 Timeout |
+| 隧道 | hysteria 握手 | ❌ 只有 `client mode`，**无 `connected to server`**（QUIC 握手失败） |
+
+### 5.2 结论
+
+1. **DNS 劫持在运营商/GFW 层**（换 resolver 无效 ⇒ 不是本机 DNS 配置问题）。
+   这与 `config/settings.py::normalize_proxy_url` 注释里记录的老问题一致：
+   *"本机 DNS 常被污染/劫持（2026-09-27 实测 `www.okx.com → 169.254.0.2`）"*。
+2. **访问交易所必须用代理**（域名由代理侧解析 = `socks5h://`）——
+   这也解释了为什么**加速器打通时一切正常**（12/12 节点 + OKX API + 实时行情）。
+3. 但**代理本身现在也起不来**：到机场节点的 **UDP/QUIC 通道被掐断**（握手无 `connected to server`）。
+   ⇒ 代理依赖的境外链路与交易所域名，**被同时阻断**。
+
+### 5.3 由此纠正的一个错误建议
+
+我此前建议"开 OKX 模拟盘 key，模拟盘国内直连也能通，可绕开机场线路"——**这是错的**：
+实测 `aws.okx.com`（模拟盘域名）**DNS 解析直接失败**，`www.okx.com` 被污染。
+⇒ 模拟盘与实盘**共用同一套被阻断的域名**，换 key 不能绕开网络封锁。
+
+**真正的前置条件只有一个：一条可用的代理线路**（机场节点恢复，或换其他机场/自建）。
+
+### 5.4 已尝试且无效的路径（避免重复劳动）
+
+| 尝试 | 结果 |
 |---|---|
-| 直连 `api.agnes-ai.cn` / `github.com` | ✅ 正常（46ms / 92ms） |
-| 直连 `www.okx.com` / `www.binance.com` | ❌ Timeout |
-| 直连机场节点 IP（TCP 443/50000/20000） | ❌ 全部 Timeout |
-| hysteria 隧道 | ✅ 能连上节点，但隧道内 → okx 不通（`no connection is alive`） |
+| 内置加速器 hysteria2 逐节点切换（12 个） | ❌ 全部不通 |
+| Clash/FlClash `mixed-port: 7890` | ❌ 内核未运行（只有 HelperService） |
+| 旧节点 `hysteria` 的 7893 | ❌ 握手被重置（WinError 10054） |
+| 走代理推 github | ❌ 隧道本身已断 |
+| 换 DNS resolver（3 个） | ❌ 无效（劫持在更上层） |
+| 模拟盘域名直连 | ❌ DNS 解析失败 |
 
-⇒ **本地网络对境外 IP 的整体阻断在生效**（国内服务正常、境外全断）。
-代码侧已无可做；`schedule-2a000f8d` 每 17 分钟自动重试，线路恢复即自动执行实测。
+`schedule-2a000f8d` 每 13 分钟自动重试「测网络 → 推送 → 代理恢复 → 实测 → 写文档 → 提交」。
 
 ### 附带解决的真问题：密钥与环境绑定
 
