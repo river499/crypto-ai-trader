@@ -419,3 +419,26 @@ async def decide(body: DecideIn, db=Depends(get_db), engine=Depends(get_engine))
             st["params_error"] = decision.get("apply_error", "")
         await db.kv_json_set(_KV_KEY, st)
     return {"ok": True, "decision": decision}
+
+@router.get("/contract-plan")
+async def contract_plan(symbol: str = "BTC/USDT", timeframe: str = "1h",
+                        engine=Depends(get_engine)):
+    """📊 合约口径 AI 方案评估（真实成本 + 部署门槛）。
+
+    为什么单独一个端点：2026-10-22 的研究结论是
+    **合约口径下策略排序与现货相反**（多空双向能收资金费、单边策略被吃掉），
+    且**现货结论不能外推到合约**。所以合约方案必须按合约语义
+    （可做空 + 杠杆 + 保证金 + 资金费）与**真实成本**
+    （maker/taker 分费率 + 真实资金费序列）单独评估。
+
+    返回 `recommendation=None` 表示**没有组合通过部署门槛** ⇒ 不建议启用合约 AI 交易
+    （诚实拒绝：不"挑一个最好的"充数）。
+    """
+    from backtest.data_loader import load_klines_cached
+    from engine.contract_ai_plan import evaluate_contract_modes
+    try:
+        df = await load_klines_cached("binance", symbol, timeframe, limit=3000)
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": f"行情不可用：{type(e).__name__}", "results": []}
+    rep = await evaluate_contract_modes(df, symbol=symbol, timeframe=timeframe)
+    return {"ok": True, **rep}

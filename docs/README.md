@@ -122,6 +122,7 @@
 
 
 ### 研究结论（可复现实验）
+- [`research/limit-at-levels.md`](research/limit-at-levels.md) —— 限价单**挂支撑/阻力位**是否优于市价（结论：无收益增量，胜0/平11/负1；复现 `scripts/research_limit_at_levels.py`）
 - [`research/limit-and-contract-cost.md`](research/limit-and-contract-cost.md) —— **限价挂单**的真实影响 + **合约口径**真实成本重评（复现 `scripts/research_limit_and_contract.py`）
 - [`research/realistic-cost-experiment.md`](research/realistic-cost-experiment.md) —— **真实成本**实验：打开内核已实现的 maker/taker 分费率、成交量参与率、真实资金费后重跑结论（复现 `scripts/research_realistic_cost.py`）
 - [`research/ai-trend-robustness.md`](research/ai-trend-robustness.md) —— `ai_trend` 参数**稳健性**扫描（看平台期，不是找最优；复现 `scripts/research_ai_trend_robustness.py`）

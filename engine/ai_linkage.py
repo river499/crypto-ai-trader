@@ -184,14 +184,84 @@ class AILinkage:
 
     # ---------------- 对外视图 ----------------
     def state(self) -> dict:
-        """供 API/UI：最新结论 + 对账统计（一致率只在有可比样本时给出）。"""
+        """供 API/UI：最新结论 + 对账统计（一致率只在有可比样本时给出）。
+
+        2026-10-22（item 3）：一致率此前是**裸比率**——既没有置信区间，也不知道
+        "样本够不够下结论"。一个 n=3 时 100% 的一致率和 n=300 时 100% 完全是两回事，
+        直接展示会误导决策。⇒ 补 **Wilson 置信区间** + **样本充分性/显著性判定**
+        （`significance`），让"AI 有没有增量"这个问题有统计意义上的答案。
+        """
         comparable = [r for r in self.attribution if r.get("agree") is not None]
         n = len(comparable)
         agree_n = sum(1 for r in comparable if r.get("agree") is True)
+        stat = _agreement_stats(agree_n, n)
         return {
             "latest": self.latest or None,
             "samples": self._count,
             "comparable": n,
             "agreement": round(agree_n / n, 4) if n else None,
+            "agreement_ci": stat["ci"],
+            "agreement_verdict": stat["verdict"],
+            "significance": stat,
             "attribution_tail": self.attribution[-10:],
         }
+
+# ---------------- 一致率的统计判定（2026-10-22 item 3） ----------------
+# 裸比率会误导：n=3 的 100% 与 n=300 的 100% 完全不同。这里用
+# **Wilson score 区间**（小样本也稳健）+ 与"随机一致基线"比较给出判定。
+#
+# 基线说明：AI 的 regime→mode 映射与规则口径（ai_trader._pick）在多数行情下
+# 本就会给出相同答案（两者共享趋势强度/带宽阈值）⇒ "一致"不等于"有增量"。
+# 因此判定用**保守基线** 0.5（随机猜测），并且**要求样本量足够**才给结论。
+MIN_COMPARABLE = 30          # 低于此样本量：不给统计结论，只提示"样本不足"
+CONFIDENCE_Z = 1.96          # 95% 双侧
+
+
+def _wilson_ci(successes: int, n: int, z: float = CONFIDENCE_Z) -> tuple[float, float]:
+    """Wilson score 置信区间（n=0 ⇒ (0.0, 1.0)）。"""
+    if n <= 0:
+        return (0.0, 1.0)
+    p = successes / n
+    z2 = z * z
+    denom = 1.0 + z2 / n
+    center = (p + z2 / (2 * n)) / denom
+    margin = (z / denom) * ((p * (1 - p) / n + z2 / (4 * n * n)) ** 0.5)
+    return (max(0.0, center - margin), min(1.0, center + margin))
+
+
+def _agreement_stats(successes: int, n: int,
+                     min_comparable: int = MIN_COMPARABLE) -> dict:
+    """一致率的统计判定。
+
+    返回：
+        {"n":, "successes":, "rate":, "ci": [lo, hi],
+         "baseline": 0.5, "significant": bool|None, "verdict": str}
+    """
+    if n <= 0:
+        return {"n": 0, "successes": 0, "rate": None, "ci": [0.0, 1.0],
+                "baseline": 0.5, "significant": None,
+                "verdict": "暂无可比样本（AI 尚未给出可与规则口径比较的模式判断）"}
+    lo, hi = _wilson_ci(successes, n)
+    rate = successes / n
+    if n < min_comparable:
+        return {"n": n, "successes": successes, "rate": round(rate, 4),
+                "ci": [round(lo, 4), round(hi, 4)], "baseline": 0.5,
+                "significant": None,
+                "verdict": f"样本不足（{n}/{min_comparable}）：一致率 {rate * 100:.0f}%，"
+                           f"95% 区间 [{lo * 100:.0f}%, {hi * 100:.0f}%]——"
+                           "区间跨过 50% ⇒ 尚不能判断 AI 有无增量"}
+    # 95% 区间下界是否高于基线 0.5 ⇒ 显著优于随机
+    significant = lo > 0.5
+    if significant:
+        verdict = (f"样本 {n} 条：一致率 {rate * 100:.0f}%，95% 区间 "
+                   f"[{lo * 100:.0f}%, {hi * 100:.0f}%] **显著高于随机基线 50%**")
+    elif hi < 0.5:
+        verdict = (f"样本 {n} 条：一致率 {rate * 100:.0f}%，95% 区间 "
+                   f"[{lo * 100:.0f}%, {hi * 100:.0f}%] **显著低于随机基线 50%**")
+    else:
+        verdict = (f"样本 {n} 条：一致率 {rate * 100:.0f}%，95% 区间 "
+                   f"[{lo * 100:.0f}%, {hi * 100:.0f}%] **与随机基线 50% 无显著差异**"
+                   "（⇒ AI 与规则口径的判断没有可证明的增量）")
+    return {"n": n, "successes": successes, "rate": round(rate, 4),
+            "ci": [round(lo, 4), round(hi, 4)], "baseline": 0.5,
+            "significant": significant, "verdict": verdict}

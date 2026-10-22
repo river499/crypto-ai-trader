@@ -724,4 +724,16 @@ def needs_sr(name: str, strategy) -> bool:
         executor = spec.get("executor") or name
     if executor == "price_action":
         return True
-    return "price_action" in (getattr(strategy, "managed_executors", None) or [])
+    if "price_action" in (getattr(strategy, "managed_executors", None) or []):
+        return True
+    # 2026-10-22：策略**自报**需要 S/R（如 ai_trader 的"挂支撑/阻力位"限价模式）。
+    # 此前只有 price_action 系策略会注入 sr ⇒ ai_trader 的 ctx 永远没有 sr
+    # ⇒ 关键位限价永远退化成市价（实验里表现为"与市价逐位相同"）。
+    # 契约：策略实现 `needs_sr_data()` 返回 True 即视为需要（可选，默认 False）。
+    hook = getattr(strategy, "needs_sr_data", None)
+    if callable(hook):
+        try:
+            return bool(hook())
+        except Exception:  # noqa: BLE001  自报失败不该拖垮回测
+            return False
+    return False

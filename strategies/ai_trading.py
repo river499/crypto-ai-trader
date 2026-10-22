@@ -764,6 +764,11 @@ class AITraderStrategy(Strategy):
         # 限价挂单（0 = 关闭，保持市价；>0 = 开仓挂单的让价比例）
         # 2026-10-22：只有开仓会限价化；止损/平仓/加仓一律市价（见 _apply_limit_order）
         "limit_offset_pct": 0.0,
+        # 挂关键位模式（2026-10-22 item 2）：1 = 开仓限价挂在支撑/阻力位（被动成交），
+        # 0 = 沿用「现价 ± 让价」。实验证明让价模式是净损失，挂在关键位才是正解。
+        "limit_at_levels": 0,
+        # 关键位与现价的最大距离（超出则放弃挂单、保持市价）——避免"挂到够不着的位置"
+        "limit_max_distance_pct": 0.02,
     }
     param_schema = {
         "mode": {"type": "str", "choices": ["auto", "light", "trend", "grid", "martin"],
@@ -778,6 +783,10 @@ class AITraderStrategy(Strategy):
                      "label": "统一单次仓位(0=跟随子策略)"},
         "limit_offset_pct": {"type": "float", "min": 0.0, "max": 0.05,
                              "label": "开仓限价让价(0=市价)"},
+        "limit_at_levels": {"type": "int", "min": 0, "max": 1,
+                            "label": "挂支撑/阻力位(1=开)"},
+        "limit_max_distance_pct": {"type": "float", "min": 0.0, "max": 0.2,
+                                   "label": "关键位最大距离"},
     }
 
     _MAP = {"light": AILightStrategy, "trend": AITrendStrategy,
@@ -886,6 +895,15 @@ class AITraderStrategy(Strategy):
             self._apply_limit_order(sig, ctx, pos)
         return sig
 
+    def needs_sr_data(self) -> bool:
+        """是否需要 S/R（支撑/阻力）数据——仅"挂关键位限价"模式需要。
+
+        契约（2026-10-22）：回测引擎 `backtest/_matching.py::needs_sr` 会调用本方法，
+        返回 True 时把 `indicators["sr"]` 注入 ctx。默认（限价关闭）⇒ False，
+        **不增加任何回测开销**。
+        """
+        return bool(self.params.get("limit_at_levels"))
+
     def _apply_limit_order(self, sig: Signal, ctx: dict, pos: float) -> None:
         """把**开仓**信号改成限价挂单；其余情况不动（安全第一）。
 
@@ -897,7 +915,8 @@ class AITraderStrategy(Strategy):
         无仓 ⇒ 开仓（可限价）；有仓 ⇒ 平仓或加仓（保持市价）。
         """
         offset = _f(self.params.get("limit_offset_pct"), 0.0)
-        if offset <= 0.0:
+        at_levels = bool(self.params.get("limit_at_levels"))
+        if offset <= 0.0 and not at_levels:
             return                                   # 默认：完全保持市价行为
         if getattr(sig, "order_type", "market") == "limit":
             return                                   # 已经是限价（子策略自己发的）
@@ -906,12 +925,62 @@ class AITraderStrategy(Strategy):
         px = _f(ctx.get("price"), 0.0)
         if px <= 0.0:
             return
+        if at_levels:
+            lv = self._level_limit_price(sig.side, ctx, px)
+            if lv is None:
+                return                               # 无有效关键位 ⇒ 保持市价（不乱挂）
+            sig.limit_price = lv
+            sig.order_type = "limit"
+            sig.reason = f"{sig.reason}｜限价挂关键位({lv:.6g})"
+            return
         if sig.side == "buy":
             sig.limit_price = px * (1.0 - offset)
         else:
             sig.limit_price = px * (1.0 + offset)
         sig.order_type = "limit"
         sig.reason = f"{sig.reason}｜限价挂单(让价{offset:.2%})"
+
+    def _level_limit_price(self, side: str, ctx: dict, px: float) -> Optional[float]:
+        """算出"挂关键位"的限价；不可用时返回 None（⇒ 保持市价）。
+
+        规则：
+        - 买入 ⇒ 挂在**最近的支撑位下方**（支撑是价格回落会到的地方）；
+        - 卖出 ⇒ 挂在**最近的阻力位上方**；
+        - 关键位必须与现价**同侧**（买要低于现价、卖要高于现价）；
+        - 与现价距离超过 `limit_max_distance_pct` ⇒ 放弃（挂太远够不着）。
+        """
+        sr = (ctx.get("indicators") or {}).get("sr") or {}
+        if not isinstance(sr, dict):
+            return None
+        max_dist = _f(self.params.get("limit_max_distance_pct"), 0.02)
+        if max_dist <= 0:
+            return None
+        if side == "buy":
+            cands = [x for x in (sr.get("support_levels") or [])
+                     if isinstance(x, (int, float)) and 0 < x < px]
+            if not cands:
+                sup = sr.get("support")
+                if isinstance(sup, (int, float)) and 0 < sup < px:
+                    cands = [float(sup)]
+            if not cands:
+                return None
+            level = max(cands)                       # 最近的支撑（价格下方最高的那档）
+        else:
+            cands = [x for x in (sr.get("resistance_levels") or [])
+                     if isinstance(x, (int, float)) and x > px]
+            if not cands:
+                res = sr.get("resistance")
+                if isinstance(res, (int, float)) and res > px:
+                    cands = [float(res)]
+            if not cands:
+                return None
+            level = min(cands)                       # 最近的阻力
+        if abs(level - px) / px > max_dist:
+            return None                              # 太远，够不着
+        # 挂在关键位**外侧**：买在支撑下方一点点、卖在阻力上方一点点
+        # （否则贴价成交就退化成市价单，失去被动成交的意义）
+        tick = max(abs(level) * 1e-4, 1e-8)
+        return float(level - tick) if side == "buy" else float(level + tick)
 
     def on_fill(self, symbol: str, side: str, price: float) -> None:
         if self._sub is not None:
