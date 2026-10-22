@@ -52,6 +52,36 @@ def get_staged_files() -> list[str]:
     return [line.strip() for line in r.stdout.splitlines() if line.strip()]
 
 
+# ---- 定向测试映射（pre-commit 中间档，2026-10-22）----
+# 暂存了逻辑代码时，按路径挑出**相关**测试模块跑一遍（秒级，不是全量）。
+# 目的是补上「pre-commit 只做 lint、不验证测试 ⇒ 坏逻辑能进提交」这个缺口。
+# 映射是**保守**的：没命中映射的目录一律不跑（交由 CI 全量 pytest 兜底），
+# 避免误跑/慢跑。命名约定：tests/test_<被测模块关键词>*.py。
+_TARGET_TEST_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("backtest/", ("test_backtest", "test_factor_liveness_scope")),
+    ("strategies/", ("test_strategy", "test_ai_", "test_indicator")),
+    ("engine/", ("test_engine", "test_risk", "test_order",
+                 "test_protective", "test_portfolio", "test_monitor")),
+    ("exchange/", ("test_exchange", "test_contract_size")),
+    ("core/", ("test_contract", "test_core")),
+)
+
+
+def pick_target_tests(staged_files: list[str]) -> list[str]:
+    """返回本次暂存改动应当触发的测试文件（存在才返回；空列表=不跑）。"""
+    import glob
+    picked: set[str] = set()
+    for f in staged_files:
+        if not f.endswith(".py"):
+            continue
+        for prefix, patterns in _TARGET_TEST_PATTERNS:
+            if not f.startswith(prefix):
+                continue
+            for pat in patterns:
+                picked.update(glob.glob(str(ROOT / "tests" / f"{pat}*.py")))
+    return sorted(picked)
+
+
 def build_steps(skip_pytest: bool = False, skip_backtest: bool = False,
                 staged: bool = False) -> list[tuple[str, list[str]]]:
     # 性能基线门禁：fast 链（本地/pre-commit）用 --quick——跳过 100k/批量两条
@@ -84,6 +114,14 @@ def build_steps(skip_pytest: bool = False, skip_backtest: bool = False,
         else:
             # 本次未碰 index.html：跳过全量 E7 基线（他人 WIP 的红线不阻塞本提交）
             steps.append(("check_redlines(skip-e7)", [PY, "-c", "import sys; sys.exit(0)"]))
+        # 中间档：暂存了逻辑代码 ⇒ 跑**相关**测试模块（秒级）。
+        # 起因：2026-10-22 在 fast_engine.py 插入 helper 时抢走了 @research_scope 装饰器，
+        # 坏代码因 pre-commit 不跑测试而直接进提交，直到门禁全量 pytest 才暴露。
+        target_tests = pick_target_tests(staged_files)
+        if target_tests:
+            steps.append(("pytest(targeted)",
+                          [PY, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                           "--no-cov", *target_tests]))
     else:
         steps.append(("ruff", [PY, "-m", "ruff", "check", *RUFF_DIRS]))
         steps.append(("check_redlines", [PY, str(ROOT / "scripts" / "check_redlines.py")]))
