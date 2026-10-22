@@ -201,6 +201,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/
   代理持久化到 \data/proxy_config.json\ ⇒ 重启自动恢复；
   详见 \docs/research/maker-fill-probe.md\。
 
+### Added — 模拟盘凭据前端配置 + 一键密钥环境自检（2026-10-22）
+- 交易所设置卡片新增「模拟盘凭据（独立槽，不覆盖实盘）」区：状态徽章、
+  填写/保存按钮、**「检查密钥环境」**按钮。
+- 新增 GET /api/exchanges/testnet-credentials：只返回各所 has_api_key/has_secret，
+  **绝不返回密钥内容**（有测试锁住）。
+- 背景：交易所 API Key 与环境绑定（实盘 key 跑模拟盘报 50101）；
+  此前只有 API 没有界面 ⇒ 用户必须手敲 curl 才能开模拟盘演练。
+
 ### Added — 门禁「定向测试」中间档（2026-10-22，P0 流程修复）
 - **起因**：本轮真实事故 —— 在 `backtest/fast_engine.py` 插入 helper 时锚点取
   `def run_backtest_fast(`，helper 被插到 `@research_scope` **装饰器之后**

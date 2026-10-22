@@ -145,6 +145,18 @@ class TestnetCredsIn(BaseModel):
         extra = "forbid"
 
 
+@router.get("/testnet-credentials")
+async def get_testnet_credentials(db: Database = Depends(get_db)):
+    """读取各交易所**模拟盘凭据的配置状态**（只返回有/无，绝不返回密钥）。"""
+    out = {}
+    for ex in ("binance", "okx", "bybit", "bitget"):
+        prefix = f"exchange_{ex}_testnet"
+        key = await db.kv_get_secret(f"{prefix}_api_key") or ""
+        sec = await db.kv_get_secret(f"{prefix}_secret") or ""
+        out[ex] = {"has_api_key": bool(key), "has_secret": bool(sec)}
+    return out
+
+
 @router.post("/testnet-credentials")
 async def save_testnet_credentials(body: TestnetCredsIn, db: Database = Depends(get_db)):
     """保存**模拟盘**凭据到独立槽位（`exchange_<ex>_testnet_*`）。

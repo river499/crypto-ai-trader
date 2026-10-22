@@ -2418,6 +2418,41 @@
                   <div><label class="mac-label" :for="'exPassword_'+ex">Password (OKX/Bitget 等)</label>
                     <input :id="'exPassword_'+ex" v-model="exKeys[ex].password" type="password" class="mac-input" placeholder="选填"/></div>
                 </div>
+                <div style="margin-top:12px;border-top:1px solid var(--border);padding-top:10px">
+                  <div class="flex items-center gap-2 flex-wrap">
+                    <span class="text-[length:var(--fs-caption)] font-semibold">模拟盘凭据（独立槽，不覆盖实盘）</span>
+                    <span class="pill" :class="exTestnet[ex].has_api_key?'green':'orange'">
+                      {{exTestnet[ex].has_api_key?'已配置':'未配置'}}
+                    </span>
+                    <button class="mac-btn btn-sm" style="padding:4px 10px"
+                            @click="toggleTestnet(ex)">{{exTestnetOpen[ex]?'收起':'填写模拟盘 key'}}</button>
+                    <button class="mac-btn btn-sm" style="padding:4px 10px"
+                            :disabled="exEnvBusy" @click="checkKeyEnv(ex)">{{exEnvBusy?'检查中…':'检查密钥环境'}}</button>
+                  </div>
+                  <p class="text-[length:var(--fs-caption)] text-slate-500 mt-2" style="line-height:var(--lh-read)">
+                    交易所 API Key <b>与所请求的环境绑定</b>：实盘 key 跑模拟盘会返回
+                    APIKey does not match current environment (50101)。
+                    填入模拟盘 key 后，「限价 maker 成交实测」等演练功能会自动使用它，
+                    <b>不会动到实盘凭据</b>。
+                  </p>
+                  <div v-if="exTestnetOpen[ex]" class="grid grid-cols-1 sm:grid-cols-3 gap-3 mt-3">
+                    <div><label class="mac-label" :for="'exTnKey_'+ex">模拟盘 API Key</label>
+                      <input :id="'exTnKey_'+ex" v-model="exTestnet[ex].api_key" type="password" class="mac-input"
+                        :placeholder="exTestnet[ex].has_api_key?'已保存 (留空不变)':'API Key'"/></div>
+                    <div><label class="mac-label" :for="'exTnSecret_'+ex">模拟盘 Secret</label>
+                      <input :id="'exTnSecret_'+ex" v-model="exTestnet[ex].secret" type="password" class="mac-input"
+                        :placeholder="exTestnet[ex].has_secret?'已保存 (留空不变)':'Secret'"/></div>
+                    <div><label class="mac-label" :for="'exTnPass_'+ex">模拟盘 Password</label>
+                      <input :id="'exTnPass_'+ex" v-model="exTestnet[ex].password" type="password" class="mac-input" placeholder="选填"/></div>
+                  </div>
+                  <div v-if="exTestnetOpen[ex]" class="flex gap-2 mt-3">
+                    <button class="mac-btn primary btn-sm" style="padding:4px 10px"
+                            :disabled="exTestnetBusy" @click="saveTestnetKeys(ex)">
+                      {{exTestnetBusy?'保存中…':'保存模拟盘凭据'}}
+                    </button>
+                  </div>
+                  <div v-if="exEnvMsg[ex]" class="ait-msg mt-2" :class="exEnvOk[ex]?'pos':'neg'">{{exEnvMsg[ex]}}</div>
+                </div>
               </div>
             </div>
             <div class="mt-4 text-[length:var(--fs-caption)] text-slate-500 leading-[var(--lh-read)]">
@@ -5447,7 +5482,17 @@ const app = createApp({
       config:'result', result:'result', monitor:'monitor',
       overfit:'tools', gridscan:'tools', compare:'tools', history:'history',
     };
-    const overfitLoading = ref(false);
+
+    // 2026-10-22：模拟盘凭据独立槽（不覆盖实盘）+ 密钥环境自检
+    const exTestnet = reactive({binance:{api_key:'',secret:'',password:'',has_api_key:false,has_secret:false},
+                                okx:{api_key:'',secret:'',password:'',has_api_key:false,has_secret:false},
+                                bybit:{api_key:'',secret:'',password:'',has_api_key:false,has_secret:false},
+                                bitget:{api_key:'',secret:'',password:'',has_api_key:false,has_secret:false}});
+    const exTestnetOpen = reactive({binance:false,okx:false,bybit:false,bitget:false});
+    const exTestnetBusy = ref(false);
+    const exEnvBusy = ref(false);
+    const exEnvMsg = reactive({});
+    const exEnvOk = reactive({});    const overfitLoading = ref(false);
     const overfitResult = ref(null);
     const gridScanLoading = ref(false);
     const gridScanResult = ref(null);
@@ -8398,6 +8443,7 @@ const app = createApp({
     }
     async function loadExKeys() {
       try {
+        loadTestnetKeys();
         const d = await api('/exchanges/settings');
         for (const k of ['binance','okx','bybit','bitget']) exKeys[k] = {...(d[k]||{}), api_key:'', secret:'', password:''};
       } catch(e) {}
@@ -8736,6 +8782,50 @@ const app = createApp({
     }
 
     // ---------- 交易所 ----------
+    function toggleTestnet(ex) { exTestnetOpen[ex] = !exTestnetOpen[ex]; }
+
+    async function loadTestnetKeys() {
+      try {
+        const d = await api('/exchanges/testnet-credentials');
+        for (const k of ['binance','okx','bybit','bitget']) {
+          const it = (d && d[k]) || {};
+          exTestnet[k].has_api_key = !!it.has_api_key;
+          exTestnet[k].has_secret = !!it.has_secret;
+        }
+      } catch(e) { /* 未配置时忽略 */ }
+    }
+
+    async function saveTestnetKeys(ex) {
+      exTestnetBusy.value = true;
+      try {
+        const body = {exchange: ex, api_key: exTestnet[ex].api_key || '',
+                      secret: exTestnet[ex].secret || '',
+                      password: exTestnet[ex].password || ''};
+        if (!body.api_key || !body.secret) { toast('模拟盘 API Key 与 Secret 均必填','error'); return; }
+        await api('/exchanges/testnet-credentials', {method:'POST', body:JSON.stringify(body)});
+        exTestnet[ex].api_key=''; exTestnet[ex].secret=''; exTestnet[ex].password='';
+        exTestnet[ex].has_api_key = true; exTestnet[ex].has_secret = true;
+        toast('模拟盘凭据已保存（不影响实盘凭据）','ok');
+      } catch(e) { toast(String(e.message||e),'error'); }
+      finally { exTestnetBusy.value = false; }
+    }
+
+    async function checkKeyEnv(ex) {
+      exEnvBusy.value = true; exEnvMsg[ex] = '';
+      try {
+        const d = await api('/exchanges/key-environment?exchange=' + encodeURIComponent(ex));
+        exEnvOk[ex] = (d.environment === 'testnet' || d.environment === 'both');
+        if (d.environment === 'live') {
+          exEnvMsg[ex] = '当前是实盘密钥：跑模拟盘会报 50101。要做实测请填模拟盘 key。';
+        } else if (d.environment === 'testnet') {
+          exEnvMsg[ex] = '当前是模拟盘密钥：可直接做模拟盘演练（不碰真钱）。';
+        } else {
+          exEnvMsg[ex] = d.hint || '无法判定';
+        }
+      } catch(e) { exEnvOk[ex] = false; exEnvMsg[ex] = String(e.message||e); }
+      finally { exEnvBusy.value = false; }
+    }
+
     async function saveExKeys(ex) {
       try {
         await api('/exchanges/settings', {method:'PUT', body:JSON.stringify({exchange:ex, ...exKeys[ex]})});
