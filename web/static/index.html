@@ -4517,6 +4517,11 @@
               <div class="ait-card-code">{{s.name}}</div>
               <p class="ait-card-desc">{{s.desc}}</p>
               <div class="ait-card-risk"><svg><use href="#i-warn"/></svg><span>{{s.risk}}</span></div>
+              <!-- 2026-10-22：研究披露（catalog.research_note）——把"该策略有什么已知问题"写在卡片上，
+                   而不是藏在 docs 里；没有该字段的策略不显示。 -->
+              <div v-if="s.research_note" class="ait-card-risk" style="border-color:var(--accent);color:var(--text2)">
+                <svg><use href="#i-info"/></svg><span>{{s.research_note}}</span>
+              </div>
               <div class="ait-card-tf">
                 <span class="ait-muted">推荐周期</span>
                 <span v-for="tf in (s.recommend_tf||[])" :key="s.name+'-'+tf" class="pill">{{tf}}</span>

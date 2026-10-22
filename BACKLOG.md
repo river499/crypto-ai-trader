@@ -68,3 +68,5 @@
 | ID | 标题 | 来源 | 严重度 | 状态 | 证据 / 说明 | 预估 |
 |---|---|---|---|---|---|---|
 | R-01 | `ai_trader(auto)` 自动选模式**未证明增量**：4 段真实数据劣于固定 `ai_trend` −2.98pp、0/4 命中当段最优 | 新增研究 | P2（研究） | **已量化** | `docs/research/mode-selection-value.md`；复现 `scripts/research_mode_selection_value.py`；**处置建议**：不要默认指望 auto，先看 `/api/ai-trading/analysis` 一致率再决定 | 0.5h（决策） |
+| R-02 | `ai_trend` 默认 `slope_enter=2.0` **交易过少**（9-18 笔/3000 根），收益靠个别大单、统计意义弱 | 稳健性扫描 | P2（研究） | **已量化** | `docs/research/ai-trend-robustness.md`：低 slope（0.6-1.25）在 4 数据集单调更优，但那是**在同批数据上选出来的** | 0.5h（决策） |
+| R-03 | 低 `slope_enter` **对成本极敏感**：4 倍成本下 BTC15m **全部取值为负** | 成本敏感性 | P1（研究） | **已量化** | `docs/research/ai-trend-cost-sensitivity.md`：3/4 数据集排序未翻转（优势非「免费交易」假象），但 BTC/USDT 15m 在高成本下整体失效 | 下一轮必做：真实成本（限价 partial + 资金费 + 冲击） |

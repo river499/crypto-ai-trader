@@ -238,3 +238,22 @@ async def test_endpoint_helper_never_raises():
                 raise RuntimeError("boom")
 
     await _record_ai_analysis(_Bad(), _snap(), {"regime": "range"})   # 不抛
+
+
+# ---------------- 研究披露挂在正确的策略上 ----------------
+
+def test_research_note_attached_to_ai_trader_only():
+    """2026-10-22：研究结论是关于 ai_trader(auto) 的，披露不能挂错策略。"""
+    from web.api.ai_trading import _CATALOG
+    by_name = {c["name"]: c for c in _CATALOG}
+    assert "research_note" in by_name["ai_trader"], "auto 切换的研究披露必须挂在 ai_trader 上"
+    for name in ("ai_light", "ai_trend", "ai_grid", "ai_martin"):
+        assert "research_note" not in by_name[name], f"{name} 不该带 auto 切换的研究披露"
+
+
+def test_catalog_endpoint_passes_research_note_through():
+    """catalog 用 dict(item) 复制，附加字段必须能到前端。"""
+    from web.api.ai_trading import _CATALOG
+    item = next(c for c in _CATALOG if c["name"] == "ai_trader")
+    copied = dict(item)
+    assert copied.get("research_note"), "research_note 必须随 catalog 返回"

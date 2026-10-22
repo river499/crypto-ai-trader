@@ -122,4 +122,7 @@
 
 
 ### 研究结论（可复现实验）
+- [`research/ai-trend-robustness.md`](research/ai-trend-robustness.md) —— `ai_trend` 参数**稳健性**扫描（看平台期，不是找最优；复现 `scripts/research_ai_trend_robustness.py`）
+- [`research/ai-trend-slope-oos.md`](research/ai-trend-slope-oos.md) + [`research/ai-trend-cost-sensitivity.md`](research/ai-trend-cost-sensitivity.md) —— 低 `slope_enter` 的**样本外**与**成本敏感性**检验（复现 `scripts/research_ai_trend_slope_oos.py` / `scripts/research_ai_trend_cost_sensitivity.py`）
+
 - [`research/mode-selection-value.md`](research/mode-selection-value.md) —— 自动选模式 vs 固定子策略 vs 事后最优（结论：auto 无增量，−2.98pp；复现脚本 `scripts/research_mode_selection_value.py`）

@@ -74,6 +74,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/
 - 2267 → **2509**（+242），`ruff` 全仓库 **0 error**
 - 另修一处长期误报：`test_factor_miner_repro_from_ledger` 用 `dev == 0.0` 比浮点求和（实测差 4 ULP）→ 改 `<= 1e-12`
 
+### Research — `ai_trend` 参数稳健性 / 样本外 / 成本敏感性（2026-10-22）
+- **稳健性扫描**（`scripts/research_ai_trend_robustness.py`）：目的不是找最优，而是看**平台期**。
+  - `slope_enter`：默认 2.0 → +7.04%（正段 3/4）；**1.5 → +21.54%（正段 4/4）**
+  - `atr_mult`：1.5~3.5 均 3/4 段为正 ⇒ 有平台期，默认 2.0 在平台内
+  - `cooldown_bars`：4~16 差异很小 ⇒ 不敏感
+  - `stop_pct`：0.04~0.10 **结果完全相同** ⇒ 该参数在这段行情里**实际惰性**
+    （它是 ATR 吊灯失效时的兜底硬止损，平时不触发）——用户调它会"没反应"，需在说明里讲清
+- **样本外验证**（`scripts/research_ai_trend_slope_oos.py`）：换 ETH/BTC×15m 三个数据集，
+  低 slope 仍全面胜出（默认 2.0 反而最差，BTC15m 为负）⇒ 不是单批数据的巧合
+- **成本敏感性**（`scripts/research_ai_trend_cost_sensitivity.py`）：成本 ×1/×2/×4
+  - 3/4 数据集最优取值**未翻转** ⇒ 优势不是「免费交易」假象
+  - 但 **BTC/USDT 15m 在 4 倍成本下全部取值为负** ⇒ 高换手在该周期对成本极敏感
+  - 另发现：默认 2.0 只交易 9-18 笔/3000 根，**收益靠个别大单、统计意义弱**；
+    低 slope 交易 55-105 笔但 MDD 从 1.4-2.4% 升到 3.7-6.1% ⇒ **不是同一风险档**
+- **处置（重要）**：**不改任何默认参数**。落地必须走既有部署门（`oos_ret>0` + PBO/DSR 体检）；
+  已把两条**已量化的局限**（默认交易过少、低 slope 对成本极敏感）写进台账与策略说明口径。
+- 前端：AI 策略卡新增 `research_note` 披露（`ai_trader` 的 auto 切换研究结论直接写在卡上）。
+
 ### Research — 自动选模式的价值检验（2026-10-22）
 - 实验：BTC/USDT 1h 3000 根切 4 段 × {4 个固定子策略 + `ai_trader(auto)`}，fee 0.1% + 滑点 0.05%
 - 结果：固定 `ai_trend` **+7.04%**、`ai_trader(auto)` **+4.06%**、oracle(事后最优) **+7.58%**
