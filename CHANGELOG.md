@@ -159,6 +159,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/
   样本 <5 时退回 0.5 避免统计噪声；判定文案带基线来源（`baseline_kind`）。
 - 例：一致率 70%（n=100）时，随机基线下判"显著"，多数类基线 71% 下判"无显著差异"。
 
+### Added — 限价 maker 成交实测探针（testnet，2026-10-22，item 2 收尾）
+- 新增 `engine/maker_probe.py`：在 **testnet 沙箱**挂一张**远离盘口**的被动限价单
+  （buy 挂 bid 下方 / sell 挂 ask 上方 ⇒ 不会立刻成交成 taker，模拟排队），
+  轮询观察是否成交/成交比例/成交价/手续费，**无论成败必撤单**（已成交的不撤）。
+- 新增 `POST /api/exchanges/maker-probe`。安全设计：
+  - 请求模型**没有 testnet 字段**（`extra=forbid`）⇒ **不存在打真单的入口**；
+  - 端点内 `testnet=True` 硬编码；数量 ≤0.01、观察 ≤120s、offset ≤0.2。
+- 实测受阻于**网络**：okx.com / binance.com 直连与代理均不可达（PROXY_URL 7890 未监听，
+  hysteria 7893 握手重置）。**凭据已齐**（DB KV 里 okx key/secret/password 均在）⇒ 网络恢复即可跑。详见 `docs/research/maker-fill-probe.md`。
+
 ### Added — 门禁「定向测试」中间档（2026-10-22，P0 流程修复）
 - **起因**：本轮真实事故 —— 在 `backtest/fast_engine.py` 插入 helper 时锚点取
   `def run_backtest_fast(`，helper 被插到 `@research_scope` **装饰器之后**

@@ -122,6 +122,7 @@
 
 
 ### 研究结论（可复现实验）
+- [`research/maker-fill-probe.md`](research/maker-fill-probe.md) —— 限价单 **maker 成交率实测**（testnet 探针已就绪；实测受网络阻塞；回测口径显示 maker 占比仅 9%、成交比例 0.63 ⇒ 「限价省费」前提脆弱）
 - [`research/limit-at-levels.md`](research/limit-at-levels.md) —— 限价单**挂支撑/阻力位**是否优于市价（结论：无收益增量，胜0/平11/负1；复现 `scripts/research_limit_at_levels.py`）
 - [`research/limit-and-contract-cost.md`](research/limit-and-contract-cost.md) —— **限价挂单**的真实影响 + **合约口径**真实成本重评（复现 `scripts/research_limit_and_contract.py`）
 - [`research/realistic-cost-experiment.md`](research/realistic-cost-experiment.md) —— **真实成本**实验：打开内核已实现的 maker/taker 分费率、成交量参与率、真实资金费后重跑结论（复现 `scripts/research_realistic_cost.py`）
