@@ -89,9 +89,38 @@ async def test_conflict_alert_only_on_high_confidence():
 
 @pytest.mark.asyncio
 async def test_low_confidence_yields_no_mode():
+    """置信不足时**不得给出模式建议**。
+
+    2026-10-22 语义变更：低置信度返回 `ABSTAIN`（显式弃权）而不是 None ——
+    None 会被对账逻辑当成"没有结论"从而**排除出分母**，使一致率只统计
+    "AI 敢表态"的样本、天然偏高 ⇒ 误导"AI 有无增量"的判断。
+    弃权仍**不是**模式建议（不等于 light/trend/grid/martin 任何一个）。
+    """
+    from engine.ai_linkage import AILinkage as _L
+
     link = AILinkage(_FakeDB(), EventBus())
     latest = await link.record(_snap(), {"regime": "range", "confidence": 0.1})
-    assert latest["ai_mode"] is None, "置信不足时不得给出模式建议"
+    assert latest["ai_mode"] == _L.ABSTAIN, "置信不足应显式弃权"
+    assert latest["ai_mode"] not in ("light", "trend", "grid", "martin"), \
+        "置信不足不得给出模式建议"
+
+
+@pytest.mark.asyncio
+async def test_abstain_counts_as_disagreement_not_excluded():
+    """弃权样本必须**计入分母**（agree=False），不得被排除。
+
+    否则一致率会只统计"AI 敢表态"的样本 ⇒ 天然偏高 ⇒ 误导判断。
+    """
+    from engine.ai_linkage import AILinkage as _L
+
+    link = AILinkage(_FakeDB(), EventBus())
+    latest = await link.record(_snap(), {"regime": "range", "confidence": 0.1})
+    assert latest["agree"] is False, "弃权应算不一致（而非 None 不可比）"
+    # 且它要出现在可比样本里
+    st = link.state()
+    assert st["comparable"] >= 1, "弃权样本必须计入可比样本"
+    assert st["samples"] >= 1
+    assert _L.ABSTAIN == "abstain"
 
 
 @pytest.mark.asyncio

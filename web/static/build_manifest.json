@@ -1,8 +1,8 @@
 {
  "file": "web\\static\\index.html",
- "size_bytes": 753897,
- "sha256": "e6b59e552d464290d32d33f9b31b07ef53fd8e27983fcdc2c67e92ce63ed6d98",
- "mtime_utc": "2026-10-22T11:15:53Z",
+ "size_bytes": 754756,
+ "sha256": "2244f10638c76f7009c300d7120f42c62e15bf4c9c332e23be9f40b56b3964c0",
+ "mtime_utc": "2026-10-22T12:07:12Z",
  "scripts": 5,
  "style_blocks": 1,
  "checks": {
@@ -12,5 +12,5 @@
  },
  "errors": [],
  "warnings": [],
- "built_at": "2026-10-22T11:15:54Z"
+ "built_at": "2026-10-22T12:07:12Z"
 }

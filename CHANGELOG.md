@@ -209,6 +209,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/
 - 背景：交易所 API Key 与环境绑定（实盘 key 跑模拟盘报 50101）；
   此前只有 API 没有界面 ⇒ 用户必须手敲 curl 才能开模拟盘演练。
 
+### Fixed — 一致率把「弃权」样本排除在分母外（2026-10-22）
+- 低置信度时 _regime_to_mode 返回 None ⇒ gree=None ⇒ 该样本被**排除出分母**
+  ⇒ 一致率只统计「AI 敢表态」的样本，天然偏高 ⇒ 误导「AI 有无增量」的判断。
+  实测 DB 里只有 1 条样本且 gree=null（完全不可比）。
+- 修法：引入显式 ABSTAIN（弃权）：
+  - 低置信度返回 bstain（**不是** None，也**不是**任何模式建议）；
+  - 弃权计为**不一致**（agree=False）⇒ 计入分母；
+  - 只有「规则口径也拿不到」（rules_mode is None）才是真正的不可比。
+- 前端：AI→模式显示「弃权（置信不足）」，并补上 **95% 置信区间**与**基线来源**
+  （多数类/随机）展示。
+
 ### Added — 门禁「定向测试」中间档（2026-10-22，P0 流程修复）
 - **起因**：本轮真实事故 —— 在 `backtest/fast_engine.py` 插入 helper 时锚点取
   `def run_backtest_fast(`，helper 被插到 `@research_scope` **装饰器之后**

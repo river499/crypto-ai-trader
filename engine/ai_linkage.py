@@ -90,7 +90,16 @@ class AILinkage:
 
         rules_mode = self._rules_mode(snap)
         ai_mode = self._regime_to_mode(regime, bias, conf)
-        agree = (rules_mode == ai_mode) if (ai_mode and rules_mode) else None
+        # 2026-10-22：弃权（ABSTAIN）也算**不一致**，而不是"无结论"。
+        # 此前 ai_mode 为 None ⇒ agree=None ⇒ 该样本被**排除在分母外**
+        # ⇒ 一致率只统计"AI 敢表态"的样本，天然偏高 ⇒ 误导"AI 有无增量"的判断。
+        # 只有"规则口径也拿不到"（rules_mode 为 None）才是真正的不可比。
+        if rules_mode is None:
+            agree = None
+        elif ai_mode == self.ABSTAIN:
+            agree = False
+        else:
+            agree = (rules_mode == ai_mode)
 
         self.latest = {
             "ts": int(time.time()), "symbol": symbol,
@@ -128,11 +137,21 @@ class AILinkage:
             log.debug("[ai-link] 规则口径不可用: %s", e)
             return None
 
-    @staticmethod
-    def _regime_to_mode(regime: str, bias: str, conf: float) -> Optional[str]:
-        """AI 结论 → 建议模式（与 `/decide` 的映射保持一致）。"""
+    #: AI 明确"弃权"（置信度不足）的标记。
+    #: 此前低置信度返回 None ⇒ agree=None ⇒ 样本被**排除在分母外** ⇒
+    #: 一致率只统计"AI 敢表态"的那些，天然偏高 ⇒ 误导"AI 有增量"的判断。
+    #: 改为显式弃权后，弃权也计入分母（不一致），统计口径才诚实。
+    ABSTAIN = "abstain"
+
+    @classmethod
+    def _regime_to_mode(cls, regime: str, bias: str, conf: float) -> Optional[str]:
+        """AI 结论 → 建议模式（与 `/decide` 的映射保持一致）。
+
+        低置信度返回 `ABSTAIN`（显式弃权）而不是 None ——
+        None 会被对账逻辑当成"没有结论"从而**排除出分母**。
+        """
         if conf < 0.4:
-            return None
+            return cls.ABSTAIN
         if regime in ("range", "震荡", "盘整", "sideways", "ranging"):
             return "light"
         if regime in ("trend", "趋势", "单边", "trending", "breakout"):
@@ -140,7 +159,7 @@ class AILinkage:
         if conf >= 0.55:
             if bias in ("long", "up", "bull", "多", "看多", "short", "down", "bear", "空", "看空"):
                 return "trend"
-        return None
+        return cls.ABSTAIN
 
     def _alert(self, rules_mode: Optional[str], ai_mode: Optional[str],
                conf: float, symbol: str) -> None:

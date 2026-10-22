@@ -4516,7 +4516,7 @@
             <p class="ait-banner-sub">AI 负责「选模式 + 调参数 + 风控覆盖」，下单执行仍走确定性策略与统一风控——AI 不直接下单。</p>
             <div class="ait-chips">
               <span class="pill" :class="aitState.enabled?'purple':''"><span class="status-dot" :class="aitState.enabled?'dot-on':'dot-off'"></span>接管{{aitState.enabled?'已开启':'未开启'}}</span>
-              <span class="pill blue">模式 {{aitModeLabel(aitState.mode)}}</span>
+              <span class="pill blue">模式 {{aitModeText(aitState.mode)}}</span>
               <span class="pill">当前策略 {{aiEngineStrategyLabel}}</span>
               <span class="pill" :class="aitEngineRunning?'green':'orange'">引擎{{aitEngineRunning?'运行中':'已停止'}}</span>
               <span v-if="aitState.updated_at" class="pill">更新于 {{fmtTs(aitState.updated_at*1000)}}</span>
@@ -4707,7 +4707,7 @@
           <div v-if="aitTakeoverMsg" class="ait-msg" :class="aitTakeoverOk?'pos':'neg'" style="margin-top:10px">{{aitTakeoverMsg}}</div>
           <div class="ait-state-grid">
             <div class="ait-state-cell"><div class="k">接管状态</div><div class="v" :class="aitState.enabled?'pos':''">{{aitState.enabled?'已开启':'已关闭'}}</div></div>
-            <div class="ait-state-cell"><div class="k">接管模式</div><div class="v">{{aitModeLabel(aitState.mode)}}</div></div>
+            <div class="ait-state-cell"><div class="k">接管模式</div><div class="v">{{aitModeText(aitState.mode)}}</div></div>
             <div class="ait-state-cell"><div class="k">当前执行策略</div><div class="v font-mono">{{aitCurrentStrategy||'-'}}</div></div>
             <div class="ait-state-cell"><div class="k">交易引擎</div><div class="v" :class="aitEngineRunning?'pos':''">{{aitEngineRunning?'运行中':'已停止'}}</div></div>
             <div class="ait-state-cell"><div class="k">最近更新</div><div class="v">{{aitState.updated_at?fmtTs(aitState.updated_at*1000):'—'}}</div></div>
@@ -4832,7 +4832,7 @@
           <div v-if="aitDecideError" class="ait-error" style="margin-top:12px">{{aitDecideError}}</div>
           <div v-if="aitDecision" class="ait-decision">
             <div class="ait-decision-head">
-              <span class="pill purple">建议模式 {{aitModeLabel(aitDecision.mode)}}</span>
+              <span class="pill purple">建议模式 {{aitModeText(aitDecision.mode)}}</span>
               <span class="pill" :class="aitDecision.dry_run?'orange':'green'">{{aitDecision.dry_run?'试算 · 未应用':'已应用'}}</span>
               <span v-if="aitDecision.degraded" class="pill orange">已降级</span>
           <!-- 2026-10-21（审计 D）：AI 决策来源与证据（regime/EV/trade_plan）此前拿到了不展示 -->
@@ -4850,9 +4850,17 @@
           <div v-if="aitAnalysis && aitAnalysis.latest" class="ait-ind-grid" style="margin-top:10px">
             <div class="ait-ind"><div class="k">AI regime</div><div class="v">{{aitAnalysis.latest.regime || '—'}}</div></div>
             <div class="ait-ind"><div class="k">规则口径</div><div class="v">{{aitAnalysis.latest.rules_mode || '—'}}</div></div>
-            <div class="ait-ind"><div class="k">AI→模式</div><div class="v">{{aitAnalysis.latest.ai_mode || '不表态'}}</div></div>
+            <div class="ait-ind"><div class="k">AI→模式</div><div class="v">{{aitAiModeText(aitAnalysis.latest.ai_mode)}}</div></div>
             <div class="ait-ind"><div class="k">一致率</div><div class="v">{{(aitAnalysis.agreement===null||aitAnalysis.agreement===undefined)?'—':(aitAnalysis.agreement*100).toFixed(1)+'%'}}</div></div>
             <div class="ait-ind"><div class="k">可比样本</div><div class="v">{{aitAnalysis.comparable||0}}/{{aitAnalysis.samples||0}}</div></div>
+            <div class="ait-ind" v-if="aitAnalysis.agreement_ci">
+              <div class="k">95% 区间</div>
+              <div class="v">{{(aitAnalysis.agreement_ci[0]*100).toFixed(0)}}%~{{(aitAnalysis.agreement_ci[1]*100).toFixed(0)}}%</div>
+            </div>
+            <div class="ait-ind" v-if="aitAnalysis.significance && aitAnalysis.significance.baseline!==undefined">
+              <div class="k">判定基线</div>
+              <div class="v">{{aitAnalysis.significance.baseline_kind==='majority'?'多数类':'随机'}} {{(aitAnalysis.significance.baseline*100).toFixed(0)}}%</div>
+            </div>
           </div>
             <div class="ait-ind-grid">
               <div v-for="ind in aitDecisionIndicators" :key="ind.k" class="ait-ind">
@@ -7682,7 +7690,7 @@ const app = createApp({
     ];
     const AIT_MODE_TEXT = {auto:'自动（AI 自选）', light:'轻度进取型', trend:'趋势 AI',
                            grid:'网格 AI', martin:'AI 马丁'};
-    const aitModeLabel = (m) => AIT_MODE_TEXT[String(m||'auto').toLowerCase()] || (m || '自动');
+    const aitModeText = (m) => AIT_MODE_TEXT[String(m||'auto').toLowerCase()] || (m || '自动');
     // 策略下拉的数据源：目录未到/读取失败时用内置元数据兜底，保证表单始终可用
     const aitStrategyOptions = computed(()=> (aitStrategies.value.length ? aitStrategies.value : AIT_STRATEGY_FALLBACK)
       .map(s => ({v:s.name, l:s.title + ' · ' + s.name})));
@@ -7818,6 +7826,13 @@ const app = createApp({
       } finally { aitPlanBusy.value = false; }
     }
 
+    // 2026-10-22：AI 弃权（abstain）要显式显示，不能把 "abstain" 原文露给用户
+    function aitAiModeText(m) {
+      if (!m) return '不表态';
+      if (m === 'abstain') return '弃权（置信不足）';
+      return m;
+    }
+
     async function loadAiTradingState() {
       aitStateLoading.value = true;
       try {
@@ -7899,7 +7914,7 @@ const app = createApp({
         await loadStrategy();
         await loadAiTrading();         // 注意：loadAiTrading 会清空提示，故成功文案放在它之后
         aitTakeoverMsg.value = '已保存：AI 接管' + (aitState.enabled?'已开启':'已关闭')
-          + '，模式 ' + aitModeLabel(aitState.mode)
+          + '，模式 ' + aitModeText(aitState.mode)
           // 2026-10-21（审计 D）：后端返回的键是 applied.name（部分路径为 strategy），两种都认
           + ((applied.strategy || applied.name) ? ('；引擎已切换到 ' + (applied.strategy || applied.name)) : '')
           + ((Array.isArray(d && d.warnings) && d.warnings.length) ? ('；注意：' + d.warnings.join('；')) : '');
@@ -7940,7 +7955,7 @@ const app = createApp({
         const dec = aitDecision.value || {};
         if (!isDry) {
           if (dec.apply_error) toast('决策已生成，应用失败：' + dec.apply_error, 'error');
-          else if (dec.applied) toast('AI 决策已应用：' + aitModeLabel(dec.mode), 'ok');
+          else if (dec.applied) toast('AI 决策已应用：' + aitModeText(dec.mode), 'ok');
           else toast('AI 决策已生成（dry_run=false）', 'ok');
           await loadStrategy();
           await loadAiTrading();
@@ -10098,7 +10113,7 @@ const app = createApp({
       aitStrategies, aitCatalogCurrent, aitCatalogLoading, aitCatalogError, aitSelecting, aitSelectMsg, aitSelectOk,
       aitState, aitCurrentStrategy, aitEngineRunning, aitStateLoading, aitTakeover, aitSavingTakeover,
       aitTakeoverMsg, aitTakeoverOk, aitBt, aitBtLoading, aitBtError, aitBtResult,
-      aitDecideBusy, aitDecideError, aitDecision, aitModeOptions, aitModeLabel,
+      aitDecideBusy, aitDecideError, aitDecision, aitModeOptions, aitModeText,
       aitStrategyOptions, aiEngineStrategyLabel, aitCardState, aitTakeoverDirty, aitParamCount, aitShowSkeleton,
       aitBtCards, aitCurve, aitDecisionIndicators, loadAiTrading, loadAiTradingState,
       aiSelectStrategy, saveAiTakeover, runAiBacktest, runAiDecide,
