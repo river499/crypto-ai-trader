@@ -74,6 +74,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/
 - 2267 → **2509**（+242），`ruff` 全仓库 **0 error**
 - 另修一处长期误报：`test_factor_miner_repro_from_ledger` 用 `dev == 0.0` 比浮点求和（实测差 4 ULP）→ 改 `<= 1e-12`
 
+### Added — AI 分析结论闭环（2026-10-22，BACKLOG C-03）
+- **`AI_ANALYSIS` 此前零订阅**（2 处 publish / 0 处 subscribe）：AI 每轮分析完，结论进入总线后
+  什么都不发生——不落库、不评估、无法回看"AI 说得对不对"。这使"AI 有没有增量"这个问题
+  在数据上无法回答。新增 `engine/ai_linkage.py`（`AILinkage`）：
+  - **落库**：最新结论写 KV `ai_analysis_latest`（省一次重复 LLM 调用）；
+  - **对账**：AI 的 `regime→mode` 与规则口径（`ai_trader._pick` 同一套阈值）逐条比对，
+    记入 `ai_attribution`（上限 200 条、跨重启累积）——样本够了才能做显著性检验；
+  - **告警**：AI 高置信（≥0.7）但与规则相左时发 WARNING，`key` 去重；
+    只提示、不自动改仓（遵守 ADR-0004 的 AI 边界）；
+  - `GET /api/ai-trading/analysis` 返回最新结论 + 可比例样本数 + 一致率。
+- 引擎启动时 `bus.subscribe(EventType.AI_ANALYSIS, ...)`（测试同时锁定"订阅已注册"与
+  "总线 run() 后真的分发"——队列模型下**只订阅不跑循环**同样静默）。
+
+### Fixed — 手动选策略与 AI 接管互相覆盖（2026-10-22，A-06）
+- 手动 `POST /api/trading/strategies/select` 现在会**退出 AI 全权接管**：
+  `ai_trading_state` 置 `enabled=False / mode=manual / manual_override=True`，
+  返回体新增 `ai_takeover_cleared`；启动恢复对 `manual_override` 让位。
+- 修复前：面板仍显示"AI 已接管"，重启后 `_restore_contract_and_ai_state` 把策略强制切回
+  `ai_trader`，用户的手动选择被静默覆盖（preflight 检查 A、实际跑 B）。
+
 ### Fixed — 测试门禁可信度（2026-10-21 治理）
 门禁随机变红比不跑更糟：它会训练人"忽略红灯"。本轮消灭了全量门禁里仅剩的两个随机红点：
 - `test_runtime_footprint::test_freeze_gc_moves_objects_to_permanent_generation`：

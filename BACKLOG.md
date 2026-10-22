@@ -35,9 +35,9 @@
 | B-12 | 纸面 `position_value`=全组合市值、实盘=单标的 → 多标的误判 closing（风控全豁免） | B#risks | P1 | **已修** | 纸面 `pos_value = position*price`（与实盘同口径，不再传全组合市值） | — |
 | B-13 | 闪崩价格序列是全局单序列 → 多标的价位交替误判"闪崩"并锁 30 分钟 | B#risks | P1 | **已修** | `_price_history_by_symbol` 分桶 + `_price_series(symbol)` + ticker 采样带标的；`tests/test_risk_crash_per_symbol.py`(8) | — |
 | B-14 | live `/api/portfolio/summary` 绕开引擎 → 空头消失、unrealized_pnl 恒 0、equity 三套公式 | B#risks | P1 | **已修** | summary 以引擎带符号账本为事实源；follow-up 同修：空头成本用 `avg_entry`/`_position_book`、实盘 `unrealized_pnl` 取真值、空头行补出；`tests/test_portfolio_short_truth.py`(4) | — |
-| C-03 | AI 分析结论无人消费：`AI_ANALYSIS` 事件**零订阅者** | C#A1 | P1 | **待做** | 本轮已验证：仅 `market_analyst.py:155` publish，无 subscribe（`/decide` 已改为直接读 analyze 返回值） | 3h |
+| C-03 | AI 分析结论无人消费：`AI_ANALYSIS` 事件**零订阅者** | C#A1 | P1 | **已修** |  新增 `engine/ai_linkage.py`：订阅 `AI_ANALYSIS` → 落 KV `ai_analysis_latest` + 与规则口径（`ai_trader._pick`）对账留痕 `ai_attribution`（上限 200、跨重启累积）+ 高置信冲突告警；`GET /api/ai-trading/analysis` 暴露一致率；`tests/test_ai_linkage_consumers.py`(10)  | — |
 | C-04 | 因子部署只注册不 reload（`factor_signal` 不支持热加载）→ 需手动重选/重启 | C#C1 | P1 | **待做** | 详见 `docs/audits/C_ai_linkage.md` | 4h |
-| A-06 | AI 接管 KV 在重启时强制切回 `ai_trader`；手动选策略不清 KV ⇒ preflight 检查 A 跑 B | A#3 | P1 | **待做** | `web/api/trading.py::select_strategy` 未清 `ai_trading_state` | 1-2h |
+| A-06 | AI 接管 KV 在重启时强制切回 `ai_trader`；手动选策略不清 KV ⇒ preflight 检查 A 跑 B | A#3 | P1 | **已修** |  手动 `POST /strategies/select` 即清 `ai_trading_state`（enabled=False/mode=manual/manual_override=True），启动恢复对 manual_override 让位；`tests/test_ai_linkage_consumers.py`（3 例）+ 返回体 `ai_takeover_cleared`  | — |
 | A-07 | preflight 用 settings 杠杆估算下单额（10x 场景低估 10 倍） | A#4 | P1 | **已修** | preflight 杠杆改走 `resolve_spec()`（与撮合同源），detail 标注生效杠杆 | — |
 
 ## P2（体验/一致性/技术债）
