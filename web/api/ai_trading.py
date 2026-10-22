@@ -40,6 +40,9 @@ _CATALOG = [
         "risk": "震荡转趋势时靠破位止损保护；档距必须小于止损，否则每档都会被扫。"
                 "止损后进入冷却，避免单边下跌里反复回补。",
         "recommend_tf": ["15m", "1h"],
+        # 2026-10-22 研究披露：auto 模式在真实数据上**未证明增量**（见研究记录）
+        "research_note": "auto 切换在 2026-10-22 的 4 段真实数据上劣于固定子策略 −2.98pp、0/4 命中最优；"
+                         "启用前请先看「AI 结论留痕」的一致率与可比样本数",
     },
     {
         "name": "ai_trend", "title": "趋势 AI", "tag": "趋势跟随",
@@ -377,6 +380,23 @@ async def decide(body: DecideIn, db=Depends(get_db), engine=Depends(get_engine))
                 "indicators": {"slope": round(slope, 3), "bb_width": round(width, 4),
                                "rsi": round(rsi, 1), "atr": round(atr, 2)},
                 "dry_run": bool(body.dry_run), "at": int(time.time())}
+    # 2026-10-22（C-03 补完）：`/decide` 是 AI 结论的**第三条出口**（另两条是
+    # 引擎周期分析、/api/ai/analyze）。此前它算完就返回，不进对账台账 ⇒
+    # "AI 建议过什么"与"实际成交结果"无法对齐。这里统一喂给消费端（带去重）。
+    try:
+        _link = getattr(engine, "ai_linkage", None)
+        if _link is not None:
+            _ev = _ai_evidence or {}
+            await _link.record(snap, {
+                "regime": _ev.get("regime"),
+                "bias": locals().get("direction") or None,
+                "confidence": _ev.get("confidence", 0.0),
+                "trade_plan": _ev.get("trade_plan"),
+                "_math": {"expected_value_pct": _ev.get("ev", 0.0)},
+            }, source="decide")
+    except Exception as e:  # noqa: BLE001  # 留痕失败不得影响决策返回
+        log.debug("[ai] /decide 留痕失败（忽略）: %s", e)
+
     if not body.dry_run:
         switched = False
         try:

@@ -62,3 +62,9 @@
 | PF-1 | `strategy_proven` blocker：组合因子缺 `oos_ret`（部署门要求） | preflight `ok=false` | 重跑一轮组合→部署产出 `oos_ret>0`；否则按封存结论结项 |
 | PF-2 | `timeframe_consistency` blocker：训练周期 15m ≠ 实盘 5m | 同上 | 统一周期（建议实盘 15m/1h，与已验证数据一致） |
 | PF-3 | `min_order_vs_capital` blocker：资金 $1，任何单低于风控最小额 | 同上 | 入金 ≥ $20 或调低最小下单额 |
+
+## 研究结论（可复现）
+
+| ID | 标题 | 来源 | 严重度 | 状态 | 证据 / 说明 | 预估 |
+|---|---|---|---|---|---|---|
+| R-01 | `ai_trader(auto)` 自动选模式**未证明增量**：4 段真实数据劣于固定 `ai_trend` −2.98pp、0/4 命中当段最优 | 新增研究 | P2（研究） | **已量化** | `docs/research/mode-selection-value.md`；复现 `scripts/research_mode_selection_value.py`；**处置建议**：不要默认指望 auto，先看 `/api/ai-trading/analysis` 一致率再决定 | 0.5h（决策） |

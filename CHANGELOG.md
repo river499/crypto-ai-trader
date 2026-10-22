@@ -74,6 +74,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/
 - 2267 → **2509**（+242），`ruff` 全仓库 **0 error**
 - 另修一处长期误报：`test_factor_miner_repro_from_ledger` 用 `dev == 0.0` 比浮点求和（实测差 4 ULP）→ 改 `<= 1e-12`
 
+### Research — 自动选模式的价值检验（2026-10-22）
+- 实验：BTC/USDT 1h 3000 根切 4 段 × {4 个固定子策略 + `ai_trader(auto)`}，fee 0.1% + 滑点 0.05%
+- 结果：固定 `ai_trend` **+7.04%**、`ai_trader(auto)` **+4.06%**、oracle(事后最优) **+7.58%**
+  - `auto − 最佳单策略 = −2.98pp`（**自动切换在亏钱**），0/4 段命中当段最优，平均 regret +0.88pp
+  - `oracle − auto = +3.52pp` ⇒ 模式选择天花板不高，应转向单策略质量
+- 记录：`docs/research/mode-selection-value.md`（脚本 `scripts/research_mode_selection_value.py` 可复现）
+- 限制：单标的单周期、4 段样本、乐观执行口径 ⇒ 方向性证据，非显著性结论
+
 ### Added — AI 分析结论闭环（2026-10-22，BACKLOG C-03）
 - **`AI_ANALYSIS` 此前零订阅**（2 处 publish / 0 处 subscribe）：AI 每轮分析完，结论进入总线后
   什么都不发生——不落库、不评估、无法回看"AI 说得对不对"。这使"AI 有没有增量"这个问题

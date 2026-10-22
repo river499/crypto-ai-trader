@@ -119,3 +119,7 @@
 1. 新增文档 → 在本文件对应分组加一行（含一句话作用）；涉及决策 → 同时写 ADR。
 2. 文档之间引用用相对路径；被推翻的结论**改状态不删文件**（历史证据链）。
 3. 审计/诊断类文档在被修复后，在文首加 `> 状态：已修复/部分修复（日期）`，避免后人当现状读。
+
+
+### 研究结论（可复现实验）
+- [`research/mode-selection-value.md`](research/mode-selection-value.md) —— 自动选模式 vs 固定子策略 vs 事后最优（结论：auto 无增量，−2.98pp；复现脚本 `scripts/research_mode_selection_value.py`）
