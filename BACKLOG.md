@@ -92,3 +92,4 @@
 | R-17 | 交易所域名不可达（okx/binance 超时，代理端口全死）⇒ 任何依赖交易所的**实测**都做不了 | 环境 | P1（**外部阻塞**） | **阻塞中** | 需用户侧恢复代理/网络（当前 github、agnes 可达，仅交易所域名不可达）；代码侧已就绪，无需改动 | —（外部） |
 | R-17 | 交易所域名不可达（okx/binance 超时，代理端口全死）⇒ 任何依赖交易所的**实测**都做不了 | 环境 | P1（**部分解决**） | **部分解决** | 已用**内置加速器**（`net/proxy_client.py` hysteria2）打通：12/12 节点经 SOCKS5 可访问 okx.com，OKX 实时行情已取到（last=82517.8）。**仍阻**：隧道建立后到 okx 的线路会周期性断（`no connection is alive`），且直连 okx 也超时 ⇒ 属外部线路波动，需重试 | —（外部） |
 | R-18 | 交易所 API Key **与环境绑定**：实盘 key 跑 testnet 报 50101 ⇒ 要做模拟盘实测只能覆盖实盘 key（危险） | 安全/功能 | P1（已修） | **已修** | 新增**独立模拟盘凭据槽**（`exchange_<ex>_testnet_*`）+ `POST /api/exchanges/testnet-credentials`；新增 `exchange/key_env.py` **密钥环境自检** + `GET /api/exchanges/key-environment`（实测准确诊断"这是实盘密钥"）；测试 12 条 | 2h（已修） |
+| R-19 | 回测 partial 模型**没有队列**（碰到限价即成交）⇒ 高估限价单价值 | 研究落地 | P1（已修） | **已修** | 新增 queue_penalty（默认 0=不改既有行为）+ API 透传；实测：成交比例 0.630→0.397 时**总收益仅 0.85%→0.82%** ⇒ 「限价省手续费」在收益上微不足道 ⇒ limit_at_levels 保持默认关闭是对的 | 2h（已修） |

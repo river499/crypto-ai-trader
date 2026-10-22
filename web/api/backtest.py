@@ -135,6 +135,8 @@ class BacktestRequest(BaseModel):
     taker_fee_rate: Optional[float] = Field(default=None, ge=0, le=0.1, allow_inf_nan=False)
     funding_rate: float = Field(default=0.0, ge=-0.01, le=0.01, allow_inf_nan=False)
     participation_rate: float = Field(default=0.0, ge=0, le=1.0, allow_inf_nan=False)
+    # 2026-10-22（item 2）：限价单队列惩罚 ∈[0,1]（0=关闭，保持旧行为）
+    queue_penalty: float = Field(default=0.0, ge=0, le=1.0, allow_inf_nan=False)
     intrabar_stops: bool = True              # intrabar 止损/止盈触价建模
     cleaning_mode: str = "mark"              # 数据清洗：mark（默认标记）| replace
     # 2026-10 全局做空+杠杆（回测 UI 入口；默认关闭=现货语义，与 BacktestConfig 同口径）
@@ -175,6 +177,8 @@ class GridScanIn(BaseModel):
     taker_fee_rate: Optional[float] = Field(default=None, ge=0, le=0.1, allow_inf_nan=False)
     funding_rate: float = Field(default=0.0, ge=-0.01, le=0.01, allow_inf_nan=False)
     participation_rate: float = Field(default=0.0, ge=0, le=1.0, allow_inf_nan=False)
+    # 2026-10-22（item 2）：限价单队列惩罚 ∈[0,1]（0=关闭，保持旧行为）
+    queue_penalty: float = Field(default=0.0, ge=0, le=1.0, allow_inf_nan=False)
     intrabar_stops: bool = True
     cleaning_mode: str = "mark"
     # 2026-10 费率档位（与 BacktestRequest 同语义，opt-in）
@@ -217,6 +221,8 @@ class PortfolioRequest(BaseModel):
     taker_fee_rate: Optional[float] = Field(default=None, ge=0, le=0.1, allow_inf_nan=False)
     funding_rate: float = Field(default=0.0, ge=-0.01, le=0.01, allow_inf_nan=False)
     participation_rate: float = Field(default=0.0, ge=0, le=1.0, allow_inf_nan=False)
+    # 2026-10-22（item 2）：限价单队列惩罚 ∈[0,1]（0=关闭，保持旧行为）
+    queue_penalty: float = Field(default=0.0, ge=0, le=1.0, allow_inf_nan=False)
     intrabar_stops: bool = True
     cleaning_mode: str = "mark"
     limit: int = Field(default=1000, ge=100, le=5000)
@@ -354,6 +360,7 @@ def _grid_run_one(df, body: GridScanIn, params: dict) -> dict | None:
                              maker_fee_rate=body.maker_fee_rate,
                              taker_fee_rate=body.taker_fee_rate,
                              participation_rate=body.participation_rate,
+                             queue_penalty=body.queue_penalty,
                              intrabar_stops=body.intrabar_stops,
                              cleaning_mode=body.cleaning_mode,
                              **_contract_kwargs(body),
@@ -501,6 +508,7 @@ async def _schedule_backtest(body: BacktestRequest, db: Database, engine) -> int
                                      maker_fee_rate=body.maker_fee_rate,
                                      taker_fee_rate=body.taker_fee_rate,
                                      participation_rate=body.participation_rate,
+                                     queue_penalty=body.queue_penalty,
                                      intrabar_stops=body.intrabar_stops,
                                      cleaning_mode=body.cleaning_mode,
                                      # 2026-10 费率档位（opt-in）：fee_profile 覆盖默认费率
@@ -534,6 +542,7 @@ async def _schedule_backtest(body: BacktestRequest, db: Database, engine) -> int
                     "funding_rate": body.funding_rate,
                     "limit_order_model": body.limit_order_model,
                     "participation_rate": body.participation_rate,
+                     "queue_penalty": body.queue_penalty,
                     "intrabar_stops": body.intrabar_stops,
                     "leverage": getattr(body, "leverage", 1.0),
                     "contract_short": getattr(body, "contract_short", False),
@@ -991,6 +1000,7 @@ async def portfolio_api(body: PortfolioRequest):
         timeframe=body.timeframe, fee_rate=body.fee_rate, slippage=body.slippage,
         maker_fee_rate=body.maker_fee_rate, taker_fee_rate=body.taker_fee_rate,
         participation_rate=body.participation_rate,
+        queue_penalty=body.queue_penalty,
         intrabar_stops=body.intrabar_stops, cleaning_mode=body.cleaning_mode,
         **_portfolio_contract_kwargs(body),
         **_fee_kwargs(body))
@@ -1052,6 +1062,7 @@ async def run_multi_window_api(body: BacktestRequest, db: Database = Depends(get
                          slippage=body.slippage,
                          limit_order_model=body.limit_order_model,
                          participation_rate=body.participation_rate,
+                         queue_penalty=body.queue_penalty,
                          cleaning_mode=body.cleaning_mode,
                          **_contract_kwargs(body),
                          **_fee_kwargs(body))

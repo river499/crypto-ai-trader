@@ -164,6 +164,17 @@ def _limit_fill_ratio(cfg, sig: Signal, low: float, high: float) -> tuple[float,
         else:
             fill_price = lp
             fill_ratio = 0.0
+    # 队列惩罚（2026-10-22 item 2）：本模型假设"价格碰到限价就成交"，**没有队列**。
+    # 真实交易所里你的单排在队列中，只有市场主动单穿过你的价位、吃掉前面的量
+    # 之后才成交 ⇒ 真实成交率低于本模型。
+    # queue_penalty ∈ [0,1]：0=关闭（保持旧行为），>0 时成交比例再乘队列因子。
+    # 真实校准需 testnet 实测（engine/maker_probe.py）。
+    qp = float(getattr(cfg, "queue_penalty", 0.0) or 0.0)
+    if qp > 0.0 and fill_ratio > 0.0:
+        # 触价深度越浅 ⇒ 你越靠队列后面 ⇒ 这次能吃到的份额越少
+        depth = min(1.0, max(0.0, fill_ratio))
+        queue_factor = 1.0 - qp * (1.0 - depth)
+        fill_ratio = fill_ratio * max(0.0, queue_factor)
     return fill_price, fill_ratio
 
 

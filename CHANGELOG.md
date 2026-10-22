@@ -189,6 +189,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/
   能自动恢复代理（实测：杀掉进程后 rearm 成功拉起，`resolved_proxy` 正确）。
 - `.gitignore` 补 `data/.env.proxy_backup`（该备份含 .env 全文，有密钥）。
 
+### Added — 限价单「队列惩罚」模型（2026-10-22，item 2 收尾）
+- 回测的 partial 模型假设「价格碰到限价就成交」，**没有队列** ⇒ 高估限价单价值。
+- 新增 queue_penalty（\BacktestConfig\ + API 透传，**默认 0 = 不改变既有行为**）：
+  \\n  queue_factor = 1.0 - qp * (1.0 - depth)   # depth = bar 内触价深度
+  fill_ratio = fill_ratio * max(0.0, queue_factor)
+  \\n- 实测（BTC/USDT 1h 关键位限价）：成交比例 0.630 / 0.560 / 0.490 / 0.397（qp=0/0.3/0.6/1.0），
+  理论省费 0.1517 → 0.0956，但**总收益几乎不变**（0.85% → 0.82%）。
+  ⇒ 「限价省手续费」在收益层面微不足道 ⇒ \limit_at_levels\ 保持默认关闭是正确的。
+- 顺带记录：内置加速器（hysteria2）曾 12/12 节点打通 OKX（实时行情已取到），
+  代理持久化到 \data/proxy_config.json\ ⇒ 重启自动恢复；
+  详见 \docs/research/maker-fill-probe.md\。
+
 ### Added — 门禁「定向测试」中间档（2026-10-22，P0 流程修复）
 - **起因**：本轮真实事故 —— 在 `backtest/fast_engine.py` 插入 helper 时锚点取
   `def run_backtest_fast(`，helper 被插到 `@research_scope` **装饰器之后**

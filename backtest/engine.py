@@ -62,6 +62,11 @@ class BacktestConfig:
     # P0-2 成交量参与率约束：买单数量上限 = 该K线成交量 × participation_rate
     # （0=不限，默认，保持旧行为）
     participation_rate: float = 0.0
+    # 2026-10-22（item 2）：限价单**队列惩罚** ∈ [0,1]。
+    # 0 = 关闭（保持旧行为：价格碰到限价即成交，**没有队列**）。
+    # >0 时成交比例再乘队列因子 ⇒ 模拟"你排在队列里、前面还有单"。
+    # 真实校准需 testnet 实测（engine/maker_probe.py）；默认 0 = 不改变既有行为。
+    queue_penalty: float = 0.0
     # P0-1 intrabar 止损/止盈触价建模开关（策略声明 protective_levels 时生效）
     intrabar_stops: bool = True
     # P1-9 数据清洗模式："mark"=标记不清洗（默认，保留真实行情）| "replace"=旧行为
