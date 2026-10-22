@@ -87,6 +87,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/
 - 引擎启动时 `bus.subscribe(EventType.AI_ANALYSIS, ...)`（测试同时锁定"订阅已注册"与
   "总线 run() 后真的分发"——队列模型下**只订阅不跑循环**同样静默）。
 
+### Fixed — 引擎未启动时 AI 结论静默丢失（2026-10-22，端到端验证发现）
+- **现象**：引擎未启动（`engine_running=False`）时点「AI 行情解读」→ LLM 正常返回
+  （实测 `regime=震荡 / confidence=0.35`），但 `GET /api/ai-trading/analysis` 的
+  `samples` **恒为 0**，结论没有留下任何痕迹。
+- **真因**：`EventBus` 是「队列 + `run()` 消费循环」模型 —— 引擎没启动就没有消费者，
+  `AI_ANALYSIS` 事件只入队、永不分发。而「先看 AI 解读、再决定是否启动引擎」是正常用法。
+  （同一根因也解释了为什么"零订阅"能长期不被发现：**只订阅不跑循环同样静默**。）
+- **修法**：`/api/ai/analyze` 在返回前直接 `engine.ai_linkage.record(...)`
+  （缓存命中路径也覆盖）；`AILinkage` 增加**签名去重**（同 symbol/regime/bias/conf/EV，
+  5s 窗口），避免引擎运行时时"总线 + 端点"双计导致样本数翻倍、一致率失真。
+- **端到端复验**：`samples 0 → 1`，`latest = {regime: 震荡, rules_mode: grid, source: api}`。
+- 前端 AI tab 新增留痕卡：AI regime / 规则口径 / AI→模式 / 一致率 / 可比样本。
+
 ### Fixed — 手动选策略与 AI 接管互相覆盖（2026-10-22，A-06）
 - 手动 `POST /api/trading/strategies/select` 现在会**退出 AI 全权接管**：
   `ai_trading_state` 置 `enabled=False / mode=manual / manual_override=True`，

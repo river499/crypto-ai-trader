@@ -4700,6 +4700,14 @@
               <span v-if="aitDecision.at" class="ait-muted" style="margin-left:auto">{{fmtTs(aitDecision.at*1000)}}</span>
             </div>
             <p class="ait-decision-reason">{{aitDecision.reason}}</p>
+          <!-- 2026-10-22（C-03）：AI 结论留痕——此前 AI 分析完什么都不留，无法回答"AI 有没有增量" -->
+          <div v-if="aitAnalysis && aitAnalysis.latest" class="ait-ind-grid" style="margin-top:10px">
+            <div class="ait-ind"><div class="k">AI regime</div><div class="v">{{aitAnalysis.latest.regime || '—'}}</div></div>
+            <div class="ait-ind"><div class="k">规则口径</div><div class="v">{{aitAnalysis.latest.rules_mode || '—'}}</div></div>
+            <div class="ait-ind"><div class="k">AI→模式</div><div class="v">{{aitAnalysis.latest.ai_mode || '不表态'}}</div></div>
+            <div class="ait-ind"><div class="k">一致率</div><div class="v">{{(aitAnalysis.agreement===null||aitAnalysis.agreement===undefined)?'—':(aitAnalysis.agreement*100).toFixed(1)+'%'}}</div></div>
+            <div class="ait-ind"><div class="k">可比样本</div><div class="v">{{aitAnalysis.comparable||0}}/{{aitAnalysis.samples||0}}</div></div>
+          </div>
             <div class="ait-ind-grid">
               <div v-for="ind in aitDecisionIndicators" :key="ind.k" class="ait-ind">
                 <div class="k">{{ind.k}}</div><div class="v">{{ind.v}}</div>
@@ -7505,6 +7513,8 @@ const app = createApp({
     const aitBt = reactive({name:'ai_trader', symbol:'BTC/USDT', timeframe:'1h', limit:3000, start_cash:10000});
     const aitBtLoading = ref(false); const aitBtError = ref(''); const aitBtResult = ref(null);
     const aitDecideBusy = ref(false); const aitDecideError = ref(''); const aitDecision = ref(null);
+    // 2026-10-22（C-03）：AI 结论留痕（最新结论 + 与规则口径的一致率）
+    const aitAnalysis = ref({available:false});
     const aitModeOptions = [
       {v:'auto', l:'自动（AI 自选）'}, {v:'light', l:'轻度进取型'}, {v:'trend', l:'趋势 AI'},
       {v:'grid', l:'网格 AI'}, {v:'martin', l:'AI 马丁'},
@@ -7617,6 +7627,11 @@ const app = createApp({
         aitTakeover.mode = aitState.mode;
         aitCurrentStrategy.value = (d && d.current_strategy) || '';
         aitEngineRunning.value = !!(d && d.engine_running);
+        // AI 结论留痕：读失败不影响接管状态展示
+        try {
+          const a = await api('/ai-trading/analysis');
+          aitAnalysis.value = (a && a.available) ? a : {available:false};
+        } catch(_e) { aitAnalysis.value = {available:false}; }
       } catch(e) {
         aitTakeoverMsg.value = '读取接管状态失败：' + String(e.message||e);
         aitTakeoverOk.value = false;
