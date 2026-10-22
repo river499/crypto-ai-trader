@@ -53,6 +53,12 @@ _LEGACY_METRIC_KEYS = {
 #: 本模块新增的合约统计键（现货语义下必须全为 0，属于纯增量）
 _CONTRACT_METRIC_KEYS = {"liquidations", "rejected_margin", "margin_used_peak", "funding_paid"}
 
+#: 2026-10-22（item 2）：成交质量统计键。
+#: 与上面不同类：它是**信息键**而非"合约行为增量"——现货语义下照样有成交、
+#: 照样要统计 maker/taker 占比，因此**允许非 0**；但要求：
+#:   ① 两个引擎都必须有；② 结构一致（同样的子键）。
+_INFO_METRIC_KEYS = {"fill_quality"}
+
 
 # ---------------------------------------------------------------------------
 # 测试用固定策略（不注册进全局 registry，避免污染其它用例）
@@ -417,8 +423,8 @@ def test_spot_outputs_bit_identical_to_pre_change_baseline():
 def test_spot_metrics_add_only_zero_valued_contract_keys():
     """现货语义下：既有 metrics 键名一个不少，新增键只允许是全 0 增量。"""
     m = run_backtest(_spot_df(), _spot_cfg(), bootstrap=False)["metrics"]
-    assert set(m) - _CONTRACT_METRIC_KEYS == _LEGACY_METRIC_KEYS, \
-        f"metrics 键集漂移: 多={set(m) - _CONTRACT_METRIC_KEYS - _LEGACY_METRIC_KEYS} " \
+    assert set(m) - _CONTRACT_METRIC_KEYS - _INFO_METRIC_KEYS == _LEGACY_METRIC_KEYS, \
+        f"metrics 键集漂移: 多={set(m) - _CONTRACT_METRIC_KEYS - _INFO_METRIC_KEYS - _LEGACY_METRIC_KEYS} " \
         f"少={_LEGACY_METRIC_KEYS - set(m)}"
     for k in _CONTRACT_METRIC_KEYS:
         assert m[k] == 0, f"现货语义下 {k} 必须为 0（不得引入行为差异）: {m[k]}"
@@ -431,3 +437,19 @@ def test_fast_engine_exposes_same_contract_metrics():
     for k in _CONTRACT_METRIC_KEYS:
         assert k in m, f"fast_engine metrics 缺 {k}"
         assert m[k] == 0
+
+
+def test_fill_quality_key_present_and_consistent_across_engines():
+    """成交质量统计（2026-10-22 item 2）是**信息键**：
+    现货语义下也有成交 ⇒ 允许非 0，但两个引擎都必须有、结构一致。"""
+    from backtest.fast_engine import run_backtest_fast
+    m_evt = run_backtest(_spot_df(), _spot_cfg(), bootstrap=False)["metrics"]
+    m_fast = run_backtest_fast(_spot_df(), _spot_cfg(), bootstrap=False)["metrics"]
+    for k in _INFO_METRIC_KEYS:
+        assert k in m_evt, f"事件引擎 metrics 缺 {k}"
+        assert k in m_fast, f"向量引擎 metrics 缺 {k}"
+        assert set(m_evt[k]) == set(m_fast[k]), \
+            f"{k} 两个引擎子键不一致: {set(m_evt[k]) ^ set(m_fast[k])}"
+    # 口径声明必须随结果返回（回测 ≠ 实盘实测）
+    assert m_evt["fill_quality"].get("source") == "backtest"
+    assert m_evt["fill_quality"].get("caveat")

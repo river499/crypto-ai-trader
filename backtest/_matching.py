@@ -37,7 +37,12 @@ _MARGIN_EPS = 1e-9
 CONTRACT_METRIC_KEYS = ("liquidations", "rejected_margin", "margin_used_peak", "funding_paid")
 
 
-from engine.fill_quality import summarize as summarize_fill_quality  # noqa: E402
+from engine.fill_quality import (  # noqa: E402
+    new_fill_counters,
+    record_fill,
+    record_limit_expired,
+    summarize as summarize_fill_quality,
+)
 
 
 def _order_fee_rate(cfg, sig: Signal) -> float:
@@ -429,7 +434,6 @@ def run_matching_loop(
     counters: dict = {"liquidations": 0, "rejected_margin": 0,
                       "margin_used_peak": 0.0, "funding_paid": 0.0}
     # 2026-10-22（item 2）：成交质量统计（maker/taker 占比、限价成交比例、挂单超时率）
-    from engine.fill_quality import new_fill_counters
     counters.update(new_fill_counters())
     _contract = _contract_enabled(cfg, spec)
     _liquidate_on_break = bool(getattr(cfg, "liquidate_on_break", True))
@@ -480,7 +484,6 @@ def run_matching_loop(
                 # 2026-10-22：成交比例在限价分支内算出（partial 模型下 <1 = 部分成交），
                 # 供成交统计使用；非限价单保持 1.0。
                 _limit_ratio_used[0] = float(fill_ratio)
-                from engine.fill_quality import record_limit_expired
                 record_limit_expired(counters)
                 if fill_ratio <= 0:
                     # 未触及：挂单最多 3 根K线（超时取消），本根不成交但仍正常推进
@@ -523,9 +526,8 @@ def run_matching_loop(
                     strategy.on_fill(symbol, sig.side, fill_price)
                     # 2026-10-22（item 2）：成交质量统计——按订单类型归类，
                     # 并记录限价单的成交比例（partial 模型下 <1 表示部分成交）
-                    from engine.fill_quality import record_fill as _fq_record_fill
                     _ot = getattr(sig, "order_type", "market")
-                    _fq_record_fill(
+                    record_fill(
                         counters, order_type=_ot,
                         fill_ratio=(float(_limit_ratio_used[0]) if _ot == "limit" else 1.0),
                         notional=abs(float(sig.qty or 0.0)) * float(fill_price),
