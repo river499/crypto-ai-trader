@@ -142,3 +142,5 @@ data/funding/
 data/proxy/*.log
 data/proxy/launch_config.yaml
 server-crash*.log
+data/.env.proxy_backup
+data/*.proxy_backup

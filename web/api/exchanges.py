@@ -92,6 +92,29 @@ class ContractIn(BaseModel):
         extra = "allow"  # 容忍前端多传字段
 
 
+async def _load_creds(db: Database, exchange: str, *, testnet: bool) -> tuple[str, str, str]:
+    """读取交易所凭据。
+
+    **testnet=True 时优先用独立的模拟盘密钥槽**（`exchange_<ex>_testnet_api_key` 等），
+    没有则回落到实盘槽。
+
+    为什么需要独立槽（2026-10-22 实测）：交易所的 API Key **与所请求的环境绑定** ——
+    实盘 key 跑 testnet 会返回 `APIKey does not match current environment` (50101)。
+    此前只有一套凭据槽 ⇒ 想做模拟盘实测就必须覆盖实盘 key（危险且不便）。
+    独立槽让"模拟盘演练"与"实盘交易"两套凭据并存、互不干扰。
+    """
+    kinds = ("api_key", "secret", "password")
+    out = []
+    for kind in kinds:
+        val = ""
+        if testnet:
+            val = await db.kv_get_secret(f"exchange_{exchange}_testnet_{kind}") or ""
+        if not val:
+            val = await db.kv_get_secret(f"exchange_{exchange}_{kind}") or ""
+        out.append(val)
+    return out[0], out[1], out[2]
+
+
 class MakerProbeIn(BaseModel):
     """限价 maker 成交实测探针的请求体。
 
@@ -108,6 +131,53 @@ class MakerProbeIn(BaseModel):
 
     class Config:
         extra = "forbid"
+
+
+class TestnetCredsIn(BaseModel):
+    """模拟盘凭据（与实盘凭据**并存**，互不覆盖）。"""
+
+    exchange: str = "okx"
+    api_key: str = ""
+    secret: str = ""
+    password: str = ""
+
+    class Config:
+        extra = "forbid"
+
+
+@router.post("/testnet-credentials")
+async def save_testnet_credentials(body: TestnetCredsIn, db: Database = Depends(get_db)):
+    """保存**模拟盘**凭据到独立槽位（`exchange_<ex>_testnet_*`）。
+
+    为什么需要独立槽：交易所 API Key **与所请求环境绑定** ——
+    实盘 key 跑 testnet 会返回 `APIKey does not match current environment` (50101)
+    （2026-10-22 实测）。此前只有一套凭据槽 ⇒ 做模拟盘实测就得覆盖实盘 key。
+
+    存了之后 `POST /api/exchanges/maker-probe` 会**自动优先使用模拟盘凭据**。
+    """
+    if not body.api_key or not body.secret:
+        raise HTTPException(status_code=400, detail="api_key 与 secret 均必填")
+    prefix = f"exchange_{body.exchange}_testnet"
+    await db.kv_set(f"{prefix}_api_key", body.api_key, is_secret=True)
+    await db.kv_set(f"{prefix}_secret", body.secret, is_secret=True)
+    if body.password:
+        await db.kv_set(f"{prefix}_password", body.password, is_secret=True)
+    return {"ok": True, "exchange": body.exchange, "saved": ["api_key", "secret"]
+            + (["password"] if body.password else [])}
+
+
+@router.get("/key-environment")
+async def key_environment(exchange: str = "okx", db: Database = Depends(get_db)):
+    """**密钥环境自检**：这组凭据是实盘还是模拟盘？（只读，仅 fetch_balance）
+
+    排障价值：testnet 报 50101 时，一眼看出是"密钥环境不对"而不是网络/代码问题。
+    """
+    from exchange.key_env import detect_key_environment
+    api_key, secret, password = await _load_creds(db, exchange, testnet=False)
+    if not api_key or not secret:
+        raise HTTPException(status_code=400, detail="缺少 API Key / Secret")
+    out = await detect_key_environment(exchange, api_key, secret, password)
+    return {"ok": True, **out}
 
 
 @router.post("/maker-probe")
@@ -138,9 +208,7 @@ async def maker_probe(body: MakerProbeIn, db: Database = Depends(get_db)):
     if not (0.0 < amount <= 0.01):
         raise HTTPException(status_code=400, detail=f"amount 非法：需在 (0, 0.01]，收到 {body.amount!r}")
 
-    api_key = await db.kv_get_secret(f"exchange_{body.exchange}_api_key") or ""
-    secret = await db.kv_get_secret(f"exchange_{body.exchange}_secret") or ""
-    password = await db.kv_get_secret(f"exchange_{body.exchange}_password") or ""
+    api_key, secret, password = await _load_creds(db, body.exchange, testnet=True)
     if not api_key or not secret:
         raise HTTPException(status_code=400, detail="缺少 API Key / Secret")
 
@@ -170,9 +238,7 @@ async def test_contract_query(body: ContractIn, db: Database = Depends(get_db)):
     本层只做基建验收：symbol 换算 + set_leverage + fetch_positions 连通。
     """
     from exchange.manager import ExchangeManager
-    api_key = await db.kv_get_secret(f"exchange_{body.exchange}_api_key") or ""
-    secret = await db.kv_get_secret(f"exchange_{body.exchange}_secret") or ""
-    password = await db.kv_get_secret(f"exchange_{body.exchange}_password") or ""
+    api_key, secret, password = await _load_creds(db, body.exchange, testnet=body.testnet)
     if not api_key or not secret:
         raise HTTPException(status_code=400, detail="缺少 API Key / Secret")
     mgr = ExchangeManager(body.exchange)

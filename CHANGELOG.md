@@ -169,6 +169,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/
 - 实测受阻于**网络**：okx.com / binance.com 直连与代理均不可达（PROXY_URL 7890 未监听，
   hysteria 7893 握手重置）。**凭据已齐**（DB KV 里 okx key/secret/password 均在）⇒ 网络恢复即可跑。详见 `docs/research/maker-fill-probe.md`。
 
+### Added — 模拟盘凭据独立槽 + 密钥环境自检（2026-10-22）
+- 新增 `exchange/key_env.py`：判定一组凭据是**实盘**还是**模拟盘**
+  （只读，仅 fetch_balance），并对错误分类（env_mismatch / invalid / network）。
+- 新增 `GET /api/exchanges/key-environment`：一键自检。
+- 新增 `POST /api/exchanges/testnet-credentials`：模拟盘凭据存**独立槽**
+  （`exchange_<ex>_testnet_*`），**不覆盖实盘凭据**。
+- `maker-probe` / `contract-query` 在 testnet 时**优先用模拟盘槽**，没有才回落实盘槽。
+- 背景（实测）：OKX 的 API Key 与所请求环境绑定，实盘 key 跑 testnet 会返回
+  `APIKey does not match current environment` (50101)。此前只有一套凭据槽 ⇒
+  想做模拟盘演练就得覆盖实盘 key。
+- 实测自检输出：`environment=live, live_ok=true, testnet_ok=false` + 明确提示。
+
+### Fixed — 内置加速器代理未持久化到生效配置（2026-10-22）
+- `settings.resolved_proxy` 优先读 `data/proxy_config.json`（前端选的节点），
+  其次才是 `.env` 的 `PROXY_URL` ⇒ **只改 .env 不生效**（实测仍指向旧端口）。
+- 已把内置加速器的 SOCKS5 端口写入 `data/proxy_config.json`，并保留
+  `bin/hy2_client_<port>.json` ⇒ 重启时 `web/main.py` 的 `rearm_local_proxy()`
+  能自动恢复代理（实测：杀掉进程后 rearm 成功拉起，`resolved_proxy` 正确）。
+- `.gitignore` 补 `data/.env.proxy_backup`（该备份含 .env 全文，有密钥）。
+
 ### Added — 门禁「定向测试」中间档（2026-10-22，P0 流程修复）
 - **起因**：本轮真实事故 —— 在 `backtest/fast_engine.py` 插入 helper 时锚点取
   `def run_backtest_fast(`，helper 被插到 `@research_scope` **装饰器之后**
