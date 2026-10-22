@@ -122,6 +122,7 @@
 
 
 ### 研究结论（可复现实验）
+- [`research/realistic-cost-experiment.md`](research/realistic-cost-experiment.md) —— **真实成本**实验：打开内核已实现的 maker/taker 分费率、成交量参与率、真实资金费后重跑结论（复现 `scripts/research_realistic_cost.py`）
 - [`research/ai-trend-robustness.md`](research/ai-trend-robustness.md) —— `ai_trend` 参数**稳健性**扫描（看平台期，不是找最优；复现 `scripts/research_ai_trend_robustness.py`）
 - [`research/ai-trend-slope-oos.md`](research/ai-trend-slope-oos.md) + [`research/ai-trend-cost-sensitivity.md`](research/ai-trend-cost-sensitivity.md) —— 低 `slope_enter` 的**样本外**与**成本敏感性**检验（复现 `scripts/research_ai_trend_slope_oos.py` / `scripts/research_ai_trend_cost_sensitivity.py`）
 

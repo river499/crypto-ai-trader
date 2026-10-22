@@ -72,6 +72,24 @@ def prepare_backtest_fast(df: pd.DataFrame, cfg, backend: str = "numpy") -> dict
             "sr_series": sr_series, "pa_series": pa_series}
 
 
+def _has_funding_series(cfg) -> bool:
+    """`cfg.funding_series` 是否存在有效数据（**不能**用 `not series` 判空）。
+
+    pandas Series 的真值不明确（`bool(Series)` 抛 ValueError）⇒ 旧写法
+    `not getattr(cfg, "funding_series", None)` 在传入**真实资金费序列**时直接崩溃，
+    导致向量引擎根本无法使用真实资金费（事件引擎 engine.py 用 `is None` 躲过了）。
+
+    这里统一按"长度 > 0"判断，list / Series / None 都能安全处理。
+    """
+    fs = getattr(cfg, "funding_series", None)
+    if fs is None:
+        return False
+    try:
+        return len(fs) > 0
+    except TypeError:      # 无 len 的对象：当作有内容（保守：宁可少提示一次乐观口径）
+        return True
+
+
 @research_scope
 def run_backtest_fast(df: pd.DataFrame, cfg, on_progress: ProgressCB = None,
                       backend: str = "numpy", use_numba: bool = False,
@@ -101,7 +119,7 @@ def run_backtest_fast(df: pd.DataFrame, cfg, on_progress: ProgressCB = None,
     if (getattr(cfg, "limit_order_model", "none") == "none"
             and not getattr(cfg, "participation_rate", 0.0)
             and not getattr(cfg, "funding_rate", 0.0)
-            and not getattr(cfg, "funding_series", None)):
+            and not _has_funding_series(cfg)):
         # R4（子代理扫描→复证）：事件引擎的同口径告警含 funding_series 检查，
         # 向量引擎此前漏了 ⇒ 提供真实资金费序列时两引擎告警行为不一致（仅文案层面）。
         log.warning(

@@ -74,6 +74,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/
 - 2267 → **2509**（+242），`ruff` 全仓库 **0 error**
 - 另修一处长期误报：`test_factor_miner_repro_from_ledger` 用 `dev == 0.0` 比浮点求和（实测差 4 ULP）→ 改 `<= 1e-12`
 
+### Fixed — 向量回测引擎无法接真实资金费序列（2026-10-22，P0）
+- **症状**：`BacktestConfig(funding_series=<pandas Series>)` → `ValueError: The truth value
+  of a Series is ambiguous` ⇒ **整个回测崩溃**。
+- **根因**：`backtest/fast_engine.py` 用 `not getattr(cfg, "funding_series", None)` 判空；
+  `pandas.Series` 的真值不明确（事件引擎 `backtest/engine.py` 用 `is None`，恰好躲过）。
+  ⇒ 这正是 `docs/LIVE_READINESS.md GAP-04`「真实成本口径（限价 partial + 成本扫描 +
+  testnet 滑点统计）」一直接不上的**真实根因**——不是配置问题，是代码 bug。
+- **修法**：新增 `_has_funding_series(cfg)`（按 `len>0` 判断，Series / list / None 都安全），
+  两个引擎口径统一。
+- **回归**：`tests/test_backtest_funding_series_guard.py`（6 例，含"传 Series 不崩"与
+  "两个引擎行为一致"）。
+
+### Research — 真实成本实验（2026-10-22，`scripts/research_realistic_cost.py`）
+把内核**已实现但默认关闭**的成本模型打开后重跑先前结论：
+- **成本档**：乐观(现行默认) / 真实费率(maker 0.02% + taker 0.05%) / +流动性参与率 10% / 5%
+- **A. 低 `slope_enter` 仍最优**：3/3 数据集、4 个成本档**全部**指向 slope=0.6
+  ⇒ 先前结论**不是成本假象**
+- **B. `auto` 仍无增量**：BTC1h −2.17pp、ETH1h −0.46pp（真实费率档）；仅 BTC15m +1.88pp 反超
+- **C. 合约 3× 明显劣于现货**：BTC1h +7.53%→**+0.74%**、ETH1h +1.55%→**−7.13%**，
+  资金费累计 +1.98 / +3.99 ⇒ **杠杆+资金费吃掉大部分收益**
+  ⇒ 任何合约方案必须用真实成本重新评估，不能沿用现货口径的结论
+- **流动性约束零影响**（参与率 5%/10% 结果逐位相同）⇒ 当前仓位远未触及容量上限，
+  剩余乐观偏差来自「限价全成交 + 无冲击」
+
 ### Research — `ai_trend` 参数稳健性 / 样本外 / 成本敏感性（2026-10-22）
 - **稳健性扫描**（`scripts/research_ai_trend_robustness.py`）：目的不是找最优，而是看**平台期**。
   - `slope_enter`：默认 2.0 → +7.04%（正段 3/4）；**1.5 → +21.54%（正段 4/4）**
