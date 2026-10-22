@@ -63,6 +63,12 @@
 | PF-2 | `timeframe_consistency` blocker：训练周期 15m ≠ 实盘 5m | 同上 | 统一周期（建议实盘 15m/1h，与已验证数据一致） |
 | PF-3 | `min_order_vs_capital` blocker：资金 $1，任何单低于风控最小额 | 同上 | 入金 ≥ $20 或调低最小下单额 |
 
+## 流程与门禁
+
+| ID | 标题 | 来源 | 严重度 | 状态 | 证据 / 说明 | 预估 |
+|---|---|---|---|---|---|---|
+| P-01 | **门禁缺口**：pre-commit 只跑 lint/编译（`--skip-pytest`）⇒ 逻辑改动不带测试验证，坏代码可直接进提交（2026-10-22 真实发生：`fast_engine.py` 插入 helper 抢走 `@research_scope` 装饰器，坏代码进提交，直到门禁全量 pytest 才暴露） | 事故复盘 | **P0（已修）** | **已修** | `scripts/verify_all.py` 新增「定向测试」中间档：暂存逻辑代码 ⇒ 按路径跑**相关**测试模块（秒级）；`tests/test_verify_all_target_tests.py`(5)；**已做注入验证**：重新注入该 bug ⇒ 钩子报 `[verify][FAIL] pytest(targeted)` 并点名失败用例 | — |
+
 ## 研究结论（可复现）
 
 | ID | 标题 | 来源 | 严重度 | 状态 | 证据 / 说明 | 预估 |

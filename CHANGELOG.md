@@ -74,6 +74,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/
 - 2267 → **2509**（+242），`ruff` 全仓库 **0 error**
 - 另修一处长期误报：`test_factor_miner_repro_from_ledger` 用 `dev == 0.0` 比浮点求和（实测差 4 ULP）→ 改 `<= 1e-12`
 
+### Added — 门禁「定向测试」中间档（2026-10-22，P0 流程修复）
+- **起因**：本轮真实事故 —— 在 `backtest/fast_engine.py` 插入 helper 时锚点取
+  `def run_backtest_fast(`，helper 被插到 `@research_scope` **装饰器之后**
+  ⇒ 装饰器转而装饰 helper，`run_backtest_fast` **丢了隔离** ⇒
+  `test_backtest_reproducible_across_liveness_changes[fast]` 失败。
+  而 pre-commit 走 `--skip-pytest`（只跑 lint/编译）⇒ **坏代码直接进了提交**，
+  直到门禁跑全量 pytest 才暴露。
+- **修法**：`scripts/verify_all.py` 增加中间档 —— 暂存文件命中
+  `backtest/ strategies/ engine/ exchange/ core/` 时，按路径挑出**相关**测试模块
+  （`pytest(targeted)`，秒级，不是全量）；只改文档/前端 ⇒ 不跑测试（保持不阻塞）。
+- **验证**：重新注入同一 bug ⇒ 钩子立刻报 `[verify][FAIL] pytest(targeted) exit=1`
+  并点名 `test_factor_liveness_scope.py::...[fast]` ⇒ 该类事故以后进不了提交。
+- 测试：`tests/test_verify_all_target_tests.py`（5 例，锁住映射行为 + 映射文件真实存在）。
+
 ### Fixed — 向量回测引擎无法接真实资金费序列（2026-10-22，P0）
 - **症状**：`BacktestConfig(funding_series=<pandas Series>)` → `ValueError: The truth value
   of a Series is ambiguous` ⇒ **整个回测崩溃**。
