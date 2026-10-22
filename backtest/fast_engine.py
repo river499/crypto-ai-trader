@@ -221,6 +221,10 @@ def run_backtest_fast(df: pd.DataFrame, cfg, on_progress: ProgressCB = None,
                                bootstrap=bootstrap)
     # 2026-10 合约统计（强平/拒单/保证金占用/资金费）：与事件引擎同口径的纯增量键
     stamp_contract_metrics(metrics, result)
+    # 2026-10-22（item 2）：成交质量统计（maker/taker 占比、限价成交比例、挂单超时率）
+    _fq = result.get("fill_quality")
+    if _fq:
+        metrics["fill_quality"] = _fq
     return {"metrics": metrics, "equity_curve": equity_curve,
             "trades": trades, "symbol": cfg.symbol, "timeframe": cfg.timeframe,
             "strategy": cfg.strategy_name, "params": strategy.params,

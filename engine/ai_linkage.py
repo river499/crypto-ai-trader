@@ -194,7 +194,11 @@ class AILinkage:
         comparable = [r for r in self.attribution if r.get("agree") is not None]
         n = len(comparable)
         agree_n = sum(1 for r in comparable if r.get("agree") is True)
-        stat = _agreement_stats(agree_n, n)
+        # 零假设基线：**多数类**（AI 总是猜规则最常给的那个模式）——
+        # 比"随机 50%"严格，因为 AI 与规则口径共享阈值，同源一致不等于 AI 有增量。
+        base = _majority_baseline([r.get("rules_mode") for r in comparable])
+        base_kind = "majority" if base != 0.5 else "random"
+        stat = _agreement_stats(agree_n, n, baseline=base, baseline_kind=base_kind)
         return {
             "latest": self.latest or None,
             "samples": self._count,
@@ -229,39 +233,66 @@ def _wilson_ci(successes: int, n: int, z: float = CONFIDENCE_Z) -> tuple[float, 
     return (max(0.0, center - margin), min(1.0, center + margin))
 
 
+def _majority_baseline(rules_modes: list) -> float:
+    """**多数类基线**：若 AI 总是猜"规则最常给的那个模式"，能对上多少。
+
+    为什么不用"随机 50%"：AI 的 regime→mode 映射与规则口径**共享趋势强度/带宽阈值**
+    ⇒ 两者在多数行情下本就同源。"随机 50%" 会把"两个同源规则碰巧一致"也算成 AI 的功劳。
+    多数类基线是**更严格也更公平**的零假设：AI 必须**超过"永远猜最常见模式"**才谈增量。
+
+    样本不足（<5 条）时返回 0.5（退回随机基线，避免统计噪声）。
+    """
+    modes = [m for m in (rules_modes or []) if m]
+    if len(modes) < 5:
+        return 0.5
+    counts: dict[str, int] = {}
+    for m in modes:
+        counts[m] = counts.get(m, 0) + 1
+    return max(counts.values()) / len(modes)
+
+
 def _agreement_stats(successes: int, n: int,
-                     min_comparable: int = MIN_COMPARABLE) -> dict:
+                     min_comparable: int = MIN_COMPARABLE,
+                     baseline: float = 0.5,
+                     baseline_kind: str = "random") -> dict:
     """一致率的统计判定。
+
+    `baseline`：零假设基线（0.5 = 随机；或多数类基线）。
+    `baseline_kind`：基线来源（"random" / "majority"），写进 verdict 便于追溯。
 
     返回：
         {"n":, "successes":, "rate":, "ci": [lo, hi],
-         "baseline": 0.5, "significant": bool|None, "verdict": str}
+         "baseline":, "baseline_kind":, "significant": bool|None, "verdict": str}
     """
+    base_label = ("随机基线 50%" if baseline_kind == "random"
+                  else f"多数类基线 {baseline * 100:.0f}%")
     if n <= 0:
         return {"n": 0, "successes": 0, "rate": None, "ci": [0.0, 1.0],
-                "baseline": 0.5, "significant": None,
+                "baseline": baseline, "baseline_kind": baseline_kind,
+                "significant": None,
                 "verdict": "暂无可比样本（AI 尚未给出可与规则口径比较的模式判断）"}
     lo, hi = _wilson_ci(successes, n)
     rate = successes / n
     if n < min_comparable:
         return {"n": n, "successes": successes, "rate": round(rate, 4),
-                "ci": [round(lo, 4), round(hi, 4)], "baseline": 0.5,
-                "significant": None,
+                "ci": [round(lo, 4), round(hi, 4)], "baseline": baseline,
+                "baseline_kind": baseline_kind, "significant": None,
                 "verdict": f"样本不足（{n}/{min_comparable}）：一致率 {rate * 100:.0f}%，"
                            f"95% 区间 [{lo * 100:.0f}%, {hi * 100:.0f}%]——"
-                           "区间跨过 50% ⇒ 尚不能判断 AI 有无增量"}
-    # 95% 区间下界是否高于基线 0.5 ⇒ 显著优于随机
-    significant = lo > 0.5
+                           f"区间跨过{base_label} ⇒ 尚不能判断 AI 有无增量"}
+    # 95% 区间下界是否高于基线 ⇒ 显著优于基线
+    significant = lo > baseline
     if significant:
         verdict = (f"样本 {n} 条：一致率 {rate * 100:.0f}%，95% 区间 "
-                   f"[{lo * 100:.0f}%, {hi * 100:.0f}%] **显著高于随机基线 50%**")
-    elif hi < 0.5:
+                   f"[{lo * 100:.0f}%, {hi * 100:.0f}%] **显著高于{base_label}**")
+    elif hi < baseline:
         verdict = (f"样本 {n} 条：一致率 {rate * 100:.0f}%，95% 区间 "
-                   f"[{lo * 100:.0f}%, {hi * 100:.0f}%] **显著低于随机基线 50%**")
+                   f"[{lo * 100:.0f}%, {hi * 100:.0f}%] **显著低于{base_label}**")
     else:
         verdict = (f"样本 {n} 条：一致率 {rate * 100:.0f}%，95% 区间 "
-                   f"[{lo * 100:.0f}%, {hi * 100:.0f}%] **与随机基线 50% 无显著差异**"
+                   f"[{lo * 100:.0f}%, {hi * 100:.0f}%] **与{base_label}无显著差异**"
                    "（⇒ AI 与规则口径的判断没有可证明的增量）")
     return {"n": n, "successes": successes, "rate": round(rate, 4),
-            "ci": [round(lo, 4), round(hi, 4)], "baseline": 0.5,
-            "significant": significant, "verdict": verdict}
+            "ci": [round(lo, 4), round(hi, 4)], "baseline": round(baseline, 4),
+            "baseline_kind": baseline_kind, "significant": significant,
+            "verdict": verdict}

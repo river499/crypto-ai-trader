@@ -1728,6 +1728,10 @@
   .ait-ind{padding:8px 10px;border:1px solid var(--border);border-radius:6px;background:rgba(0,0,0,.18)}
   .ait-ind .k{font-size:var(--fs-caption);color:var(--muted)}
   .ait-ind .v{margin-top:2px;font-size:var(--fs-footnote);font-weight:600;font-variant-numeric:tabular-nums}
+  .ait-table{width:100%;border-collapse:collapse;margin-top:8px;font-size:var(--fs-caption)}
+  .ait-table th,.ait-table td{border-bottom:1px solid var(--border);padding:6px 8px;text-align:right;font-variant-numeric:tabular-nums}
+  .ait-table th:first-child,.ait-table td:first-child{text-align:left}
+  .ait-table th{color:var(--muted);font-weight:600}
   .ait-degraded{display:flex;align-items:flex-start;gap:6px;margin-top:10px;padding:8px 10px;border-radius:6px;
     background:var(--orange-soft);color:var(--orange-text);font-size:var(--fs-caption);line-height:1.55}
   .ait-degraded svg{width:12px;height:12px;flex:none;margin-top:2px}
@@ -4534,6 +4538,108 @@
                   <svg width="11" height="11"><use href="#i-play"/></svg>{{aitSelecting===s.name?'启用中…':(aitCardState(s.name)==='on'?'重新应用':'启用')}}
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- B0. 合约口径（2026-10-22）：AI 交易的合约开关 + 方案评估 -->
+      <div class="mac-window ct-contract-card">
+        <div class="mac-head">
+          <h3>合约口径</h3>
+          <span class="ml-auto ait-muted">{{aitContract.enabled?'合约已启用':'现货口径'}}</span>
+        </div>
+        <div class="mac-body">
+          <p class="ait-muted" style="margin:0 0 10px">
+            合约口径下可做空并使用杠杆，但**资金费会持续消耗/收取收益**。
+            研究已证：<b>合约口径下策略排序与现货相反</b>（多空双向能收资金费、单边策略被吃掉），
+            且现货结论不能外推到合约 —— 启用前请先做「合约方案评估」。
+          </p>
+          <div class="ait-takeover" style="gap:10px">
+            <div class="ait-takeover-main">
+              <div class="ait-takeover-title">启用合约</div>
+              <div class="ait-takeover-sub">关闭时恒为 1× 现货口径，无论杠杆与做空怎么设。</div>
+            </div>
+            <div class="ait-takeover-ctl">
+              <button class="mac-btn" :class="aitContract.enabled?'':'primary'"
+                      :disabled="aitContractBusy" @click="aitSaveContract({enabled:!aitContract.enabled})">
+                {{aitContractBusy?'保存中…':(aitContract.enabled?'关闭合约':'启用合约')}}
+              </button>
+            </div>
+          </div>
+          <div class="ait-takeover" style="gap:10px;margin-top:8px">
+            <div class="ait-takeover-main">
+              <div class="ait-takeover-title">允许做空</div>
+              <div class="ait-takeover-sub">合约账户下允许开空仓（现货只做多）。</div>
+            </div>
+            <div class="ait-takeover-ctl">
+              <button class="mac-btn" :class="aitContract.short_enabled?'':'primary'"
+                      :disabled="aitContractBusy" @click="aitSaveContract({short_enabled:!aitContract.short_enabled})">
+                {{aitContract.short_enabled?'禁止做空':'允许做空'}}
+              </button>
+            </div>
+          </div>
+          <div class="ait-bt-form" style="margin-top:12px">
+            <div class="ait-field">
+              <span class="ait-field-lb">杠杆倍数</span>
+              <input class="mac-input" type="number" min="1" max="20" step="1"
+                     v-model.number="aitContract.leverage">
+            </div>
+            <div class="ait-field">
+              <span class="ait-field-lb">保证金模式</span>
+              <select class="mac-input" v-model="aitContract.margin_mode">
+                <option value="cross">全仓 cross</option>
+                <option value="isolated">逐仓 isolated</option>
+              </select>
+            </div>
+            <div class="ait-field ait-field-btn">
+              <button class="mac-btn primary" :disabled="aitContractBusy" @click="aitSaveContract({})">
+                {{aitContractBusy?'保存中…':'保存并应用'}}
+              </button>
+            </div>
+          </div>
+          <div v-if="aitContract.liq_hint && aitContract.liq_hint.text" class="ait-degraded" style="margin-top:10px">
+            <svg><use href="#i-warn"/></svg><span>{{aitContract.liq_hint.text}}</span>
+          </div>
+          <div v-if="aitContractMsg" class="ait-msg" :class="aitContractOk?'pos':'neg'" style="margin-top:10px">{{aitContractMsg}}</div>
+
+          <div class="mac-head" style="margin-top:16px">
+            <h4>合约方案评估</h4>
+            <button class="mac-btn btn-sm" style="margin-left:auto"
+                    :disabled="aitPlanBusy" @click="aitRunContractPlan">
+              {{aitPlanBusy?'评估中…':'开始评估'}}
+            </button>
+          </div>
+          <p class="ait-muted" style="margin:0 0 8px">
+            用**合约语义 + 真实成本**（maker/taker 分费率 + 真实资金费序列）在多窗口回测里
+            评估四套 AI 模式，并套用部署门槛（正收益段数 / 回撤 / 样本量 / 收益下限 / 资金费占比）。
+            <b>没有组合通过门槛时不会给推荐</b>。
+          </p>
+          <div v-if="aitPlanBusy" class="ait-loading"><span class="ait-spin"></span>正在按真实成本评估…</div>
+          <div v-else-if="aitPlan" class="ait-msg" style="margin-top:4px">
+            <div :class="aitPlan.recommendation?'pos':'neg'"><b>{{aitPlan.reason}}</b></div>
+            <div v-if="aitPlan.recommendation" class="ait-ind-grid" style="margin-top:10px">
+              <div class="ait-ind"><div class="k">模式</div><div class="v">{{aitPlan.recommendation.mode}}</div></div>
+              <div class="ait-ind"><div class="k">杠杆</div><div class="v">{{aitPlan.recommendation.leverage}}×</div></div>
+              <div class="ait-ind"><div class="k">合计收益</div><div class="v">{{(aitPlan.recommendation.ret_total*100).toFixed(2)}}%</div></div>
+              <div class="ait-ind"><div class="k">正收益段</div><div class="v">{{aitPlan.recommendation.positive_segments}}</div></div>
+              <div class="ait-ind"><div class="k">资金费</div><div class="v">{{aitPlan.recommendation.funding_paid}}%</div></div>
+              <div class="ait-ind"><div class="k">最大回撤</div><div class="v">{{(aitPlan.recommendation.max_drawdown*100).toFixed(2)}}%</div></div>
+            </div>
+            <div v-if="aitPlan && aitPlan.results" style="margin-top:10px">
+              <table class="ait-table">
+                <thead><tr><th>模式</th><th>杠杆</th><th>合计</th><th>正段</th><th>回撤</th><th>资金费</th><th>门槛</th></tr></thead>
+                <tbody>
+                  <tr v-for="r in aitPlan.results" :key="r.mode+'-'+r.leverage">
+                    <td>{{r.mode}}</td><td>{{r.leverage}}×</td>
+                    <td>{{(r.ret_total*100).toFixed(2)}}%</td>
+                    <td>{{r.positive_segments}}/{{r.segments}}</td>
+                    <td>{{(r.max_drawdown*100).toFixed(2)}}%</td>
+                    <td>{{r.funding_paid}}%</td>
+                    <td :class="r.passed?'pos':'neg'">{{r.passed?'通过':'未过'}}</td>
+                  </tr>
+                </tbody>
+              </table>
             </div>
           </div>
         </div>
@@ -7520,6 +7626,11 @@ const app = createApp({
     const aitDecideBusy = ref(false); const aitDecideError = ref(''); const aitDecision = ref(null);
     // 2026-10-22（C-03）：AI 结论留痕（最新结论 + 与规则口径的一致率）
     const aitAnalysis = ref({available:false});
+    // 2026-10-22：合约口径（开关 + 方案评估）
+    const aitContract = ref({enabled:false, short_enabled:false, leverage:1,
+                             margin_mode:'cross', maint_margin_rate:0.005, liq_hint:{}});
+    const aitContractBusy = ref(false); const aitContractMsg = ref(''); const aitContractOk = ref(false);
+    const aitPlan = ref(null); const aitPlanBusy = ref(false);
     const aitModeOptions = [
       {v:'auto', l:'自动（AI 自选）'}, {v:'light', l:'轻度进取型'}, {v:'trend', l:'趋势 AI'},
       {v:'grid', l:'网格 AI'}, {v:'martin', l:'AI 马丁'},
@@ -7618,6 +7729,50 @@ const app = createApp({
         {k:'ATR', v:f(ind.atr, 2)},
       ];
     });
+    // ---- 合约口径（2026-10-22）----
+    async function aitLoadContract() {
+      try {
+        const d = await api('/trading/contract');
+        if (d) aitContract.value = Object.assign({}, aitContract.value, d);
+      } catch(e) {
+        aitContractMsg.value = '读取合约配置失败：' + String(e.message||e);
+        aitContractOk.value = false;
+      }
+    }
+
+    async function aitSaveContract(patch) {
+      aitContractBusy.value = true; aitContractMsg.value = '';
+      try {
+        const body = Object.assign({
+          enabled: aitContract.value.enabled,
+          short_enabled: aitContract.value.short_enabled,
+          leverage: Number(aitContract.value.leverage),
+          margin_mode: aitContract.value.margin_mode,
+        }, patch || {});
+        const d = await api('/trading/contract', {method:'POST', body: JSON.stringify(body)});
+        if (d) aitContract.value = Object.assign({}, aitContract.value, d);
+        aitContractMsg.value = '已保存并应用合约配置';
+        aitContractOk.value = true;
+      } catch(e) {
+        aitContractMsg.value = '保存失败：' + String(e.message||e);
+        aitContractOk.value = false;
+      } finally { aitContractBusy.value = false; }
+    }
+
+    async function aitRunContractPlan() {
+      aitPlanBusy.value = true; aitPlan.value = null;
+      try {
+        const d = await api('/ai-trading/contract-plan?symbol=BTC%2FUSDT&timeframe=1h');
+        if (d && d.ok) {
+          aitPlan.value = d;
+        } else {
+          aitPlan.value = {recommendation:null, reason:(d && d.error) || '评估失败', results:[]};
+        }
+      } catch(e) {
+        aitPlan.value = {recommendation:null, reason:'评估失败：' + String(e.message||e), results:[]};
+      } finally { aitPlanBusy.value = false; }
+    }
+
     async function loadAiTradingState() {
       aitStateLoading.value = true;
       try {
@@ -7636,6 +7791,7 @@ const app = createApp({
         try {
           const a = await api('/ai-trading/analysis');
           aitAnalysis.value = (a && a.available) ? a : {available:false};
+        aitLoadContract();
         } catch(_e) { aitAnalysis.value = {available:false}; }
       } catch(e) {
         aitTakeoverMsg.value = '读取接管状态失败：' + String(e.message||e);

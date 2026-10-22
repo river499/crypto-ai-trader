@@ -168,6 +168,10 @@ def run_backtest(df: pd.DataFrame, cfg: BacktestConfig,
                                bootstrap=bootstrap)
     # 2026-10 合约统计（强平/拒单/保证金占用/资金费）：现货语义下全为 0 的纯增量键
     stamp_contract_metrics(metrics, result)
+    # 2026-10-22（item 2）：成交质量统计（与向量引擎同口径）
+    _fq = result.get("fill_quality")
+    if _fq:
+        metrics["fill_quality"] = _fq
     return {"metrics": metrics, "equity_curve": equity_curve,
             "trades": trades, "symbol": cfg.symbol, "timeframe": cfg.timeframe,
             "strategy": cfg.strategy_name, "params": strategy.params,

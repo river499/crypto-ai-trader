@@ -37,6 +37,9 @@ _MARGIN_EPS = 1e-9
 CONTRACT_METRIC_KEYS = ("liquidations", "rejected_margin", "margin_used_peak", "funding_paid")
 
 
+from engine.fill_quality import summarize as summarize_fill_quality  # noqa: E402
+
+
 def _order_fee_rate(cfg, sig: Signal) -> float:
     """按订单类型选择费率：限价单（maker）用 maker_fee_rate，市价单用 taker_fee_rate。
 
@@ -425,6 +428,9 @@ def run_matching_loop(
     spec = _margin_spec(cfg)
     counters: dict = {"liquidations": 0, "rejected_margin": 0,
                       "margin_used_peak": 0.0, "funding_paid": 0.0}
+    # 2026-10-22（item 2）：成交质量统计（maker/taker 占比、限价成交比例、挂单超时率）
+    from engine.fill_quality import new_fill_counters
+    counters.update(new_fill_counters())
     _contract = _contract_enabled(cfg, spec)
     _liquidate_on_break = bool(getattr(cfg, "liquidate_on_break", True))
 
@@ -459,6 +465,8 @@ def run_matching_loop(
         trade_for_progress: Optional[dict] = None
         if pending_signal is not None:
             sig = pending_signal
+            # 2026-10-22：限价成交比例（partial 模型下 <1 = 部分成交）；默认全成
+            _limit_ratio_used = [1.0]
             tries = pending_tries
             pending_signal = None
             pending_tries = 0
@@ -469,6 +477,11 @@ def run_matching_loop(
                     and getattr(sig, "order_type", None) == "limit"
                     and getattr(sig, "limit_price", None) is not None):
                 fill_price, fill_ratio = _limit_fill_ratio(cfg, sig, float(lows[i]), float(highs[i]))
+                # 2026-10-22：成交比例在限价分支内算出（partial 模型下 <1 = 部分成交），
+                # 供成交统计使用；非限价单保持 1.0。
+                _limit_ratio_used[0] = float(fill_ratio)
+                from engine.fill_quality import record_limit_expired
+                record_limit_expired(counters)
                 if fill_ratio <= 0:
                     # 未触及：挂单最多 3 根K线（超时取消），本根不成交但仍正常推进
                     tries += 1
@@ -508,6 +521,16 @@ def run_matching_loop(
                 # 只有实际成交才回调，避免"假成交"污染策略状态
                 if filled:
                     strategy.on_fill(symbol, sig.side, fill_price)
+                    # 2026-10-22（item 2）：成交质量统计——按订单类型归类，
+                    # 并记录限价单的成交比例（partial 模型下 <1 表示部分成交）
+                    from engine.fill_quality import record_fill as _fq_record_fill
+                    _ot = getattr(sig, "order_type", "market")
+                    _fq_record_fill(
+                        counters, order_type=_ot,
+                        fill_ratio=(float(_limit_ratio_used[0]) if _ot == "limit" else 1.0),
+                        notional=abs(float(sig.qty or 0.0)) * float(fill_price),
+                        maker_fee=getattr(cfg, "maker_fee_rate", None),
+                        taker_fee=getattr(cfg, "taker_fee_rate", None))
 
         # 1.5) P0-1 intrabar 止损/止盈触价：持仓中且策略声明保护位时，
         #      用当前K线 high/low 判断是否盘中触及（收盘价判断会漏掉盘中触发）。
@@ -639,6 +662,9 @@ def run_matching_loop(
         # 2026-10 合约统计（现货语义下恒为 0；由 stamp_contract_metrics 写进 metrics）
         "liquidations": int(counters["liquidations"]),
         "rejected_margin": int(counters["rejected_margin"]),
+        # 2026-10-22（item 2）：成交质量统计（maker/taker 占比、限价成交比例、挂单超时率）
+        # 2026-10-22（item 2）：成交质量统计（maker/taker 占比、限价成交比例、挂单超时率）
+        "fill_quality": summarize_fill_quality(counters),
         "margin_used_peak": round(float(counters["margin_used_peak"]), 6),
         "funding_paid": round(float(counters["funding_paid"]), 6),
     }

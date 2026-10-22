@@ -133,6 +133,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/
 - 例：3/3 → 区间 [44%, 100%] 跨过 50% ⇒ **不下结论**；30/30 → 显著高于基线；
   20/100 → 显著低于基线。
 
+### Added — AI 交易页「合约口径」卡片（2026-10-22，item 1 前端）
+- 后端 `GET/POST /api/trading/contract` 本就存在（校验 + 落 KV + 热更新引擎），
+  但**只有回测页有合约 UI，实盘/AI 页没有开关** ⇒ 用户无法在 AI 场景切换合约口径。
+- AI 交易页新增「合约口径」卡片：启用合约 / 允许做空 / 杠杆倍数 / 保证金模式 /
+  强平提示（后端 `liq_hint` 已算好，前端只展示）+ 「合约方案评估」按钮与门槛明细表。
+- 端到端验证：`GET /api/trading/contract` 返回生效口径；`GET /api/ai-trading/contract-plan` 返回 12 组结果并**诚实拒绝**（BTC 无组合通过）。
+
+### Added — 成交质量统计（maker/taker 口径可观测，2026-10-22，item 2）
+- **动机**：研究已证「限价挂单与市价收益无差异」，其价值只在**省手续费**——
+  但那依赖"限价单真的以 maker 成交"这一**未被验证的前提**：内核对限价单
+  直接按 maker 费率计费，却没有任何指标能回答"到底成交了多少、以什么身份成交"。
+- 新增 `engine/fill_quality.py`，回测 metrics 输出 `fill_quality`：
+  `maker_fills` / `taker_fills` / `maker_share` / `limit_orders` / `limit_expire_rate` /
+  `limit_fill_ratio_avg` / `maker_fee_saved`（两个引擎同口径）。
+- **实测结论（关键）**：市价 12 笔全 taker；关键位限价 **4 次挂单只成交 1 笔**、
+  成交比例均值仅 **0.63** ⇒ "限价省手续费"的前提**比想象中脆弱**。
+- ⚠️ 口径声明：这是**回测口径**统计；本地只有实盘凭据、**无 testnet 密钥**，
+  真实排队/成交率需 testnet 或实盘统计验证（`source`/`caveat` 字段已随结果返回）。
+
+### Fixed — 一致率零假设基线不公平（2026-10-22，item 3）
+- 原用「随机 50%」作零假设：AI 的 regime→mode 映射与规则口径**共享趋势强度/带宽阈值**
+  ⇒ 两者本就同源，"碰巧一致"会被算成 AI 的功劳。
+- 改用**多数类基线**（"AI 永远猜规则最常给的那个模式"）：更严格也更公平；
+  样本 <5 时退回 0.5 避免统计噪声；判定文案带基线来源（`baseline_kind`）。
+- 例：一致率 70%（n=100）时，随机基线下判"显著"，多数类基线 71% 下判"无显著差异"。
+
 ### Added — 门禁「定向测试」中间档（2026-10-22，P0 流程修复）
 - **起因**：本轮真实事故 —— 在 `backtest/fast_engine.py` 插入 helper 时锚点取
   `def run_backtest_fast(`，helper 被插到 `@research_scope` **装饰器之后**
