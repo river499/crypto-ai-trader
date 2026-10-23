@@ -115,3 +115,11 @@ _execute_fill 卖出分支拒绝「无持仓 + 显式 qty≤0」的平仓单。
 ⇒ 已回滚，不留半成品。下一步：先写「记账不变量」单测（3 根 K 线合成数据）
 逐条核对 cash/position/lots 同步性；修复前 contract_enabled 必须保持 false |
 | — |
+| R-25 | **P0 修复后合约方案重评**：24 组合（4 模式 × 3 杠杆 × 2 币种）**全部不通过**门槛；旧结论"ETH martin@3× +14.12% 通过"是记账缺陷造出的假象，已作废
+⇒ 成本归因：资金费影响可忽略（C−A≈0，<1.7%），杀手是手续费+滑点；仅 trend 有真实优势（零成本 +12~39%、样本外 4/5 折为正），light/martin 零成本即亏
+⇒ 盈亏平衡单边成本 BTC 1.20bp / ETH 3.27bp，实际 taker 10bp
+⇒ "ETH trend + maker 通过 6 条门槛"不可执行：trend 发市价单（引擎按订单类型分流费率 ⇒ 永远走 taker），限价单路径对 trend 未生效 | 研究结论 | P1 | **待做** |
+2026-10-23 已完成重评并留档（docs/research/contract-reeval-after-p0.md）。
+后续动作：①实测 maker 成交率（.optim/live_maker_probe.py，只差余额 0.063 USDT）
+②给 trend 加限价单执行路径后重跑评估 ③降交易频率（成本≈笔数×20bp）
+④light/martin 直接出局 | 1h（研究结论已定） |
