@@ -296,6 +296,14 @@ def _execute_fill(cfg, sig: Signal, fill_price: float, symbol: str,
                     }
     elif sig.side == "sell" and (position > 0 or (short_ok and position == 0)):
         # ---- 平多 / 开空（contract_short 时 position==0 的 sell 是开空） ----
+        # 2026-10-23 P0：**平仓意图**的卖单在无持仓时**不得**变成开空。
+        # 此前 `qty = sig.qty if sig.qty else <按 size_pct 算仓位>` 会把
+        # qty=0 的止损/止盈单变成**巨额开空**（实测：空仓止损 ⇒ 开出 166 BTC
+        # 空头；逐根 K 线放大 ⇒ 权益几何爆炸）。
+        # 判别：**显式给了 qty 但 <= 0** ⇒ 平仓意图（无仓可平 ⇒ 不成交）；
+        # **完全没给 qty**（None，靠 size_pct 定仓）⇒ 开仓意图 ⇒ 正常开空。
+        if position == 0 and sig.qty is not None and float(sig.qty) <= 0:
+            return False, cash, position, None
         if position > 0:
             # 平多：卖出现有持仓（FIFO 摊销）
             qty = sig.qty if sig.qty else position
@@ -454,6 +462,23 @@ def run_matching_loop(
         """盘中触价卖出（long 持仓的止损/止盈），返回 trade dict 或 None。"""
         nonlocal cash, position
         fill_price = float(trigger_price) * (1 - _safe_slip(cfg))
+        # 2026-10-23 P0：**止损价不得高于市价**。
+        # 撮合内核只判 `lows[i] <= stop` 就按 stop 价成交，**不检查 stop 是否
+        # 已高于市价**。于是当止损位（按旧锚点算）高于当前市价时，
+        # 成交价高于市价 ⇒ 变成"在高点卖出"的假盈利 ⇒ 逐根 K 线复利放大
+        # （实测 BTC/USDT 1h light：终值 4.27e8 / +41850%，
+        #   而 profit_factor 仅 1.0992 —— 策略其实接近盈亏平衡）。
+        # 仓库早已记录同一病灶：strategies/ai_trading.py::AIGridStrategy
+        # .protective_levels 的注释（"自省实测 +96295%"）。
+        # 正确语义：止损位在市价之上 ⇒ 市价已经击穿它 ⇒ 应按**市价**成交
+        # （跳空/击穿场景），而不是按一个已不可能到达的止损价成交。
+        # 上界必须是**当根 K 线的最高价**：止损在当根内触发，成交价不得
+        # 高于该根的最高价（成交必须发生在 K 线区间内）。
+        # 用 ctx["price"]（上一根收盘价）做上界是不够的 —— 当根若高开，
+        # 止损位仍可能高于当根最高价（实测 91.04 > high 90.59）。
+        _bar_high = float(highs[i]) if i < len(highs) else 0.0
+        if _bar_high > 0 and fill_price > _bar_high:
+            fill_price = _bar_high * (1 - _safe_slip(cfg))
         sig = Signal(symbol, "sell", qty=position, strategy=strategy.name, reason=reason)
         filled, cash, position, trade = _execute_fill(
             cfg, sig, fill_price, symbol, data.index[i].isoformat(),

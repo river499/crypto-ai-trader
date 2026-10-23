@@ -97,7 +97,17 @@
 | R-21 | 交易所域名被 **DNS 劫持**（www.okx.com → 169.254.0.2 黑洞；模拟盘域名 aws.okx.com 解析失败），且机场节点 UDP/QUIC 通道同时被掐 ⇒ 访问交易所**必须**有可用代理，而代理依赖的境外链路也被阻断 | 环境（外部） | P1（**已诊断，外部阻塞**） | **已诊断** | 分层定位：DNS 层（3 个 resolver 全部污染/失败）→ IP 层（境外 IP 全超时）→ 隧道层（QUIC 握手无 connected to server）。已记录到 docs/research/maker-fill-probe.md（含 6 条无效路径清单，避免重复劳动）。**纠正一处错误建议**：模拟盘与实盘共用被阻断域名 ⇒ 开模拟盘 key 不能绕开网络封锁 | —（外部） |
 | R-22 | 一致率**把弃权样本排除在分母外**（ai_mode=None ⇒ agree=None）⇒ 只统计「AI 敢表态」的样本 ⇒ 一致率天然偏高 ⇒ 误导「AI 有无增量」 | 统计口径 | P0（已修） | **已修** | 新增显式 ABSTAIN（弃权）：低置信度返回 bstain 而非 None；弃权计为**不一致**（agree=False）⇒ 计入分母；只有「规则口径也拿不到」才不可比。实测 DB 原仅 1 条样本且 agree=null。前端显示「弃权（置信不足）」+ 95% 区间 + 基线来源 | 1h（已修） |
 | R-23 | 交易所端点的**原始异常逃逸** ⇒ FastAPI 统一 500，丢掉「50101 密钥环境不符」「Host unreachable 代理不通」这类**可读提示** | 可诊断性 | P1（已修） | **已修** | ①GET /api/exchanges/maker-probe/precheck：实测前置条件自检（余额/盘口/最小量，**只读**，报出「还差多少 USDT」）；②start() 失败单独捕获 ⇒ 502 + 可读提示；③4 处 inally: await mgr.close() 加固（close 失败不得掩盖真错误） | 1h（已修） |
-| R-24 | **合约回测引擎 P0**：现货记账（开空 cash += proceeds）被直接复用到合约语义
+| R-24 | **回测终值爆炸 P0**（合约 lev=3 终值 4.27e8 / +41850%，profit_factor 仅 1.0992）
+⇒ 根因：①区间锚点平仓未重置（止损价恒为旧值 9303.84，新仓开在其下方 ⇒ 止损即盈利）
+②撮合内核不检查「止损价是否高于市价」⇒ 成交价可高于当根最高价
+③卖出分支把 qty=0 的平仓单落进开空分支（空仓止损 ⇒ 开出 166 BTC 空头） | 引擎正确性 | **P0（已修）** | **已修** |
+2026-10-23 已修：strategies/ai_trading.py::AILightStrategy.on_fill 平仓后重置 _anchor；
+backtest/_matching.py::_emit_intrabar_exit 成交价上界改为当根最高价；
+_execute_fill 卖出分支拒绝「无持仓 + 显式 qty≤0」的平仓单。
+实测：合约 lev=3 终值 4.27e8 → 9307；现货两次运行逐位一致。
+回归测试 tests/test_contract_explosion_guard.py（10 条）。
+另：保证金账户模型（改 cash 语义）已评估但**暂不采纳**（会使 5 个既有合约测试失效，
+需单独契约决策），证据见 docs/research/contract-engine-p0.md | 1h（已修） |
 ⇒ 名义本金混入 cash ⇒ 保证金校验基准虚高 ⇒ **允许无限加空** ⇒ 权益几何爆炸
 （实测 BTC/USDT 1h light lev=3 终值 4.27e8 / +4.27e6%，而 profit_factor 仅 1.0992）
 ⇒ **所有合约回测结论一律不可信** | 引擎正确性 | **P0（未修）** | **未修** |

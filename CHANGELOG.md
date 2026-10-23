@@ -228,7 +228,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/
 - 新增门槛 oos_walk_forward（锚定滚动前推：过半折样本外为正 + 样本外总收益 > 0
   + MDD ≤ 门槛 + 样本量足够）；**无法评估样本外 ⇒ 直接判不可部署**。
 
-### Known Issues — 合约回测引擎 P0 未修（2026-10-22）
+### Fixed — 回测终值爆炸 P0（4.27e8 ⇒ 9307）（2026-10-23）
+
+- **现象**：BTC/USDT 1h `ai_trader` light 模式回测终值 **4.27e8**（+41850%），
+  而 `profit_factor` 仅 **1.0992**（策略其实接近盈亏平衡）⇒ 记账/撮合缺陷，
+  不是策略表现。
+- **根因 1（策略层）**：`AILightStrategy` 的区间锚点只在 on_candle 的**收盘规则**
+  分支里重置，**盘中触价止损**走 on_fill 回调 ⇒ 锚点停在旧值 ⇒ 止损价恒为
+  旧值（实测 9303.84）⇒ 下一轮新仓开在止损价**下方** ⇒ 止损立刻以高于成本的
+  价格成交 ⇒ 每轮"止损"都固定盈利 ⇒ 复利爆炸。
+- **根因 2（撮合层）**：`_emit_intrabar_exit` 只判 `lows[i] <= stop` 就按 stop
+  价成交，**不检查 stop 是否已高于市价** ⇒ 成交价可能高于当根 K 线最高价。
+  （仓库早已记录同一病灶：`AIGridStrategy.protective_levels` 注释"自省实测 +96295%"。）
+- **根因 3（撮合层）**：卖出分支把 `qty=0` 的**平仓意图**单（止损/止盈）落进
+  **开空**分支 ⇒ 空仓时开出巨额空头（实测单笔 166 BTC）。
+- **修复**：
+  - `strategies/ai_trading.py::AILightStrategy.on_fill`（新增）：平仓后重置 `_anchor`；
+  - `backtest/_matching.py::_emit_intrabar_exit`：成交价上界改为**当根最高价**；
+  - `backtest/_matching.py::_execute_fill` 卖出分支：无持仓且显式 `qty<=0` ⇒ 不成交。
+- **验证**：合约 lev=3 双向 4.27e8 → **9307**；现货两次运行**逐位一致**；
+  回归测试 `tests/test_contract_explosion_guard.py`（10 条）。
+- **未采纳**：保证金账户模型（改 `result["cash"]` 语义）—— 会使 5 个既有合约测试
+  失效，属契约分叉，需单独决策。证据见 `docs/research/contract-engine-p0.md`。
+
+### Known Issues — ~~合约回测引擎 P0 未修~~（2026-10-22 → 2026-10-23 已修，见上）
 - 合约口径复用了**现货记账**（开空 cash += proceeds）⇒ 名义本金混入 cash ⇒
   保证金校验基准虚高 ⇒ **允许无限加空** ⇒ 权益几何爆炸。
   实测 BTC/USDT 1h light lev=3：终值 4.27e8（+4.27e6%），而 profit_factor 仅 1.0992。

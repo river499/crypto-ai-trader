@@ -222,6 +222,26 @@ class AILightStrategy(_BaseAI):
     }
     param_constraints = (("grid_pct", "stop_pct", "破位止损必须大于档距，否则每档都会被止损"),)
 
+    def on_fill(self, symbol: str, side: str, price: float) -> None:
+        """成交后维护状态；**离场后重置区间锚点**（2026-10-23 P0）。
+
+        根因：锚点（区间上沿）此前只在 on_candle 的**收盘规则**分支里重置，
+        而**盘中触价止损**走的是 on_fill 回调 ⇒ 锚点停在旧值。
+        于是 protective_levels 用旧锚点算出止损价（实测恒为 9303.84），
+        而下一轮新仓开在**该止损价下方**（实测 8640）⇒ 止损立即触发且
+        成交价高于成本 ⇒ 每轮"止损"都是固定盈利 ⇒ 复利爆炸
+        （实测 BTC/USDT 1h light：终值 4.27e8 / +41850%，
+          而 profit_factor 仅 1.0992 —— 策略其实接近盈亏平衡）。
+
+        只在**区间策略**里做：网格（grid）的锚点用于管理阶梯档位，
+        其语义与区间不同，不能在这里重置。
+        """
+        was_open = bool(self._side)
+        super().on_fill(symbol, side, price)
+        if was_open and not self._side:      # 刚平仓 → 重置锚点 + 冷却
+            self._anchor = None
+            self._cooldown = int(_f(self.params.get("cooldown_bars"), 6))
+
     def protective_levels(self, ctx: dict) -> Optional[dict]:
         """与 on_candle 的破位止损**同价**（单一事实源）。
 
