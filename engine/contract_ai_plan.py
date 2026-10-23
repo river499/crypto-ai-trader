@@ -60,6 +60,9 @@ class ModeResult:
     funding_paid: float = 0.0
     #: 锚定滚动前推的样本外结果（2026-10-22 新增，见 `_walk_forward`）
     oos: dict = field(default_factory=dict)
+    #: 限价（maker）执行口径（2026-10-23 新增）；0 = 市价口径
+    limit_offset_pct: float = 0.0
+    queue_penalty: float = 0.0
     gates: list[DeploymentGate] = field(default_factory=list)
 
     @property
@@ -70,6 +73,8 @@ class ModeResult:
         return {
             "mode": self.mode,
             "leverage": self.leverage,
+            "limit_offset_pct": self.limit_offset_pct,
+            "queue_penalty": self.queue_penalty,
             "passed": self.passed,
             "ret_total": round(self.ret_total, 6),
             "seg_returns": [round(x, 6) for x in self.seg_returns],
@@ -118,19 +123,38 @@ def _contract_costs() -> tuple[float, float, float]:
 
 
 def _run_contract(df, mode: str, leverage: float, symbol: str, timeframe: str,
-                  funding, const_funding: float) -> tuple[float, float, int, float]:
-    """跑一次合约口径回测，返回 (收益, MDD, 交易数, 资金费累计)。"""
+                  funding, const_funding: float,
+                  limit_offset_pct: float = 0.0,
+                  queue_penalty: float = 0.0,
+                  limit_order_model: str = "partial",
+                  ) -> tuple[float, float, int, float]:
+    """跑一次合约口径回测，返回 (收益, MDD, 交易数, 资金费累计)。
+
+    `limit_offset_pct > 0` ⇒ **限价（maker）执行口径**：开仓挂限价单，
+    未成交自动撤单（引擎 `_matching.py` 的 partial 模型）。
+    `queue_penalty` 惩罚"价格碰到就成交"的乐观假设（真实队列更慢），
+    **需 testnet 实测标定**（见 docs/research/contract-limit-execution.md §4）。
+
+    默认 `limit_offset_pct=0` ⇒ 市价口径，行为与本函数的历史版本**逐位一致**。
+    """
     from backtest.engine import BacktestConfig
     from backtest.fast_engine import run_backtest_fast
     maker, taker, _ = _contract_costs()
+    params: dict[str, Any] = {"mode": mode}
+    if limit_offset_pct > 0:
+        params["limit_offset_pct"] = float(limit_offset_pct)
     kw: dict[str, Any] = dict(
         symbol=symbol, timeframe=timeframe, strategy_name="ai_trader",
-        strategy_params={"mode": mode}, start_cash=10000.0,
+        strategy_params=params, start_cash=10000.0,
         fee_rate=taker, slippage=0.0005,
         maker_fee_rate=maker, taker_fee_rate=taker,
         leverage=leverage, contract_short=True, margin_mode="cross",
         maint_margin_rate=0.005,
     )
+    if limit_offset_pct > 0:
+        kw["limit_order_model"] = limit_order_model
+        kw["participation_rate"] = 0.1
+        kw["queue_penalty"] = float(queue_penalty)
     if funding is not None:
         kw["funding_series"] = funding
     else:
@@ -149,7 +173,10 @@ def _split(df, windows: int) -> list:
 
 def _walk_forward(df, mode: str, leverage: float, symbol: str, timeframe: str,
                   funding, const_funding: float, folds: int = 5,
-                  min_train_frac: float = 0.3) -> dict:
+                  min_train_frac: float = 0.3,
+                  limit_offset_pct: float = 0.0,
+                  queue_penalty: float = 0.0,
+                  limit_order_model: str = "partial") -> dict:
     """**锚定滚动前推**（anchored walk-forward）—— 真正的样本外证据。
 
     为什么必须做（2026-10-22 实测）：
@@ -174,9 +201,11 @@ def _walk_forward(df, mode: str, leverage: float, symbol: str, timeframe: str,
         if t_end < 200 or v_end - t_end < 50:
             break
         tr = _run_contract(df.iloc[:t_end], mode, leverage, symbol, timeframe,
-                           funding, const_funding)
+                           funding, const_funding, limit_offset_pct,
+                           queue_penalty, limit_order_model)
         te = _run_contract(df.iloc[t_end:v_end], mode, leverage, symbol, timeframe,
-                           funding, const_funding)
+                           funding, const_funding, limit_offset_pct,
+                           queue_penalty, limit_order_model)
         rows.append({"fold": i + 1,
                      "train_return": round(tr[0], 6),
                      "test_return": round(te[0], 6),
@@ -278,6 +307,9 @@ async def evaluate_contract_modes(
     min_total_return: float = 0.02,
     use_real_funding: bool = True,
     oos_folds: int = 5,
+    limit_offsets: tuple[float, ...] = (0.0,),
+    queue_penalty: float = 0.0,
+    limit_order_model: str = "partial",
 ) -> dict:
     """在**合约口径 + 真实成本**下评估各 AI 模式，给出部署建议。
 
@@ -292,25 +324,33 @@ async def evaluate_contract_modes(
 
     for mode in modes:
         for lev in leverages:
-            res = ModeResult(mode=mode, leverage=lev)
-            for part in parts:
-                r, dd, t, fp = _run_contract(part, mode, lev, symbol, timeframe,
-                                            funding, const_funding)
-                res.seg_returns.append(r)
-                res.max_drawdown = max(res.max_drawdown, dd)
-                res.trades += t
-                res.funding_paid += fp
-            res.ret_total = sum(res.seg_returns)
-            res.positive_segments = sum(1 for x in res.seg_returns if x > 0)
-            res.worst_segment = min(res.seg_returns) if res.seg_returns else 0.0
-            # 2026-10-22：样本外验证（锚定滚动前推）—— 连续分段的正段不是独立样本
-            res.oos = _walk_forward(df, mode, lev, symbol, timeframe,
-                                    funding, const_funding,
-                                    folds=oos_folds) if oos_folds else {
-                "ok": False, "reason": "未启用样本外验证"}
-            _gates(res, min_positive_segments, max_drawdown, min_trades,
-                   funding_share_max, min_total_return)
-            results.append(res)
+            for off in limit_offsets:
+                res = ModeResult(mode=mode, leverage=lev,
+                                 limit_offset_pct=off,
+                                 queue_penalty=queue_penalty)
+                for part in parts:
+                    r, dd, t, fp = _run_contract(
+                        part, mode, lev, symbol, timeframe, funding,
+                        const_funding, off, queue_penalty, limit_order_model)
+                    res.seg_returns.append(r)
+                    res.max_drawdown = max(res.max_drawdown, dd)
+                    res.trades += t
+                    res.funding_paid += fp
+                res.ret_total = sum(res.seg_returns)
+                res.positive_segments = sum(
+                    1 for x in res.seg_returns if x > 0)
+                res.worst_segment = (min(res.seg_returns)
+                                     if res.seg_returns else 0.0)
+                # 2026-10-22：样本外验证（锚定滚动前推）—— 连续分段的正段不是独立样本
+                res.oos = _walk_forward(
+                    df, mode, lev, symbol, timeframe, funding, const_funding,
+                    folds=oos_folds, limit_offset_pct=off,
+                    queue_penalty=queue_penalty,
+                    limit_order_model=limit_order_model) if oos_folds else {
+                    "ok": False, "reason": "未启用样本外验证"}
+                _gates(res, min_positive_segments, max_drawdown, min_trades,
+                       funding_share_max, min_total_return)
+                results.append(res)
 
     passed = [r for r in results if r.passed]
     recommendation = None
@@ -320,6 +360,8 @@ async def evaluate_contract_modes(
         recommendation = {
             "mode": best.mode,
             "leverage": best.leverage,
+            "limit_offset_pct": best.limit_offset_pct,
+            "queue_penalty": best.queue_penalty,
             "ret_total": round(best.ret_total, 6),
             "positive_segments": f"{best.positive_segments}/{len(best.seg_returns)}",
             "max_drawdown": round(best.max_drawdown, 6),
@@ -357,6 +399,9 @@ async def evaluate_contract_modes(
             "funding_share_max": funding_share_max,
             "min_total_return": min_total_return,
             "oos_folds": oos_folds,
+            "limit_offsets": list(limit_offsets),
+            "queue_penalty": queue_penalty,
+            "limit_order_model": limit_order_model,
         },
         "symbol": symbol,
         "timeframe": timeframe,
