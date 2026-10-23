@@ -228,6 +228,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/
 - 新增门槛 oos_walk_forward（锚定滚动前推：过半折样本外为正 + 样本外总收益 > 0
   + MDD ≤ 门槛 + 样本量足够）；**无法评估样本外 ⇒ 直接判不可部署**。
 
+### Research — maker 卖侧成交率 88%：两侧实测齐了（2026-10-23）
+
+- 卖侧补测（ETH/USDT，挂 ask 上方 0.01%，8 次重复）：**成交 7/8 = 88%**；
+  成交耗时 3.8 / 4.0 / 10.1 / 16.3 / 23.2 / 26.5 / 29.9 秒；
+  成交价 = 挂价 + 1 tick ⇒ maker 成交确认。
+- **两侧汇总**：买侧 **62%**（挂 bid 下方）/ 卖侧 **88%**（挂 ask 上方）
+  ⇒ 卖侧显著易于买侧（微观结构：卖单在买盘上方，市场上攻时被主动买单吃掉）。
+- ⚠️ **第一版脚本测出"卖侧 12%"是脚本 bug**：卖掉 0.0001 ETH 后余额只剩 ~1e-6
+  （< 交易所最小下单量 0.0001）⇒ 后续 7 次下单被 `sCode 51008 InsufficientFunds` 拒，
+  每轮 0.3~0.9 秒就返回（不是 45 秒超时）⇒ 观测被污染。
+  修正为"每轮前补足 ETH 到 min_amt"后重测 ⇒ 7/8 = 88%。
+- **方法论教训**：看到"异常快返回"就该怀疑是**下单失败**而不是市场行为 ——
+  必须核对 `placed` 与 `notes` 里的错误，不能只看成交数。
+- 留档：`docs/research/maker-fill-probe.md` §6.7-6.9。
+
 ### Fixed — maker 探针 tick size bug：实测成交率 62%（2026-10-23）
 
 - **根因（P0）**：`engine/maker_probe.py::probe` 用 `round(price, 8)` 生成限价，
