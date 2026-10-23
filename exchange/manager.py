@@ -109,6 +109,15 @@ class ExchangeManager:
     async def fetch_open_orders(self, symbol: Optional[str] = None) -> list:
         return await self._require_private().fetch_open_orders(symbol)
 
+    async def fetch_order_book(self, symbol: str, limit: int = 20) -> dict:
+        """取订单簿（诊断"挂单是否真在盘口里"时必需）。
+
+        2026-10-23 实盘调试发现：``fetch_order`` 显示 status=open 并不代表
+        订单**能被撮合**（价格不符合 tick size 时它会一直 open 但永不成交）。
+        ⇒ 必须直接看订单簿里有没有自己的价位。
+        """
+        return await self._require_private().fetch_order_book(symbol, limit)
+
     async def fetch_positions(self, symbols: Optional[list] = None) -> list:
         return await self._require_private().fetch_positions(symbols)
 

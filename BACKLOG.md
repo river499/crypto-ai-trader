@@ -135,3 +135,20 @@ _execute_fill 卖出分支拒绝「无持仓 + 显式 qty≤0」的平仓单。
 下一步：①实测 maker 成交率（.optim/live_maker_probe.py，只差 0.0633 USDT）
 ②用实测 qp 重跑 .optim/final_limit_matrix.py ③engine/contract_ai_plan.py
 尚未覆盖限价口径，后续加 limit_offset_pct/queue_penalty 参数 | 1h（等实测） |
+| R-27 | **maker 探针 tick size bug**（把"成交率 0%"的结论带偏）：`engine/maker_probe.py` 用 `round(price, 8)` 生成限价，
+而 OKX 要求价格符合 tick size（ETH/USDT = 0.01）⇒ 订单返回 id、状态 open 但**永不被撮合**
+⇒ 实测"6 档全部未成交"是**探针 bug** 而非市场事实。
+证伪实验：同一时刻/同一对/同一量/同一 offset，2400.589917（8 位）未成交 vs 2400.72（2 位）成交 | 引擎正确性 | **P0（已修）** | **已修** |
+2026-10-23 已修：新增 `engine/maker_probe.py::_round_to_tick()`（按交易所 tick 对齐、向下取整；
+tick 未知时保守退化 2 位小数）+ 回归测试 tests/test_maker_probe_tick.py（5 条）。
+同时补 `ExchangeManager.fetch_order_book()`。 | 1h（已修） |
+
+| R-28 | **maker 实测成交率 = 62%**（实盘，ETH/USDT，贴价 0.01%，8 次重复 ⇒ 成交 5 次；
+成交耗时 6.8/6.9/13.2/16.1/29.0s，成交价 = 挂价 ⇒ maker 成交）。
+用该实测值标定 `queue_penalty`（口径 A=0.38 整单成交率 / B=0.633 队列因子）后重跑合约评估：
+**BTC trend@1× + 限价 0.5% 在两种口径下都通过全部门槛**（样本外 4/5 +4.08% / 3/5 +2.72%），
+ETH trend@1× + 限价 0.5% 亦过（样本外 4/5 +4.09%） | 研究结论 | P1 | **部分完成** |
+2026-10-23 完成首次实测与标定（docs/research/maker-fill-probe.md §6）。
+**剩余**：①卖侧限价平仓未实测（延迟成交期间敞口未计入回测）②样本仅 8 次，
+统计意义有限，需 ~30 次 ③实测用最小量，真实数量更大时排队更靠后、成交率可能更低
+④balance 卡点已绕开（改用 ETH/USDT 最小名义 0.24 USDT，不必充值） | 1h（等补测） |

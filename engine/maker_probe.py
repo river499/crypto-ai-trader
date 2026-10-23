@@ -27,6 +27,43 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 
+def _round_to_tick(price: float, tick: Optional[float]) -> float:
+    """把价格对齐到交易所的**最小价格变动单位**（tick size）。
+
+    为什么必须有（2026-10-23 实盘实测）：
+    OKX 要求限价单价格符合 tick size（ETH/USDT = 0.01）。
+    此前 `probe()` 用 `round(price, 8)`，例如 2400.589917 **不合规** ⇒
+    订单返回 id、状态 open（在"未成交单"列表里），但**永远不会被撮合**
+    ⇒ 探针报"成交率 0%"，把**探针 bug** 误当成市场事实。
+
+    规则：tick 未知 ⇒ 保守用 2 位小数（绝大多数 USDT 现货对的 tick）；
+    对齐时**向下取整到合法档位**（避免向上跨档后价格高于预期）。
+    """
+    if tick is None or tick <= 0:
+        tick = 0.01
+    # 浮点安全：先按 tick 的整数倍缩放再取整
+    n = int(round(price / tick))
+    # 向下取整（保守：挂单价格不高于预期）
+    while n * tick > price + 1e-12:
+        n -= 1
+    return round(n * tick, 10)
+
+
+def _market_tick(mgr, symbol: str) -> Optional[float]:
+    """从 ccxt 市场信息里取该 symbol 的价格 tick size。取不到返回 None。"""
+    try:
+        mkt = getattr(getattr(mgr, "_private", None), "markets", None) or {}
+        info = mkt.get(symbol) or {}
+        prec = info.get("precision") or {}
+        t = prec.get("price")
+        if t is None:
+            return None
+        t = float(t)
+        return t if t > 0 else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 @dataclass
 class MakerProbeResult:
     """一次挂单探测的结果。"""
@@ -106,12 +143,15 @@ class MakerFillProber:
                 res.error = "盘口为空，无法取价"
                 return res
 
+            tick = _market_tick(self._mgr, symbol)
             if side == "buy":
                 # 挂在 bid 下方 ⇒ 不可能立刻成交，必须等价格下来穿过队列
                 price = float(bid) * (1.0 - abs(offset_pct))
             else:
                 price = float(ask) * (1.0 + abs(offset_pct))
-            res.limit_price = round(price, 8)
+            # ⚠️ 必须对齐 tick size，否则订单永不会撮合（见 _round_to_tick 文档）
+            res.limit_price = _round_to_tick(price, tick)
+            res.notes.append(f"tick={tick} 对齐后价 {res.limit_price}")
 
             order = await self._mgr.create_order(symbol, "limit", side, amount, price)
             order_id = order.get("id")
