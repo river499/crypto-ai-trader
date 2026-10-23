@@ -123,3 +123,15 @@ _execute_fill 卖出分支拒绝「无持仓 + 显式 qty≤0」的平仓单。
 后续动作：①实测 maker 成交率（.optim/live_maker_probe.py，只差余额 0.063 USDT）
 ②给 trend 加限价单执行路径后重跑评估 ③降交易频率（成本≈笔数×20bp）
 ④light/martin 直接出局 | 1h（研究结论已定） |
+| R-26 | **限价（maker）执行救活 trend**：P0 修复后 0/24 通过的唯一出路。
+实测：打开 `limit_offset_pct` 后 trend 的开仓单**真的**按 maker 2.00bp 成交
+（`_execute_fill` 内部打点核对）；交易 450→216 笔、MDD 12.52%→1.46%、
+收益 -5.85%→+6.09%。
+36 配置矩阵（2 币 × 2 杠杆 × 3 让价 × 3 队列惩罚）：**16 个通过全部门槛**
+（qp≤0.3 时 12/24）。最强：BTC trend@1x 让价 0.50% ⇒ 样本外 +6.12%/+4.50%/+2.90%（qp=0/0.3/0.6） | 研究结论 | P1 | **待做（等实测）** |
+2026-10-23 结论留档（docs/research/contract-limit-execution.md）。
+**仍不可部署**：`queue_penalty` 未标定（需 testnet 实测），且限价平仓延迟期间的
+敞口风险未被模型计入。
+下一步：①实测 maker 成交率（.optim/live_maker_probe.py，只差 0.0633 USDT）
+②用实测 qp 重跑 .optim/final_limit_matrix.py ③engine/contract_ai_plan.py
+尚未覆盖限价口径，后续加 limit_offset_pct/queue_penalty 参数 | 1h（等实测） |
